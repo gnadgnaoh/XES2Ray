@@ -1,0 +1,109 @@
+name: Update
+
+# Moves on to a new version of one project, once everything has been built and tested with it.
+on:
+  workflow_call:
+    inputs:
+      project:
+        description: What upstream.sh calls it
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  # The branch that gets the update, and the one where it waits for the tests.
+  TARGET: ${{ github.ref_name }}
+  WAITING: update-${{ inputs.project }}
+
+jobs:
+  look:
+    name: Look for a new version
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      news: ${{ steps.pin.outputs.news }}
+      commit: ${{ steps.commit.outputs.commit }}
+    steps:
+      # Not where the branch was when the workflow began, as another update may have come in since.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref_name }}
+      - id: pin
+        run: news=$(./upstream.sh ${{ inputs.project }}) && echo "news=$news" >> "$GITHUB_OUTPUT"
+
+      # The server editor is compared with the options of the new Xray.
+      - if: inputs.project == 'xray' && steps.pin.outputs.news
+        run: xray/source.sh
+      - if: inputs.project == 'xray' && steps.pin.outputs.news
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: xray/src/go.mod
+          cache-dependency-path: xray/src/go.sum
+      - if: inputs.project == 'xray' && steps.pin.outputs.news
+        run: xray/fields.sh
+      - if: inputs.project == 'xray' && steps.pin.outputs.news
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+      - if: inputs.project == 'xray' && steps.pin.outputs.news
+        uses: gradle/actions/setup-gradle@v6
+      - if: inputs.project == 'xray' && steps.pin.outputs.news
+        run: UPDATE=1 ./gradlew :core:test --tests '*UpstreamFieldsTest'
+
+      - if: steps.pin.outputs.news
+        id: commit
+        env:
+          NEWS: ${{ steps.pin.outputs.news }}
+          NAME: ${{ github.repository_owner }}
+          EMAIL: ${{ github.repository_owner_id }}+${{ github.repository_owner }}@users.noreply.github.com
+        run: |
+          git -c user.name="$NAME" -c user.email="$EMAIL" commit --all --message "Update to $NEWS"
+          git push --force origin "HEAD:refs/heads/$WAITING"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build
+    needs: look
+    if: needs.look.outputs.commit
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: ${{ needs.look.outputs.commit }}
+
+  accept:
+    name: Accept
+    needs: [look, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.look.outputs.commit }}
+          fetch-depth: 0
+      # Fails if there is something new on the branch. Then all of it is tested again the next day.
+      - run: git push origin "HEAD:refs/heads/$TARGET"
+      - run: git push origin --delete "$WAITING"
+
+  report:
+    name: Report a problem
+    needs: [look, build]
+    if: failure() && needs.look.outputs.commit
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    env:
+      TITLE: ${{ needs.look.outputs.news }} does not pass the tests
+      TEXT: >-
+        The app keeps the version it has. The update is on the branch `update-${{ inputs.project }}`,
+        and this went wrong: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - run: |
+          if ! gh issue list --state open --limit 100 --json title --jq '.[].title' | grep -Fxq "$TITLE"; then
+              gh issue create --title "$TITLE" --body "$TEXT"
+          fi

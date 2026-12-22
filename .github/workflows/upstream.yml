@@ -1,5 +1,6 @@
 name: Upstream
 
+# Looks for new versions every day, one project after the other. A bad one does not hold up the next.
 on:
   schedule:
     - cron: "17 3 * * *"
@@ -8,109 +9,25 @@ on:
 permissions:
   contents: read
 
-concurrency: upstream
-
-env:
-  GH_TOKEN: ${{ github.token }}
+concurrency: upstream-${{ github.ref }}
 
 jobs:
-  # A new Xray-core goes into the app by itself once everything has been tested with it.
-  look:
-    name: Look for Xray-core
-    runs-on: ubuntu-24.04
+  xray:
+    name: Xray-core
     permissions:
       contents: write
-    outputs:
-      news: ${{ steps.pin.outputs.news }}
-      commit: ${{ steps.commit.outputs.commit }}
-    steps:
-      - uses: actions/checkout@v7
-      - id: pin
-        run: news=$(./upstream.sh xray) && echo "news=$news" >> "$GITHUB_OUTPUT"
-      - if: steps.pin.outputs.news
-        run: xray/source.sh
-      - if: steps.pin.outputs.news
-        uses: actions/setup-go@v7
-        with:
-          go-version-file: xray/src/go.mod
-          cache-dependency-path: xray/src/go.sum
-      - if: steps.pin.outputs.news
-        run: xray/fields.sh
-      - if: steps.pin.outputs.news
-        uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: 21
-      - if: steps.pin.outputs.news
-        uses: gradle/actions/setup-gradle@v6
-      - if: steps.pin.outputs.news
-        run: UPDATE=1 ./gradlew :core:test --tests '*UpstreamFieldsTest'
-      - if: steps.pin.outputs.news
-        id: commit
-        env:
-          NEWS: ${{ steps.pin.outputs.news }}
-          NAME: ${{ github.repository_owner }}
-          EMAIL: ${{ github.repository_owner_id }}+${{ github.repository_owner }}@users.noreply.github.com
-        run: |
-          git -c user.name="$NAME" -c user.email="$EMAIL" commit --all --message "Update to $NEWS"
-          git push --force origin HEAD:refs/heads/upstream
-          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
-  build:
-    name: Build
-    needs: look
-    if: needs.look.outputs.commit
-    uses: ./.github/workflows/build.yml
+      issues: write
+    uses: ./.github/workflows/update.yml
     with:
-      ref: ${{ needs.look.outputs.commit }}
+      project: xray
 
-  accept:
-    name: Accept
-    needs: [look, build]
-    runs-on: ubuntu-24.04
+  bpf2socks:
+    name: bpf2socks
+    needs: xray
+    if: ${{ !cancelled() }}
     permissions:
       contents: write
-    env:
-      COMMIT: ${{ needs.look.outputs.commit }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.look.outputs.commit }}
-          fetch-depth: 0
-      # Fails if there is something new on main. Then all of it is tested again the next day.
-      - run: git push origin "$COMMIT:refs/heads/main"
-      - run: git push origin --delete upstream
-
-  report:
-    name: Report a problem
-    needs: [look, build]
-    if: failure() && needs.look.outputs.commit
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
       issues: write
-    env:
-      NEWS: ${{ needs.look.outputs.news }}
-      RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-    steps:
-      - uses: actions/checkout@v7
-      - run: |
-          .github/issue.sh "$NEWS does not pass the tests" \
-              "The app keeps the version it has. The update is on the branch \`upstream\`, and this went wrong: $RUN"
-
-  # It runs as root, so a person should read the changes first.
-  bpf2socks:
-    name: Look for bpf2socks
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      issues: write
-    steps:
-      - uses: actions/checkout@v7
-      - run: |
-          . ./versions.env
-          news=$(./upstream.sh bpf2socks)
-          if [ -n "$news" ]; then
-              .github/issue.sh "$news is available" \
-                  "Read the changes, then run \`./upstream.sh bpf2socks\`: https://github.com/Asterisk4Magisk/bpf2socks/compare/$BPF2SOCKS_TAG...${news#* }"
-          fi
+    uses: ./.github/workflows/update.yml
+    with:
+      project: bpf2socks
