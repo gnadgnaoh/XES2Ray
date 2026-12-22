@@ -5,12 +5,16 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: build-${{ github.ref }}
+  group: ${{ github.workflow }}-build-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -22,6 +26,8 @@ jobs:
         abi: [host, arm64-v8a, armeabi-v7a, x86_64, x86]
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
       - id: cache
         uses: actions/cache@v6
         with:
@@ -49,6 +55,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
       - run: . ./versions.env && yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null
       - run: for abi in host arm64-v8a armeabi-v7a x86_64 x86; do bpf2socks/build.sh $abi; done
       - uses: actions/upload-artifact@v7
@@ -63,6 +71,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
@@ -89,6 +99,8 @@ jobs:
         working-directory: daemon
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
       - uses: actions/cache@v6
         with:
           path: |
@@ -128,10 +140,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
       - run: xray/source.sh
       - uses: actions/setup-go@v7
         with:
           go-version-file: xray/src/go.mod
           cache-dependency-path: xray/src/go.sum
       - run: xray/fields.sh
-      - run: git diff --exit-code core/src/test/resources/xray-fields.json
+      - run: git diff --exit-code

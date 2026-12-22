@@ -1,15 +1,13 @@
 package io.github.gnadgnaoh.xes2ray.core.schema
 
+import io.github.gnadgnaoh.xes2ray.core.assertSameAsFile
 import io.github.gnadgnaoh.xes2ray.core.link.jsonOf
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
-/**
- * Compares the server editor with the options Xray really has, as written by `xray/fields.sh`.
- * When Xray gains an option, it has to be added to the editor or to [leftOut].
- */
+/** Compares the server editor with the options Xray really has, as written by `xray/fields.sh`. */
 class UpstreamFieldsTest {
     private val upstream = flatten(jsonOf(javaClass.getResource("/xray-fields.json")!!.readText()), "")
 
@@ -52,12 +50,18 @@ class UpstreamFieldsTest {
         "only for the MASQUE protocol" to listOf("streamSettings.masqueSettings.*"),
     ).values.flatten().map { Regex(it.replace(".", "\\.").replace("\\.*", ".*")) }
 
+    /**
+     * When Xray gains an option, it has to be added to the editor or to [leftOut]. The daily update does
+     * not wait for that. It only writes down what there is to do.
+     */
     @Test
     fun `every option has a field or a reason not to have one`() {
         val missing = upstream.filterNot { path ->
             path in editor || editor.keys.any { it.startsWith("$path.") } || whole.any { path.startsWith("$it.") } || leftOut.any { it.matches(path) }
         }
-        assertEquals(emptyList<String>(), missing)
+        val needless = leftOut.filter { reason -> upstream.none(reason::matches) }
+        val open = missing.map { "New in Xray: $it" } + needless.map { "No longer in Xray: $it" }
+        assertSameAsFile("src/test/resources/xray-fields-open.txt", open.joinToString("") { it + "\n" })
     }
 
     @Test
@@ -66,11 +70,6 @@ class UpstreamFieldsTest {
             path in upstream || upstream.any { path.startsWith("$it.") } || (path in whole && upstream.any { it.startsWith("$path.") })
         }
         assertEquals(emptyList<String>(), unknown)
-    }
-
-    @Test
-    fun `reasons are only given for options that exist`() {
-        assertEquals(emptyList<String>(), leftOut.filter { reason -> upstream.none(reason::matches) }.map { it.pattern })
     }
 
     private fun flatten(value: JsonObject, base: String): Set<String> = value.flatMapTo(mutableSetOf()) { (key, item) ->

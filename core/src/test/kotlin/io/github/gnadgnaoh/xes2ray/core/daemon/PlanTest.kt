@@ -2,16 +2,15 @@ package io.github.gnadgnaoh.xes2ray.core.daemon
 
 import io.github.gnadgnaoh.xes2ray.core.PrettyJson
 import io.github.gnadgnaoh.xes2ray.core.Xray
+import io.github.gnadgnaoh.xes2ray.core.assertSameAsFile
 import io.github.gnadgnaoh.xes2ray.core.json
 import io.github.gnadgnaoh.xes2ray.core.model.Auto
 import io.github.gnadgnaoh.xes2ray.core.model.Dns
 import io.github.gnadgnaoh.xes2ray.core.model.Mode
 import io.github.gnadgnaoh.xes2ray.core.model.Server
 import io.github.gnadgnaoh.xes2ray.core.model.Settings
-import java.io.File
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.encodeToJsonElement
-import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -45,9 +44,7 @@ class PlanTest {
             )
             for (plan in plans.values) assertNull(Xray.complaint(plan.config))
             val text = PrettyJson.encodeToString(JsonObject(plans.mapValues { PrettyJson.encodeToJsonElement(it.value) })) + "\n"
-            val file = File(System.getenv("PLANS"), "${mode.name.lowercase()}.json")
-            if (System.getenv("UPDATE_PLANS") == "1") file.writeText(text)
-            assertEquals("Set UPDATE_PLANS=1 to update $file", text, file.takeIf(File::exists)?.readText())
+            assertSameAsFile("../daemon/tests/plans/${mode.name.lowercase()}.json", text)
         }
     }
 
