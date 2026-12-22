@@ -29,6 +29,11 @@ impl Poll {
         check(unsafe { libc::epoll_ctl(self.0.as_raw_fd(), libc::EPOLL_CTL_ADD, fd.as_raw_fd(), &mut event) }).map(drop)
     }
 
+    pub fn remove(&self, fd: &impl AsRawFd) -> io::Result<()> {
+        let nothing = std::ptr::null_mut();
+        check(unsafe { libc::epoll_ctl(self.0.as_raw_fd(), libc::EPOLL_CTL_DEL, fd.as_raw_fd(), nothing) }).map(drop)
+    }
+
     /// Waits until something can be read or `deadline` has passed. The clock behind it stands still
     /// while the phone sleeps, so waiting never wakes it up.
     pub fn wait(&self, deadline: Option<Instant>) -> io::Result<Vec<u64>> {

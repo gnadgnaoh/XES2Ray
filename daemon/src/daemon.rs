@@ -18,7 +18,6 @@ use crate::route;
 use crate::server::{self, Server};
 use crate::state;
 use crate::sys::{self, Poll, check};
-use crate::xray::Program;
 
 /// What the worker says once it can be reached.
 pub const READY: &str = "ready";
@@ -61,8 +60,8 @@ pub fn work() -> Result<()> {
     poll.add(&network, NETWORK)?;
     poll.add(&packages, PACKAGES)?;
 
-    let program = std::env::current_exe()?.with_file_name("libxray.so");
-    let mut engine = Engine::new(poll.clone(), Program::open(&program)?)?;
+    let me = std::env::current_exe()?;
+    let mut engine = Engine::new(poll.clone(), me.parent().context("no directory")?)?;
     let mut server = Server::new(poll.clone(), &state::path("ctl.sock"))?;
     println!("{READY}");
     silence()?;
@@ -97,6 +96,7 @@ pub fn work() -> Result<()> {
                     }
                 }
                 engine::XRAY => engine.hear_xray(),
+                engine::BRIDGE => engine.hear_bridge(),
                 server::DOOR => {
                     if let Err(e) = server.accept() {
                         engine.log.say("Warning", format!("cannot take a client: {e}"));

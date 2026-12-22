@@ -1,0 +1,80 @@
+//! Programs and tables inside of the kernel, by way of the `bpf` system call.
+
+use std::ffi::CString;
+use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::path::Path;
+
+use crate::sys;
+
+const BPF_MAP_UPDATE_ELEM: libc::c_int = 2;
+const BPF_MAP_DELETE_ELEM: libc::c_int = 3;
+const BPF_PROG_LOAD: libc::c_int = 5;
+const BPF_OBJ_GET: libc::c_int = 7;
+
+const BPF_PROG_TYPE_SCHED_CLS: u32 = 3;
+
+/// Each command reads the members of `union bpf_attr` that belong to it.
+fn call<T>(command: libc::c_int, attributes: &T) -> libc::c_int {
+    unsafe { libc::syscall(libc::SYS_bpf, command, attributes, size_of::<T>()) as libc::c_int }
+}
+
+/// Loads a program that looks at packets.
+pub fn load(instructions: &[u64]) -> io::Result<OwnedFd> {
+    #[repr(C)]
+    struct Attributes {
+        kind: u32,
+        count: u32,
+        instructions: u64,
+        license: u64,
+        log: [u64; 2],
+        version: u64,
+    }
+    let attributes = Attributes {
+        kind: BPF_PROG_TYPE_SCHED_CLS,
+        count: instructions.len() as u32,
+        instructions: instructions.as_ptr() as u64,
+        license: c"GPL".as_ptr() as u64,
+        log: [0; 2],
+        version: 0,
+    };
+    sys::owned(call(BPF_PROG_LOAD, &attributes))
+}
+
+/// Opens a program or a table that has a name in the file system.
+pub fn open(path: &Path) -> io::Result<OwnedFd> {
+    #[repr(C)]
+    struct Attributes {
+        path: u64,
+        unused: u64,
+    }
+    let path = CString::new(path.as_os_str().as_encoded_bytes())?;
+    sys::owned(call(BPF_OBJ_GET, &Attributes { path: path.as_ptr() as u64, unused: 0 }))
+}
+
+#[repr(C)]
+struct Element {
+    table: u64,
+    key: u64,
+    value: u64,
+    flags: u64,
+}
+
+pub fn insert(table: &OwnedFd, key: &[u8], value: &[u8]) -> io::Result<()> {
+    let element = Element { table: file(table), key: key.as_ptr() as u64, value: value.as_ptr() as u64, flags: 0 };
+    sys::check(call(BPF_MAP_UPDATE_ELEM, &element)).map(drop)
+}
+
+/// Does nothing if `key` is not there.
+pub fn remove(table: &OwnedFd, key: &[u8]) -> io::Result<()> {
+    let element = Element { table: file(table), key: key.as_ptr() as u64, value: 0, flags: 0 };
+    match sys::check(call(BPF_MAP_DELETE_ELEM, &element)) {
+        Err(e) if e.raw_os_error() != Some(libc::ENOENT) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// The kernel only looks at the first half of this member. All phones are little-endian.
+fn file(table: &OwnedFd) -> u64 {
+    table.as_raw_fd() as u64
+}

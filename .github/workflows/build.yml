@@ -82,7 +82,7 @@ jobs:
 
   daemon:
     name: Daemon
-    needs: xray
+    needs: [xray, bpf2socks]
     runs-on: ubuntu-24.04
     defaults:
       run:
@@ -102,7 +102,11 @@ jobs:
         with:
           name: xray-host
           path: xray/out/host
-      - run: chmod +x ../xray/out/host/xray
+      - uses: actions/download-artifact@v8
+        with:
+          name: bpf2socks
+          path: bpf2socks/out
+      - run: chmod +x ../xray/out/host/xray ../bpf2socks/out/host/bpf2socks
       - name: Phone simulator
         run: |
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E"

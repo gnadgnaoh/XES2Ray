@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::sys::{self, check};
@@ -128,16 +128,27 @@ pub fn leave_app() {
     let _ = std::env::set_current_dir("/");
     let _ = fs::write("/proc/self/oom_score_adj", "-1000");
     let me = std::process::id().to_string();
-    for group in control_groups(&fs::read_to_string("/proc/self/mountinfo").unwrap_or_default()) {
-        let _ = fs::write(Path::new(group).join("cgroup.procs"), &me);
+    for kind in ["cgroup", "cgroup2"] {
+        for group in mounts(&mount_table(), kind) {
+            let _ = fs::write(Path::new(group).join("cgroup.procs"), &me);
+        }
     }
 }
 
-/// Where control groups are mounted.
-fn control_groups(mounts: &str) -> impl Iterator<Item = &str> {
-    mounts.lines().filter_map(|line| {
+/// The control group that contains all processes, in the hierarchy that BPF programs go by.
+pub fn all_processes() -> Option<PathBuf> {
+    mounts(&mount_table(), "cgroup2").map(PathBuf::from).find(|path| path.exists())
+}
+
+fn mount_table() -> String {
+    fs::read_to_string("/proc/self/mountinfo").unwrap_or_default()
+}
+
+/// Where filesystems of type `kind` are mounted.
+fn mounts<'a>(table: &'a str, kind: &str) -> impl Iterator<Item = &'a str> {
+    table.lines().filter_map(move |line| {
         let (mount, filesystem) = line.split_once(" - ")?;
-        filesystem.starts_with("cgroup").then(|| mount.split(' ').nth(4)).flatten()
+        (filesystem.split(' ').next() == Some(kind)).then(|| mount.split(' ').nth(4)).flatten()
     })
 }
 
@@ -183,6 +194,7 @@ mod tests {
 33 25 0:28 / /sys/fs/cgroup rw,nosuid shared:9 - cgroup2 cgroup2 rw
 40 24 0:32 / /dev/cpuset rw,relatime - cgroup none rw,cpuset
 ";
-        assert_eq!(control_groups(mounts).collect::<Vec<_>>(), ["/sys/fs/cgroup", "/dev/cpuset"]);
+        assert_eq!(super::mounts(mounts, "cgroup").collect::<Vec<_>>(), ["/dev/cpuset"]);
+        assert_eq!(super::mounts(mounts, "cgroup2").collect::<Vec<_>>(), ["/sys/fs/cgroup"]);
     }
 }

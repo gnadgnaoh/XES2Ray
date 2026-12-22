@@ -1,18 +1,28 @@
 //! Android forwards the packets of hotspot clients on shortcuts that pass by the firewall. These
 //! have to stay closed while the clients use the proxy.
 
+use std::ffi::CString;
+use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::Duration;
 
+use crate::bridge;
 use crate::netlink::{Netlink, Request, put};
-use crate::sys;
+use crate::{bpf, sys};
+
+/// `TC_H_CLSACT`, the place where programs can look at packets before and after everything else.
+const HOOKS: u32 = 0xffff_fff1;
+const HOOKS_NUMBER: u32 = 0xffff_0000;
+const COMING_IN: u32 = 0xffff_fff2;
+const GOING_OUT: u32 = 0xffff_fff3;
 
 /// Android's own filters come second and third.
 const FIRST: u32 = 1;
 
-/// `TC_H_MAKE(TC_H_CLSACT, TC_H_MIN_INGRESS)`: packets that just came in.
-const INCOMING: u32 = 0xffff_fff2;
+/// Numbers of our filters. The newest one is asked first, whatever its number.
+const HOLD: u32 = 1;
+const BRIDGE: u32 = 2;
 
 const TCA_KIND: u16 = 1;
 const TCA_OPTIONS: u16 = 2;
@@ -21,72 +31,86 @@ const TCA_BPF_NAME: u16 = 7;
 const TCA_BPF_FLAGS: u16 = 8;
 const TCA_BPF_FLAG_ACT_DIRECT: u32 = 1;
 
-/// Keeps packets that come in through `interface` on the normal way through the kernel.
+/// Keeps packets that come in through `interface` on the normal way through the kernel. With
+/// `bridge` the programs of bpf2socks see them first.
 ///
 /// The shortcut is a program attached to the interface, and Android attaches it again whenever the
 /// network changes. A filter in front of it that accepts everything makes sure it never runs.
-pub fn hold(netlink: &mut Netlink, interface: u32) -> io::Result<()> {
-    let program = accept_everything()?;
+pub fn hold(netlink: &mut Netlink, interface: &str, bridge: bool) -> io::Result<()> {
+    let Some(index) = index(interface)? else { return Ok(()) };
+    if bridge {
+        let place = place(index, HOOKS, HOOKS_NUMBER, 0);
+        let request = Request::new(libc::RTM_NEWQDISC, libc::NLM_F_CREATE | libc::NLM_F_EXCL, &place);
+        ignore(netlink.change(request.attribute(TCA_KIND, b"clsact\0")), &[libc::EEXIST])?;
+    }
+    // r0 = TC_ACT_OK; exit
+    let accept_everything = bpf::load(&[0xb7, 0x95])?;
+    let hold = attach(netlink, index, COMING_IN, HOLD, &accept_everything);
+    if !bridge {
+        // Without hooks there is no shortcut either.
+        return ignore(hold, &[libc::ENOENT, libc::EINVAL, libc::EOPNOTSUPP]);
+    }
+    hold?;
+    for (way, program) in [COMING_IN, GOING_OUT].into_iter().zip(bridge::hotspot_programs()) {
+        attach(netlink, index, way, BRIDGE, &bpf::open(&program)?)?;
+    }
+    // Lets packets from outside have a destination on loopback. Those that really came with one are
+    // dropped by bpf2socks.
+    fs::write(local_routing(interface), "1")
+}
+
+/// Undoes [`hold`]. The place for programs stays, because others may be using it by now.
+pub fn release(netlink: &mut Netlink, interface: &str, bridge: bool) -> io::Result<()> {
+    let Some(index) = index(interface)? else { return Ok(()) };
+    if bridge {
+        fs::write(local_routing(interface), "0")?;
+    }
+    for way in [COMING_IN, GOING_OUT] {
+        const ALL: u32 = 0;
+        let request = Request::new(libc::RTM_DELTFILTER, 0, &place(index, way, ALL, FIRST));
+        let request = request.attribute(TCA_KIND, b"bpf\0");
+        ignore(netlink.change(request), &[libc::ENOENT, libc::EINVAL, libc::ENODEV])?;
+    }
+    Ok(())
+}
+
+/// Replaces the filter with this number if there is one.
+fn attach(netlink: &mut Netlink, interface: u32, way: u32, number: u32, program: &OwnedFd) -> io::Result<()> {
     let mut options = Vec::new();
     put(&mut options, TCA_BPF_FD, &program.as_raw_fd().to_ne_bytes());
     put(&mut options, TCA_BPF_NAME, b"xes2ray\0");
     put(&mut options, TCA_BPF_FLAGS, &TCA_BPF_FLAG_ACT_DIRECT.to_ne_bytes());
-    let request = Request::new(libc::RTM_NEWTFILTER, libc::NLM_F_CREATE | libc::NLM_F_EXCL, &filter(interface))
-        .attribute(TCA_KIND, b"bpf\0")
-        .attribute(TCA_OPTIONS, &options);
-    match netlink.change(request) {
-        // It is there already, or the interface has no hook for such programs.
-        Err(e) if matches!(e.raw_os_error(), Some(libc::EEXIST | libc::ENOENT | libc::EINVAL | libc::EOPNOTSUPP)) => {
-            Ok(())
-        }
-        result => result,
-    }
-}
-
-pub fn release(netlink: &mut Netlink, interface: u32) -> io::Result<()> {
-    let request = Request::new(libc::RTM_DELTFILTER, 0, &filter(interface)).attribute(TCA_KIND, b"bpf\0");
-    match netlink.change(request) {
-        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::EINVAL | libc::ENODEV)) => Ok(()),
-        result => result,
-    }
+    let request = Request::new(libc::RTM_NEWTFILTER, libc::NLM_F_CREATE, &place(interface, way, number, FIRST));
+    netlink.change(request.attribute(TCA_KIND, b"bpf\0").attribute(TCA_OPTIONS, &options))
 }
 
 /// `struct tcmsg`
-fn filter(interface: u32) -> [u8; 20] {
-    let info = FIRST << 16 | u32::from((libc::ETH_P_ALL as u16).to_be());
+fn place(interface: u32, parent: u32, number: u32, priority: u32) -> [u8; 20] {
+    let info = if priority == 0 { 0 } else { priority << 16 | u32::from((libc::ETH_P_ALL as u16).to_be()) };
     let mut bytes = [0; 20];
     bytes[4..8].copy_from_slice(&interface.to_ne_bytes());
-    bytes[12..16].copy_from_slice(&INCOMING.to_ne_bytes());
+    bytes[8..12].copy_from_slice(&number.to_ne_bytes());
+    bytes[12..16].copy_from_slice(&parent.to_ne_bytes());
     bytes[16..].copy_from_slice(&info.to_ne_bytes());
     bytes
 }
 
-/// Loads a program that says `TC_ACT_OK` to every packet.
-fn accept_everything() -> io::Result<OwnedFd> {
-    const BPF_PROG_LOAD: libc::c_int = 5;
-    const BPF_PROG_TYPE_SCHED_CLS: u32 = 3;
-    // r0 = 0; exit
-    const PROGRAM: [u64; 2] = [0xb7, 0x95];
-
-    /// The first members of `union bpf_attr`.
-    #[repr(C)]
-    struct Load {
-        kind: u32,
-        instructions: u32,
-        program: u64,
-        license: u64,
-        log: [u64; 2],
-        version: u64,
+fn ignore(result: io::Result<()>, codes: &[i32]) -> io::Result<()> {
+    match result {
+        Err(e) if e.raw_os_error().is_some_and(|code| codes.contains(&code)) => Ok(()),
+        result => result,
     }
-    let load = Load {
-        kind: BPF_PROG_TYPE_SCHED_CLS,
-        instructions: PROGRAM.len() as u32,
-        program: PROGRAM.as_ptr() as u64,
-        license: c"GPL".as_ptr() as u64,
-        log: [0; 2],
-        version: 0,
-    };
-    sys::owned(unsafe { libc::syscall(libc::SYS_bpf, BPF_PROG_LOAD, &load, size_of_val(&load)) } as i32)
+}
+
+/// None if the interface is gone, and everything on it.
+fn index(interface: &str) -> io::Result<Option<u32>> {
+    let name = CString::new(interface)?;
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    Ok((index != 0).then_some(index))
+}
+
+fn local_routing(interface: &str) -> String {
+    format!("/proc/sys/net/ipv4/conf/{interface}/route_localnet")
 }
 
 const SETTING: &str = "tether_offload_disabled";

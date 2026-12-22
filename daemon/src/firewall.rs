@@ -4,15 +4,18 @@
 //! only pass a handful of rules no matter how many apps are listed.
 
 use std::fmt::Write;
+use std::mem::discriminant;
 use std::process::Command;
 use std::time::Duration;
 
 use anyhow::Result;
 
+use crate::bridge::tokens;
 use crate::network::Network;
+use crate::process::GROUP;
 use crate::route::{EXPLICIT, Family, NET_ID, TO_PROXY};
 use crate::sys;
-use crate::xray::GROUP;
+use crate::xray::SOCKS_ADDRESS;
 
 /// Mark of every packet Xray sends. Its sockets carry it until the very last packet, also after
 /// Xray has closed them and nothing else tells whose they are.
@@ -20,6 +23,9 @@ pub const FROM_PROXY: u32 = 1 << 22;
 
 /// Mark of packets that are turned away so that apps try something else at once.
 const REFUSED: u32 = 1 << 23;
+
+/// What a packet can only have from us.
+const OUR_MARKS: u32 = TO_PROXY | REFUSED;
 
 /// Android sets this for system services and VPN apps, whose traffic must not go through a VPN, and
 /// for its own DNS queries.
@@ -34,13 +40,22 @@ const CLAT_USER: u32 = 1029;
 /// Prefix of all our chains.
 const OURS: &str = "XES_";
 
+/// How connections get to Xray.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Entrance {
+    /// The kernel hands them over at this port. Not every kernel can do that for IPv6.
+    Tproxy { port: u16, ipv6: bool },
+    /// bpf2socks takes them at this port before there is a packet. What still gets here has slipped
+    /// through and is refused.
+    Bridge { port: u16 },
+    /// Not at all. They are refused.
+    Closed,
+}
+
 /// What to do with whom.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Policy {
-    /// Where Xray takes connections. Without it everything that would use the proxy is refused.
-    pub port: Option<u16>,
-    /// The same for IPv6, which not every kernel can hand over.
-    pub port6: Option<u16>,
+    pub entrance: Entrance,
     /// Ranges of user IDs, and whether they are the only ones that use the proxy or the only ones that do not.
     pub users: Vec<(u32, u32)>,
     pub only_users: bool,
@@ -54,11 +69,16 @@ pub struct Policy {
 }
 
 impl Policy {
+    /// The port for TPROXY.
     fn port(&self, family: Family) -> Option<u16> {
-        match family {
-            Family::V4 => self.port,
-            Family::V6 => self.port6,
+        match self.entrance {
+            Entrance::Tproxy { port, ipv6 } if ipv6 || family == Family::V4 => Some(port),
+            _ => None,
         }
+    }
+
+    pub fn uses_bridge(&self) -> bool {
+        matches!(self.entrance, Entrance::Bridge { .. })
     }
 
     /// Whether only DNS may use the proxy.
@@ -68,7 +88,8 @@ impl Policy {
 
     /// Whether every connection would be treated the same as by `other`.
     pub fn judges_like(&self, other: &Self) -> bool {
-        Self { port: other.port, port6: other.port6, ..self.clone() } == *other
+        discriminant(&self.entrance) == discriminant(&other.entrance)
+            && Self { entrance: other.entrance, ..self.clone() } == *other
     }
 }
 
@@ -177,7 +198,7 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
 
     let mut table = Table::new("mangle");
     table.chain("XES_MARK", &[&format!("-j MARK --set-xmark {TO_PROXY:#x}/{TO_PROXY:#x}")]);
-    table.chain("XES_UNMARK", &[&format!("-j MARK --set-xmark 0x0/{TO_PROXY:#x}")]);
+    table.chain("XES_UNMARK", &[&format!("-j MARK --set-xmark 0x0/{OUR_MARKS:#x}")]);
     table.chain("XES_REFUSE", &[&format!("-j MARK --set-xmark {REFUSED:#x}/{REFUSED:#x}")]);
     table.chain("XES_DIRECT", &[&format!("-j CONNMARK --set-xmark {direct:#x}/{VERDICT:#x}")]);
     table.chain("XES_PROXY", &[&format!("-j CONNMARK --set-xmark {proxied:#x}/{VERDICT:#x}"), "-j XES_MARK"]);
@@ -188,7 +209,7 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
         &[
             &format!("-m mark --mark {FROM_PROXY:#x}/{FROM_PROXY:#x} -j RETURN"),
             // The kernel answers with the mark of what it answers to.
-            &format!("-m mark --mark {TO_PROXY:#x}/{TO_PROXY:#x} -g XES_UNMARK"),
+            &format!("-m mark ! --mark 0x0/{OUR_MARKS:#x} -g XES_UNMARK"),
             "-o lo -j RETURN",
             &format!("-m connmark --mark {proxied:#x}/{VERDICT:#x} -g XES_MARK"),
             &format!("-m connmark --mark {direct:#x}/{VERDICT:#x} -j RETURN"),
@@ -259,22 +280,26 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
 
     if policy.hotspot && !network.tethered.is_empty() {
         table.chain("XES_TETHER", &[]);
-        if port.is_some() {
-            for protocol in ["udp", "tcp"] {
-                table.rule("XES_TETHER", format_args!("-p {protocol} --dport 53 -g XES_IN"));
-            }
-            for range in network.local(family) {
-                table.rule("XES_TETHER", format_args!("-d {range} -j RETURN"));
-            }
-            for port in IPSEC {
-                table.rule("XES_TETHER", format_args!("-p udp --dport {port} -j RETURN"));
-            }
-            if !policy.quic {
-                table.rule("XES_TETHER", format_args!("-p udp --dport 443 -j RETURN"));
-            }
-            if !policy.only_dns(family) {
-                table.rule("XES_TETHER", format_args!("-g XES_IN"));
-            }
+        if policy.uses_bridge() {
+            // The programs of bpf2socks have seen these already.
+            table.rule("XES_TETHER", format_args!("-d {} -j RETURN", tokens(family)));
+        }
+        let use_proxy = if port.is_some() { "XES_IN" } else { "XES_REFUSE" };
+        for protocol in ["udp", "tcp"] {
+            table.rule("XES_TETHER", format_args!("-p {protocol} --dport 53 -g {use_proxy}"));
+        }
+        for range in network.local(family) {
+            table.rule("XES_TETHER", format_args!("-d {range} -j RETURN"));
+        }
+        for port in IPSEC {
+            table.rule("XES_TETHER", format_args!("-p udp --dport {port} -j RETURN"));
+        }
+        if !policy.quic {
+            table.rule("XES_TETHER", format_args!("-p udp --dport 443 -g XES_REFUSE"));
+        }
+        let rest = if policy.only_dns(family) { "XES_REFUSE" } else { use_proxy };
+        for protocol in ["tcp", "udp"] {
+            table.rule("XES_TETHER", format_args!("-p {protocol} -g {rest}"));
         }
         for interface in &network.tethered {
             table.enter("PREROUTING", format_args!("-i {interface} -j XES_TETHER"));
@@ -296,28 +321,28 @@ fn filter(family: Family, policy: &Policy, network: &Network) -> Table {
         "XES_REJECT",
         &["-p tcp -j REJECT --reject-with tcp-reset", &format!("-j REJECT --reject-with {unreachable}")],
     );
-    // The answer carries the mark as well, but it goes to loopback.
-    table.enter("OUTPUT", format_args!("! -o lo -m mark --mark {REFUSED:#x}/{REFUSED:#x} -j XES_REJECT"));
-    if let Some(port) = policy.port(family) {
-        for protocol in ["tcp", "udp"] {
-            // Only the kernel hands connections to Xray. To apps the port looks closed.
-            table.enter(
-                "OUTPUT",
-                format_args!("-o lo -d {} -p {protocol} --dport {port} -j XES_REJECT", loopback(family)),
-            );
+    let refused = format!("-m mark --mark {REFUSED:#x}/{REFUSED:#x} -j XES_REJECT");
+    table.enter("OUTPUT", format_args!("{refused}"));
+    if policy.hotspot && !network.tethered.is_empty() {
+        table.enter("FORWARD", format_args!("{refused}"));
+    }
+    // To everyone but those they are meant for, our ports look closed.
+    for protocol in ["tcp", "udp"] {
+        if let Some(port) = policy.port(family) {
+            let address = loopback(family);
+            table.enter("OUTPUT", format_args!("-o lo -d {address} -p {protocol} --dport {port} -j XES_REJECT"));
+        }
+        if let Entrance::Bridge { port } = policy.entrance {
+            let others = format!("-p {protocol} --dport {port} ! -d {} -j XES_REJECT", tokens(family));
+            table.enter("OUTPUT", format_args!("-o lo {others}"));
+            table.enter("INPUT", format_args!("! -i lo {others}"));
         }
     }
-    if policy.hotspot {
-        for interface in &network.tethered {
-            let refused: &[&str] = match policy.port(family) {
-                None => &["-p tcp", "-p udp"],
-                Some(_) if policy.only_dns(family) => &["-p tcp", "-p udp"],
-                Some(_) if !policy.quic => &["-p udp --dport 443"],
-                Some(_) => &[],
-            };
-            for packets in refused {
-                table.enter("FORWARD", format_args!("-i {interface} {packets} -j XES_REJECT"));
-            }
+    if family == Family::V4 && policy.uses_bridge() {
+        // Later packets of a connection may have no owner any more.
+        for packets in ["-p tcp --syn", "-p udp"] {
+            let others = format!("{packets} -m owner ! --gid-owner {GROUP}");
+            table.enter("OUTPUT", format_args!("-o lo -d {SOCKS_ADDRESS} {others} -j XES_REJECT"));
         }
     }
     table

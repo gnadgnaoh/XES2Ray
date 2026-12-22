@@ -4,7 +4,9 @@
 use std::io;
 use std::net::IpAddr;
 
+use crate::bridge::tokens;
 use crate::netlink::{Message, Netlink, Request, attributes, number, u32_at};
+use crate::network::Range;
 
 /// Mark of packets on their way to the proxy. Android keeps its own data in the lower 21 bits.
 pub const TO_PROXY: u32 = 1 << 21;
@@ -73,22 +75,43 @@ fn proxy_rule(kind: u16, flags: i32, family: Family) -> Request {
         .attribute(FRA_PROTOCOL, &[PROTOCOL])
 }
 
+/// Everything counts as an address of the phone, so marked packets come back in through loopback.
 fn proxy_route(kind: u16, flags: i32, family: Family) -> Request {
-    // Everything counts as an address of the phone, so marked packets come back in through loopback.
-    Request::new(kind, flags, &header(family, 0, TABLE, PROTOCOL, libc::RT_SCOPE_HOST, libc::RTN_LOCAL, 0))
-        .number(libc::RTA_TABLE, TABLE)
-        .number(libc::RTA_OIF, LOOPBACK)
+    local_route(kind, flags, family, 0, TABLE)
+}
+
+/// The addresses that bpf2socks makes up for IPv6. Those for IPv4 are on loopback anyway.
+fn token_route(kind: u16, flags: i32) -> Request {
+    let Range { address, prefix } = tokens(Family::V6);
+    let route = local_route(kind, flags, Family::V6, prefix, libc::RT_TABLE_LOCAL.into());
+    match address {
+        IpAddr::V4(address) => route.attribute(libc::RTA_DST, &address.octets()),
+        IpAddr::V6(address) => route.attribute(libc::RTA_DST, &address.octets()),
+    }
+}
+
+fn local_route(kind: u16, flags: i32, family: Family, prefix: u8, table: u32) -> Request {
+    let header = header(family, prefix, table, PROTOCOL, libc::RT_SCOPE_HOST, libc::RTN_LOCAL, 0);
+    Request::new(kind, flags, &header).number(libc::RTA_TABLE, table).number(libc::RTA_OIF, LOOPBACK)
+}
+
+const CREATE: i32 = libc::NLM_F_CREATE | libc::NLM_F_EXCL;
+
+fn create(netlink: &mut Netlink, request: Request) -> io::Result<()> {
+    match netlink.change(request) {
+        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => Ok(()),
+        result => result,
+    }
+}
+
+pub fn add_tokens(netlink: &mut Netlink) -> io::Result<()> {
+    create(netlink, token_route(libc::RTM_NEWROUTE, CREATE))
 }
 
 /// Sends marked packets to loopback, where TPROXY picks them up.
 pub fn add(netlink: &mut Netlink, family: Family) -> io::Result<()> {
-    let create = libc::NLM_F_CREATE | libc::NLM_F_EXCL;
-    for request in [proxy_route(libc::RTM_NEWROUTE, create, family), proxy_rule(libc::RTM_NEWRULE, create, family)] {
-        match netlink.change(request) {
-            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
-            result => result?,
-        }
-    }
+    create(netlink, proxy_route(libc::RTM_NEWROUTE, CREATE, family))?;
+    create(netlink, proxy_rule(libc::RTM_NEWRULE, CREATE, family))?;
     // Old kernels ignore what they do not know instead of refusing it.
     if rules(netlink, family)?.iter().any(Rule::is_ours) {
         Ok(())
@@ -101,10 +124,17 @@ pub fn remove(netlink: &mut Netlink, family: Family) -> io::Result<()> {
     while rules(netlink, family)?.iter().any(Rule::is_ours) {
         netlink.change(proxy_rule(libc::RTM_DELRULE, 0, family))?;
     }
-    match netlink.change(proxy_route(libc::RTM_DELROUTE, 0, family)) {
-        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(()),
-        result => result,
+    let mut routes = vec![proxy_route(libc::RTM_DELROUTE, 0, family)];
+    if family == Family::V6 {
+        routes.push(token_route(libc::RTM_DELROUTE, 0));
     }
+    for route in routes {
+        match netlink.change(route) {
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
+            result => result?,
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Default, PartialEq)]

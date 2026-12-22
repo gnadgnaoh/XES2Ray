@@ -1,36 +1,37 @@
 //! The Xray process and its control sockets.
 
-use std::fs::{self, File, Permissions};
-use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::fs::{self, Permissions};
+use std::io::{BufRead, BufReader, Write};
+use std::net::Ipv4Addr;
 use std::ops::AddAssign;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
-use std::{env, io};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::firewall::FROM_PROXY;
-use crate::sys::{self, check};
+use crate::process::{self, GROUP, Process, Program, Rights, free_port, listeners};
+use crate::sys;
 
-/// User and group of the Xray process. Android gives this number to nobody, keeps no firewall rules
-/// for it because it is below 10000, and does not count it as part of an app.
-pub const USER: u32 = 8642;
-pub const GROUP: u32 = USER;
-
-/// Old Android kernels only let this group use the network.
-const INTERNET_GROUP: u32 = 3003;
+/// User of the Xray process. Android keeps no firewall rules for it because it is below 10000, and
+/// does not count it as part of an app.
+pub const USER: u32 = GROUP;
 
 /// Binding to the original port, transparent sockets, socket marks.
 const CAPABILITIES: [u32; 3] = [10, 12, 13];
 
-const OPEN_FILES: u64 = 65536;
+/// Tags of the inbounds that take connections, by the way these get there.
+const TPROXY4: &str = "tproxy4";
+const TPROXY6: &str = "tproxy6";
+const SOCKS: &str = "socks";
+
+/// Where Xray talks SOCKS. An address of its own lets the firewall tell what goes there, also the
+/// packets for ports that Xray opens later.
+pub const SOCKS_ADDRESS: Ipv4Addr = Ipv4Addr::new(127, 86, 0, 1);
 
 /// Outbounds that belong to a server have one of these at the start of their tag.
 const SERVER_TAGS: [&str; 2] = ["px-", "hop-"];
@@ -41,138 +42,54 @@ const DOWNLOAD: &str = "/streamSettings/xhttpSettings/downloadSettings";
 /// Balancer that everything for the proxy goes to.
 const BALANCER: &str = "proxy";
 
-/// The Xray program. It stays open, so it can be started again after an update has replaced the file.
-pub struct Program(File);
-
-impl Program {
-    pub fn open(path: &Path) -> Result<Self> {
-        File::open(path).map(Self).with_context(|| format!("cannot open {}", path.display()))
-    }
-
-    fn command(&self) -> Command {
-        let mut command = Command::new(format!("/proc/self/fd/{}", self.0.as_raw_fd()));
-        command.arg0("xray");
-        command
-    }
-}
-
 pub struct Xray {
-    child: Child,
-    output: OwnedFd,
+    pub process: Process,
     /// Working directory, the only place it can write to.
     directory: PathBuf,
+    /// Where it takes connections, on loopback.
     pub port: u16,
     /// Without IPv6 support in the kernel it only listens on IPv4.
     pub ipv6: bool,
-    pub started: Instant,
     config: Value,
     /// Tags of the outbounds of the current server.
     server: Vec<String>,
     changes: u32,
 }
 
-impl AsRawFd for Xray {
-    /// Becomes readable when there is something for the log.
-    fn as_raw_fd(&self) -> RawFd {
-        self.output.as_raw_fd()
-    }
-}
-
 impl Xray {
-    /// Starts Xray and waits until it takes connections. `log` gets what it prints.
-    pub fn start(program: &Program, config: &Value, directory: PathBuf, log: &mut dyn FnMut(&[u8])) -> Result<Self> {
-        let ipv6 = std::net::UdpSocket::bind("[::1]:0").is_ok();
-        let port = free_port(ipv6)?;
+    /// Starts Xray and waits until it takes connections. With `port` it listens next to another one,
+    /// to take over from it. `log` gets what it prints.
+    pub fn start(
+        program: &Program,
+        config: &Value,
+        directory: PathBuf,
+        port: Option<u16>,
+        log: &mut dyn FnMut(&[u8]),
+    ) -> Result<Self> {
+        let ipv6 = process::has_ipv6();
+        let port = match port {
+            Some(port) => port,
+            None => free_port(ipv6)?,
+        };
         let mut complete = config.clone();
         prepare(&mut complete, port, ipv6);
 
         // Without ambient capabilities only root can use transparent sockets.
-        let user = if ambient_capabilities() { USER } else { 0 };
+        let user = if process::ambient_capabilities() { USER } else { 0 };
         make_private(&directory, user)?;
 
-        let (output, input) = pipe()?;
-        let parent = std::process::id();
-        let memory = memory_limit();
         let mut command = program.command();
-        command
-            .args(["run", "-c", "stdin:"])
-            .current_dir(&directory)
-            .env_clear()
-            .envs(env::vars_os().filter(|(name, _)| name.to_string_lossy().starts_with("ANDROID_")))
-            .env("PATH", env::var_os("PATH").unwrap_or_default())
-            .env("HOME", HERE)
-            .env("TMPDIR", HERE)
-            .env("XRAY_LOCATION_ASSET", HERE)
-            .stdin(in_memory(&serde_json::to_vec(&complete)?)?)
-            .stdout(input.try_clone()?)
-            .stderr(input);
-        unsafe { command.pre_exec(move || confine(user, memory, parent)) };
-        let child = command.spawn().context("cannot run Xray")?;
-        // It holds the other end of the pipe, and would keep us from noticing that Xray is gone.
-        drop(command);
+        command.args(["run", "-c", "stdin:"]).current_dir(&directory);
+        for variable in ["HOME", "TMPDIR", "XRAY_LOCATION_ASSET"] {
+            command.env(variable, HERE);
+        }
+        let entrances: Vec<_> = entrances(&complete).into_iter().map(|table| (table, listeners(table, port))).collect();
+        let rights = Rights { user, capabilities: &CAPABILITIES, last_signal: libc::SIGKILL };
+        let mut process = Process::start(program, command, &serde_json::to_vec(&complete)?, rights)?;
+        process.wait_until(|| entrances.iter().all(|&(table, before)| listeners(table, port) > before), log)?;
 
         let server = tags(&complete);
-        let mut xray = Self {
-            child,
-            output,
-            directory,
-            port,
-            ipv6,
-            started: Instant::now(),
-            config: config.clone(),
-            server,
-            changes: 0,
-        };
-        xray.wait_until_ready(log)?;
-        Ok(xray)
-    }
-
-    fn wait_until_ready(&mut self, log: &mut dyn FnMut(&[u8])) -> Result<()> {
-        const LIMIT: Duration = Duration::from_secs(20);
-        let mut printed = Vec::new();
-        loop {
-            let ready = is_listening(self.port, self.ipv6);
-            let before = printed.len();
-            let alive = self.read_output(&mut printed);
-            log(&printed[before..]);
-            if ready && alive {
-                return Ok(());
-            }
-            if !alive || self.started.elapsed() > LIMIT {
-                let end = self.stop();
-                bail!("{}", reason(&printed).unwrap_or(end));
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    /// Returns whether there can be more. The output ends together with the process.
-    pub fn read_output(&self, into: &mut Vec<u8>) -> bool {
-        match sys::read_available(&self.output, into) {
-            Ok(count) => count > 0,
-            Err(e) => e.kind() == io::ErrorKind::WouldBlock,
-        }
-    }
-
-    /// Makes sure that the process ends, and tells how it did.
-    pub fn stop(&mut self) -> String {
-        const LIMIT: Duration = Duration::from_secs(2);
-        let asked = Instant::now();
-        // The number of a process that has ended may belong to another one by now.
-        if matches!(self.child.try_wait(), Ok(None)) {
-            unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
-        }
-        loop {
-            match self.child.try_wait() {
-                Ok(None) if asked.elapsed() > LIMIT => {
-                    let _ = self.child.kill();
-                }
-                Ok(None) => {}
-                Ok(Some(status)) => return format!("Xray ended with {status}"),
-                Err(e) => return format!("Xray is lost: {e}"),
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        Ok(Self { process, directory, port, ipv6, config: config.clone(), server, changes: 0 })
     }
 
     /// Whether `config` only differs in the server, so that it can be swapped in place.
@@ -202,6 +119,12 @@ impl Xray {
         self.config = config.clone();
         let old: Vec<_> = old.iter().map(String::as_str).collect();
         self.api(program, "rmo", &old, &[])
+    }
+
+    /// Takes no more connections from bpf2socks, so that they all go to another one at the same port.
+    /// Open ones stay.
+    pub fn close_door(&self, program: &Program) -> Result<()> {
+        self.api(program, "rmi", &[SOCKS], &[])
     }
 
     fn api(&self, program: &Program, action: &str, arguments: &[&str], input: &[u8]) -> Result<()> {
@@ -266,12 +189,6 @@ impl AddAssign for Traffic {
     }
 }
 
-impl Drop for Xray {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
 /// The working directory, seen from inside. Its real path leads through directories of root.
 const HERE: &str = "/proc/self/cwd";
 
@@ -287,9 +204,16 @@ fn prepare(config: &mut Value, port: u16, ipv6: bool) {
     if let Some(inbounds) = config["inbounds"].as_array_mut() {
         inbounds.retain(|inbound| ipv6 || inbound["listen"] != "::1");
         for inbound in inbounds {
-            if tag(inbound).starts_with("tproxy") {
-                inbound["port"] = port.into();
-                mark(&mut inbound["streamSettings"]);
+            match tag(inbound) {
+                TPROXY4 | TPROXY6 => {
+                    inbound["port"] = port.into();
+                    mark(&mut inbound["streamSettings"]);
+                }
+                SOCKS => {
+                    inbound["listen"] = SOCKS_ADDRESS.to_string().into();
+                    inbound["port"] = port.into();
+                }
+                _ => {}
             }
         }
     }
@@ -297,6 +221,20 @@ fn prepare(config: &mut Value, port: u16, ipv6: bool) {
         mark(&mut outbound["streamSettings"]);
         outbound.pointer_mut(DOWNLOAD).map(mark);
     }
+}
+
+/// The kernel's lists in which the sockets show up that Xray takes connections with.
+fn entrances(config: &Value) -> Vec<&'static str> {
+    let mut tables = Vec::new();
+    for inbound in config["inbounds"].as_array().into_iter().flatten() {
+        tables.extend_from_slice(match tag(inbound) {
+            TPROXY4 => &["tcp", "udp"],
+            TPROXY6 => &["tcp6", "udp6"],
+            SOCKS => &["tcp"],
+            _ => &[],
+        });
+    }
+    tables
 }
 
 fn outbounds(config: &Value) -> impl Iterator<Item = &Value> {
@@ -339,45 +277,6 @@ fn rename(config: &mut Value, end: &str) {
     }
 }
 
-/// The last thing Xray said, without the time in front.
-fn reason(printed: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(printed);
-    let line = text.lines().rev().find(|line| !line.trim().is_empty())?;
-    Some(line.trim().trim_start_matches("Failed to start: ").to_owned())
-}
-
-/// A port on loopback that nothing uses. Below the range from which connections get theirs.
-fn free_port(ipv6: bool) -> Result<u16> {
-    use std::hash::{BuildHasher, Hasher, RandomState};
-    use std::net::{TcpListener, UdpSocket};
-    for _ in 0..100 {
-        let port = 10_000 + (RandomState::new().build_hasher().finish() % 20_000) as u16;
-        let free =
-            |address: &str| TcpListener::bind((address, port)).is_ok() && UdpSocket::bind((address, port)).is_ok();
-        if free("127.0.0.1") && (!ipv6 || free("::1")) {
-            return Ok(port);
-        }
-    }
-    bail!("no free port")
-}
-
-/// Whether something takes TCP connections and UDP packets at `port`.
-fn is_listening(port: u16, ipv6: bool) -> bool {
-    /// States of listening TCP sockets and of UDP sockets without a peer.
-    const TCP: (&str, &str) = ("tcp", "0A");
-    const UDP: (&str, &str) = ("udp", "07");
-    let end = format!(":{port:04X}");
-    let open = |(protocol, state): (&str, &str), version: &str| {
-        fs::read_to_string(format!("/proc/net/{protocol}{version}")).is_ok_and(|table| {
-            table.lines().any(|line| {
-                let mut fields = line.split_ascii_whitespace().skip(1);
-                fields.next().is_some_and(|local| local.ends_with(&end)) && fields.nth(1) == Some(state)
-            })
-        })
-    };
-    [TCP, UDP].iter().all(|&protocol| open(protocol, "") && (!ipv6 || open(protocol, "6")))
-}
-
 /// Creates `directory` for `user` alone, without anything left from before.
 fn make_private(directory: &Path, user: u32) -> Result<()> {
     if directory.exists() {
@@ -386,93 +285,6 @@ fn make_private(directory: &Path, user: u32) -> Result<()> {
     fs::create_dir(directory)?;
     fs::set_permissions(directory, Permissions::from_mode(0o700))?;
     std::os::unix::fs::chown(directory, Some(user), Some(GROUP))?;
-    Ok(())
-}
-
-/// A file that only exists in memory, so secrets of the config are not written anywhere.
-fn in_memory(content: &[u8]) -> io::Result<Stdio> {
-    // Called by number because the C library of old Android versions does not have it.
-    let fd =
-        sys::owned(unsafe { libc::syscall(libc::SYS_memfd_create, c"config".as_ptr(), libc::MFD_CLOEXEC) } as i32)?;
-    let mut file = File::from(fd);
-    file.write_all(content)?;
-    file.seek(SeekFrom::Start(0))?;
-    Ok(file.into())
-}
-
-/// A pipe whose reading end never blocks.
-fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let (read, write) = io::pipe()?;
-    sys::set_nonblocking(&read)?;
-    Ok((read.into(), write.into()))
-}
-
-fn ambient_capabilities() -> bool {
-    let result = unsafe { libc::prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_IS_SET, CAPABILITIES[0], 0, 0) };
-    result >= 0
-}
-
-/// Xray may take an eighth of the memory. Without a limit a slow server could fill all of it with
-/// uploads that wait to be sent.
-fn memory_limit() -> u64 {
-    const MIB: u64 = 1 << 20;
-    let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) }.max(0) as u64;
-    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(0) as u64;
-    (pages * size / 8).clamp(256 * MIB, 1024 * MIB)
-}
-
-/// Gives up everything Xray does not need. Runs in the new process, where only plain system calls
-/// are allowed.
-fn confine(user: u32, memory: u64, parent: u32) -> io::Result<()> {
-    #[repr(C)]
-    struct Header {
-        version: u32,
-        pid: i32,
-    }
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Sets {
-        effective: u32,
-        permitted: u32,
-        inheritable: u32,
-    }
-    const VERSION: u32 = 0x2008_0522;
-
-    unsafe {
-        // The daemon blocks the signals it reads from a descriptor, and a new process would, too.
-        let mut none: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut none);
-        check(libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut()))?;
-        for (limit, value) in [(libc::RLIMIT_NOFILE, OPEN_FILES), (libc::RLIMIT_DATA, memory), (libc::RLIMIT_CORE, 0)] {
-            let value = libc::rlimit { rlim_cur: value as _, rlim_max: value as _ };
-            // Not everyone may raise a limit. Xray works with less, too.
-            libc::setrlimit(limit, &value);
-        }
-        for capability in (0..64).filter(|number| !CAPABILITIES.contains(number)) {
-            // Fails for numbers the kernel does not know.
-            libc::prctl(libc::PR_CAPBSET_DROP, capability, 0, 0, 0);
-        }
-        check(libc::setgroups(1, &INTERNET_GROUP))?;
-        check(libc::setresgid(GROUP, GROUP, GROUP))?;
-        if user != 0 {
-            check(libc::prctl(libc::PR_SET_KEEPCAPS, 1, 0, 0, 0))?;
-            check(libc::setresuid(user, user, user))?;
-            let mask = CAPABILITIES.iter().fold(0, |mask, number| mask | 1 << number);
-            let sets = [
-                Sets { effective: mask, permitted: mask, inheritable: mask },
-                Sets { effective: 0, permitted: 0, inheritable: 0 },
-            ];
-            check(libc::syscall(libc::SYS_capset, &Header { version: VERSION, pid: 0 }, &sets) as i32)?;
-            for capability in CAPABILITIES {
-                check(libc::prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_RAISE, capability, 0, 0))?;
-            }
-        }
-        // Xray must not outlive the daemon. Changing the user clears this, so it comes last.
-        check(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL))?;
-        if libc::getppid() as u32 != parent {
-            return Err(io::Error::from_raw_os_error(libc::ESRCH));
-        }
-    }
     Ok(())
 }
 
@@ -540,12 +352,5 @@ mod tests {
         let outbounds = json!({ "px-a": numbers(1, 10), "px-b~1": numbers(2, 20), "hop-c": numbers(5, 50), "direct": numbers(3, 30) });
         assert_eq!(Traffic::of(&outbounds), Traffic { up: 3, down: 30, direct_up: 3, direct_down: 30 });
         assert_eq!(Traffic::of(&Value::Null), Traffic::default());
-    }
-
-    #[test]
-    fn the_reason_is_the_last_line() {
-        let printed = b"Xray 26\nFailed to start: main: no port\n\n";
-        assert_eq!(reason(printed).unwrap(), "main: no port");
-        assert_eq!(reason(b"\n"), None);
     }
 }

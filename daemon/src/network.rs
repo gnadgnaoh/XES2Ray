@@ -83,7 +83,7 @@ pub struct Network {
     /// Interfaces whose clients share the connection: hotspot, USB, Bluetooth.
     pub tethered: Vec<String>,
     /// Directly connected ranges that do not count as private.
-    connected: Vec<Range>,
+    pub connected: Vec<Range>,
     /// The phone's own addresses towards the internet.
     pub addresses: Vec<IpAddr>,
 }
@@ -117,6 +117,11 @@ impl Network {
     pub fn local(&self, family: Family) -> impl Iterator<Item = &Range> {
         PRIVATE.iter().chain(&self.connected).filter(move |range| Family::of(&range.address) == family)
     }
+}
+
+/// Destinations that are nearby on every network.
+pub fn private(family: Family) -> impl Iterator<Item = &'static Range> {
+    PRIVATE.iter().filter(move |range| Family::of(&range.address) == family)
 }
 
 fn connected(addresses: &[Address]) -> Vec<Range> {

@@ -1,6 +1,8 @@
 //! `xes2rayd` runs Xray and leads the phone's traffic into it.
 
 mod android;
+mod bpf;
+mod bridge;
 mod ctl;
 mod daemon;
 mod diag;
@@ -11,6 +13,7 @@ mod log;
 mod netlink;
 mod network;
 mod probe;
+mod process;
 mod route;
 mod server;
 mod state;

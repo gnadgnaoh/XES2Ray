@@ -1,12 +1,11 @@
 //! Keeps the kernel in line with a policy: routes, firewall, hotspot shortcuts and TCP settings.
 
 use std::collections::BTreeMap;
-use std::ffi::CString;
 use std::{fs, io};
 
 use anyhow::{Context, Result};
 
-use crate::firewall::{self, Policy};
+use crate::firewall::{self, Entrance, Policy};
 use crate::netlink::Netlink;
 use crate::network::Network;
 use crate::route::{self, Family, Rule};
@@ -16,6 +15,10 @@ use crate::xray::USER;
 pub struct Kernel {
     netlink: Netlink,
     current: Option<(Policy, Network)>,
+    /// Whether the rules may be other than those for `current`. An earlier daemon can have left some.
+    pub stale: bool,
+    /// Interfaces of hotspots whose clients use the proxy, and whether they do so by way of bpf2socks.
+    held: Vec<(String, bool)>,
     generation: u8,
     /// Why IPv6 cannot go through the proxy, if there is a reason.
     pub without_ipv6: Option<String>,
@@ -23,7 +26,8 @@ pub struct Kernel {
 
 impl Kernel {
     pub fn open() -> io::Result<Self> {
-        Ok(Self { netlink: Netlink::open(libc::NETLINK_ROUTE)?, current: None, generation: 0, without_ipv6: None })
+        let netlink = Netlink::open(libc::NETLINK_ROUTE)?;
+        Ok(Self { netlink, current: None, stale: true, held: Vec::new(), generation: 0, without_ipv6: None })
     }
 
     /// Whether a daemon that did not end well has left rules behind. Routes are set first and removed
@@ -35,32 +39,37 @@ impl Kernel {
     /// Looks at the phone's connections.
     pub fn network(&mut self) -> io::Result<Network> {
         let mut rules = route::rules(&mut self.netlink, Family::V4)?;
-        if !rules.iter().any(Rule::is_ours) {
-            // When netd restarts it removes the rules of everyone.
-            self.current = None;
-        }
+        // When netd restarts it removes the rules of everyone.
+        self.stale |= self.current.is_some() && !rules.iter().any(Rule::is_ours);
         rules.extend(route::rules(&mut self.netlink, Family::V6).unwrap_or_default());
         Network::look(&mut self.netlink, USER, &rules)
     }
 
     /// Makes the kernel follow `policy`. None removes every trace.
     pub fn follow(&mut self, policy: Option<(&Policy, &Network)>) -> Result<()> {
-        if policy == self.current.as_ref().map(|(policy, network)| (policy, network)) {
+        if !self.stale && policy == self.current.as_ref().map(|(policy, network)| (policy, network)) {
             return Ok(());
         }
-        let released = self.current.take();
+        self.stale = true;
+        let held = policy.map_or_else(Vec::new, |(policy, network)| {
+            let tethered = network.tethered.iter().filter(|_| policy.hotspot);
+            tethered.map(|name| (name.clone(), policy.uses_bridge())).collect()
+        });
+        for (name, bridge) in self.held.extract_if(.., |interface| !held.contains(interface)) {
+            tether::release(&mut self.netlink, &name, bridge).with_context(|| format!("cannot release {name}"))?;
+        }
         match policy {
             Some((policy, network)) => {
-                if released.as_ref().is_some_and(|(old, _)| !old.judges_like(policy)) {
+                if self.current.as_ref().is_some_and(|(old, _)| !old.judges_like(policy)) {
                     self.generation = self.generation.wrapping_add(1);
                 }
                 self.enforce(Family::V4, policy, network)?;
                 // Phones where IPv6 cannot be handed over still need a proxy, and IPv6 has to stay shut.
                 if let Err(e) = self.enforce(Family::V6, policy, network) {
                     self.without_ipv6 = Some(format!("{e:#}"));
-                    let _ = self.enforce(Family::V6, &Policy { port6: None, ..policy.clone() }, network);
+                    let closed = Policy { entrance: Entrance::Closed, ..policy.clone() };
+                    let _ = self.enforce(Family::V6, &closed, network);
                 }
-                self.hold_shortcuts(policy, network)?;
             }
             None => {
                 for family in Family::BOTH {
@@ -72,34 +81,21 @@ impl Kernel {
                 }
             }
         }
-        for name in released.iter().flat_map(|(_, network)| &network.tethered) {
-            if !policy.is_some_and(|(policy, network)| policy.hotspot && network.tethered.contains(name)) {
-                self.on_interface(name, tether::release)?;
-            }
+        self.held = held;
+        for (name, bridge) in &self.held {
+            tether::hold(&mut self.netlink, name, *bridge).with_context(|| format!("cannot take over {name}"))?;
         }
         self.current = policy.map(|(policy, network)| (policy.clone(), network.clone()));
+        self.stale = false;
         Ok(())
     }
 
     fn enforce(&mut self, family: Family, policy: &Policy, network: &Network) -> Result<()> {
         route::add(&mut self.netlink, family).context("cannot set up routing")?;
+        if family == Family::V6 && policy.uses_bridge() {
+            route::add_tokens(&mut self.netlink).context("cannot set up routing for bpf2socks")?;
+        }
         firewall::apply(family, Some((policy, network, self.generation)))
-    }
-
-    fn hold_shortcuts(&mut self, policy: &Policy, network: &Network) -> Result<()> {
-        for name in network.tethered.iter().filter(|_| policy.hotspot) {
-            self.on_interface(name, tether::hold).with_context(|| format!("cannot take over {name}"))?;
-        }
-        Ok(())
-    }
-
-    /// Does nothing if the interface is gone.
-    fn on_interface(&mut self, name: &str, action: fn(&mut Netlink, u32) -> io::Result<()>) -> io::Result<()> {
-        let name = CString::new(name)?;
-        match unsafe { libc::if_nametoindex(name.as_ptr()) } {
-            0 => Ok(()),
-            index => action(&mut self.netlink, index),
-        }
     }
 }
 

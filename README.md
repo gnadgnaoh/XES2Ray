@@ -6,7 +6,8 @@ App Xray cho Android, viết mới hoàn toàn bằng Kotlin và Rust. App chạ
 
 ## Mục tiêu
 
-- **Root TPROXY:** nhân Linux chuyển thẳng kết nối của app cho Xray, không qua TUN và không cần đổi địa chỉ. Dùng được trên nhân 3.18 trở lên với Magisk, KernelSU, KernelSU-Next và APatch.
+- **Root TPROXY** (mặc định): nhân Linux chuyển thẳng kết nối của app cho Xray, không qua TUN và không cần đổi địa chỉ. Dùng được trên nhân 3.18 trở lên với Magisk, KernelSU, KernelSU-Next và APatch.
+- **Root BPF2SOCKS:** chương trình eBPF của [bpf2socks](https://github.com/Asterisk4Magisk/bpf2socks) đổi hướng kết nối ngay lúc app mở nó, rồi chuyển cho Xray qua SOCKS5. Cần nhân 5.2 trở lên, hoặc nhân cũ hơn đã được thêm các hook cgroup này.
 - **Chế độ VPN** cho máy không root.
 - **Đỡ pin:** mọi thứ chạy theo sự kiện. Khi tắt màn hình, app không tự đánh thức máy.
 - **Tùy chỉnh đủ mọi trường của server VLESS**, có giải thích và kiểm lỗi. Bộ test so kết quả kiểm lỗi của app với Xray thật.
@@ -36,9 +37,10 @@ daemon/build.sh arm64-v8a
 ./gradlew :app:assembleRelease
 ```
 
-Test của daemon dựng một điện thoại giả bằng network namespace: có mạng di động, Wi-Fi, điểm phát sóng, luật định tuyến như của Android và một "Internet" riêng. Daemon và Xray chạy thật trong đó. Test này cần quyền root và `iptables`:
+Test của daemon dựng một điện thoại giả bằng network namespace: có mạng di động, Wi-Fi, điểm phát sóng, luật định tuyến như của Android và một "Internet" riêng. Daemon, Xray và bpf2socks chạy thật trong đó, mỗi chế độ một điện thoại. Test này cần quyền root và `iptables`:
 
 ```sh
+bpf2socks/build.sh host
 cd daemon
 cargo test --bins
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E" cargo test --test phone

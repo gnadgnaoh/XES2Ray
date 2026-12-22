@@ -1,11 +1,14 @@
-//! Runs the daemon and Xray for real, on a phone made of network namespaces with the routing rules
-//! that Android's netd sets up. Needs root, `iptables` and an Xray for this machine:
+//! Runs the daemon, Xray and bpf2socks for real, on a phone made of network namespaces with the
+//! routing rules that Android's netd sets up. Needs root, `iptables` and programs for this machine:
 //!
-//!     ../xray/build.sh host && cargo test --test phone
+//!     ../xray/build.sh host && ../bpf2socks/build.sh host && cargo test --test phone
 //!
 //! Behind the phone's mobile network and Wi-Fi there is an "internet" where a second Xray plays the
 //! proxy server. A host there tells everyone from which address they came, so each connection shows
 //! whether it went through the proxy. Without IPv6 in the kernel only IPv4 is tested.
+//!
+//! BPF programs apply to processes instead of network namespaces, so the phone also has a control
+//! group of its own, and everyone else is in another one.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -13,9 +16,10 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, ExitCode, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitCode, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{LazyLock, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -32,6 +36,10 @@ const LOST: &str = "lost";
 const HOST: &str = "203.0.113.10";
 const HOST6: &str = "2001:db8:ff::10";
 
+/// The other side of the mobile network. Its IPv6 address is a public one.
+const NEIGHBOUR: &str = "10.0.0.1";
+const NEIGHBOUR6: &str = "2001:db8:a::1";
+
 /// Not an answer of a real DNS server, but the one in Xray's config.
 const PROXY_DNS: &str = "10.9.8.7";
 
@@ -46,20 +54,32 @@ const PROTECTED: u32 = 1 << 17;
 const MOBILE: u32 = 100;
 const WIFI: u32 = 101;
 
+/// How connections get from the apps to Xray. There is a phone for each.
+const MODES: [&str; 2] = ["tproxy", "bpf2socks"];
+const MODE: &str = "PHONE_MODE";
+
+fn bridge() -> bool {
+    static BRIDGE: LazyLock<bool> = LazyLock::new(|| std::env::var(MODE).is_ok_and(|mode| mode == "bpf2socks"));
+    *BRIDGE
+}
+
 fn main() -> ExitCode {
     if unsafe { libc::geteuid() } != 0 {
         println!("skipped: only root can build a phone");
         return ExitCode::SUCCESS;
     }
-    // PID 1 of its own world, so that nothing can stay behind.
-    if std::process::id() != 1 {
-        let me = std::env::current_exe().unwrap();
-        let status = Command::new("unshare")
-            .args(["--net", "--mount", "--pid", "--fork", "--kill-child", "--mount-proc"])
-            .arg(me)
-            .status()
-            .expect("unshare");
-        return if status.success() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    if std::env::var_os(MODE).is_none() {
+        let phones = MODES.map(|mode| (mode, thread::spawn(move || test_in_a_world_of_its_own(mode))));
+        let results = phones.map(|(mode, phone)| {
+            let output = phone.join().unwrap();
+            println!(
+                "== {mode} ==\n{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output.status.success()
+        });
+        return if results.iter().all(|good| *good) { ExitCode::SUCCESS } else { ExitCode::FAILURE };
     }
     let mut test = Test::default();
     Phone::build();
@@ -71,12 +91,30 @@ fn main() -> ExitCode {
     if test.failed.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
+/// The test is PID 1 there, so that nothing can stay behind.
+fn test_in_a_world_of_its_own(mode: &str) -> Output {
+    let groups = Groups::new(mode);
+    let mut command = Command::new("unshare");
+    command.args(["--net", "--mount", "--pid", "--fork", "--kill-child", "--mount-proc"]);
+    command.arg(std::env::current_exe().unwrap()).env(MODE, mode);
+    command.envs(groups.iter().map(|groups| (Groups::VARIABLE, &groups.0)));
+    command.output().expect("unshare")
+}
+
 fn everything(test: &mut Test) {
     let untouched = traces();
     let daemon = &mut Daemon::connect();
     test.section("off", || {
         vec![expect("a new daemon does nothing", daemon.status()["state"] == "off"), all_go(BROWSER, DIRECT)]
     });
+    let start = daemon.start(plan(A));
+    if let Some(why) = start.err().filter(|why| why.contains("this kernel cannot")) {
+        println!("  skipped: {why}");
+        let can_skip = std::env::var_os("CI").is_none();
+        test.section("not possible", || vec![expect("that is fine here", can_skip), all_go(BROWSER, DIRECT)]);
+        return test.section("off again", || off_again(daemon, &untouched));
+    }
+    let _ = daemon.call("stop", Value::Null);
     test.section("on", || on(daemon));
     test.section("DNS", dns);
     test.section("only some apps", || only_some_apps(daemon));
@@ -90,6 +128,9 @@ fn everything(test: &mut Test) {
     test.section("only on Wi-Fi", || only_on_wifi(daemon));
     test.section("netd restarts", || netd_restarts(daemon));
     test.section("Xray crashes", || xray_crashes(daemon));
+    if bridge() {
+        test.section("bpf2socks crashes", || bridge_crashes(daemon));
+    }
     test.section("the daemon crashes", || daemon_crashes(daemon));
     test.section("off again", || off_again(daemon, &untouched));
 }
@@ -98,7 +139,7 @@ fn on(daemon: &mut Daemon) -> Vec<Check> {
     let began = Instant::now();
     let result = daemon.start(plan(A));
     let status = daemon.status();
-    vec![
+    let mut checks = vec![
         expect(format!("it starts in {:?}: {result:?}", began.elapsed()), result.is_ok()),
         expect(format!("the status is on: {status}"), status["state"] == "on" && status["problem"].is_null()),
         expect("the network is known", status["interface"] == "rmnet0" && status["kind"] == "mobile"),
@@ -107,14 +148,27 @@ fn on(daemon: &mut Daemon) -> Vec<Check> {
         all_go(BROWSER, A),
         all_go(BANK, DIRECT),
         goes("a system service", SYSTEM, HOST, A),
-        goes("a VPN app's own connection", App { mark: PROTECTED, ..BROWSER }, HOST, DIRECT),
+        // bpf2socks does not know about these.
+        goes("a VPN app's own connection", App { mark: PROTECTED, ..BROWSER }, HOST, if bridge() { A } else { DIRECT }),
         goes("an app that insists on Wi-Fi", App { mark: EXPLICIT | WIFI, ..BROWSER }, HOST, DIRECT),
         goes("an app that insists on the default network", App { mark: EXPLICIT | MOBILE, ..BROWSER }, HOST, A),
-        goes("the local network", BROWSER, "10.0.0.1", DIRECT),
+        goes("the local network", BROWSER, NEIGHBOUR, DIRECT),
         arrives("push messages", BROWSER.asks(HOST, 5228, Type::STREAM), DIRECT),
-        expect("the port of Xray looks closed", (10_000..30_000).all(|port| !BROWSER.reaches(port))),
+        arrives("packets without a connection", BROWSER.sends(HOST, 4000), A),
+        no_port("the port of Xray looks closed", || BROWSER.finds_port("127.0.0.1")),
+        no_port("its port for SOCKS as well", || BROWSER.finds_port("127.86.0.1")),
+        no_port("also from outside", || inside("internet", || SYSTEM.finds_port("10.0.0.2"))),
         counts(daemon, 100),
-    ]
+    ];
+    if has_ipv6() {
+        checks.push(goes("the local network over IPv6", BROWSER, NEIGHBOUR6, DIRECT));
+    }
+    checks
+}
+
+fn no_port(name: &str, find: impl FnOnce() -> Option<u16>) -> Check {
+    let found = find();
+    (format!("{name}: {found:?}"), found.is_none())
 }
 
 fn counts(daemon: &mut Daemon, least: u64) -> Check {
@@ -147,19 +201,26 @@ fn only_some_apps(daemon: &mut Daemon) -> Vec<Check> {
         expect(format!("it changes: {result:?}"), result.is_ok()),
         all_go(BANK, A),
         all_go(BROWSER, DIRECT),
-        goes("a system service", SYSTEM, HOST, DIRECT),
+        // bpf2socks cannot tell it from the system asking DNS servers for an app.
+        goes("a system service", SYSTEM, HOST, if bridge() { A } else { DIRECT }),
     ]
 }
 
+/// What becomes of QUIC when it is switched off. The firewall can say no at once, but behind
+/// bpf2socks only Xray is left to do something about it.
+fn no_quic() -> &'static str {
+    if bridge() { LOST } else { REFUSED }
+}
+
 fn without_quic_and_ipv6(daemon: &mut Daemon) -> Vec<Check> {
-    let result = daemon.start(with(plan(A), json!({ "quic": false, "ipv6": false })));
+    let result = daemon.start(careful_plan());
     let began = Instant::now();
     let quic = BROWSER.asks(HOST, 443, Type::DGRAM);
     let took = began.elapsed();
     let mut checks = vec![
         expect(format!("it changes: {result:?}"), result.is_ok()),
-        arrives("QUIC", quic, REFUSED),
-        expect(format!("the refusal takes {took:?}"), took < Duration::from_millis(100)),
+        arrives("QUIC", quic, no_quic()),
+        expect(format!("that takes {took:?}"), bridge() || took < Duration::from_millis(100)),
         arrives("other UDP", BROWSER.asks(HOST, 4000, Type::DGRAM), A),
         arrives("TCP", BROWSER.asks(HOST, 443, Type::STREAM), A),
         all_go(BANK, DIRECT),
@@ -174,7 +235,8 @@ fn without_quic_and_ipv6(daemon: &mut Daemon) -> Vec<Check> {
 }
 
 fn hotspot(daemon: &mut Daemon) -> Vec<Check> {
-    run("tc qdisc add dev wlan1 clsact");
+    // Android does not mind if it is there already.
+    run("tc qdisc replace dev wlan1 clsact");
     let shortcuts = || output("tc filter show dev wlan1 ingress").contains("xes2ray");
     let laptop = |way: &str| {
         let (text, holds) = inside("laptop", || all_go(SYSTEM, way));
@@ -197,10 +259,10 @@ fn hotspot(daemon: &mut Daemon) -> Vec<Check> {
         all_go(BROWSER, A),
     ]);
 
-    let result = daemon.start(with(plan(A), json!({ "hotspot": true, "quic": false, "ipv6": false })));
+    let result = daemon.start(with(careful_plan(), json!({ "hotspot": true })));
     checks.extend([
         expect(format!("it changes: {result:?}"), result.is_ok()),
-        arrives("QUIC", inside("laptop", || SYSTEM.asks(HOST, 443, Type::DGRAM)), REFUSED),
+        arrives("QUIC", inside("laptop", || SYSTEM.asks(HOST, 443, Type::DGRAM)), no_quic()),
         arrives("other UDP", inside("laptop", || SYSTEM.asks(HOST, 4000, Type::DGRAM)), A),
         arrives("TCP", inside("laptop", || SYSTEM.asks(HOST, 80, Type::STREAM)), A),
     ]);
@@ -219,7 +281,7 @@ fn hotspot(daemon: &mut Daemon) -> Vec<Check> {
 
 fn another_server(daemon: &mut Daemon) -> Vec<Check> {
     let before = processes("libxray.so");
-    let mut download = Line::open(BROWSER, HOST);
+    let mut download = Line::open(BROWSER, 80, Type::STREAM);
     let began = Instant::now();
     let mut took = Duration::ZERO;
     let ways = meanwhile(BROWSER, || {
@@ -242,6 +304,8 @@ fn another_config(daemon: &mut Daemon) -> Vec<Check> {
     let before = processes("libxray.so");
     let mut config = config(B);
     config["log"]["loglevel"] = "error".into();
+    let mut download = Line::open(BROWSER, 80, Type::STREAM);
+    let mut call = Line::open(BROWSER, 4000, Type::DGRAM);
     let mut took = Duration::ZERO;
     let ways = meanwhile(BROWSER, || {
         let began = Instant::now();
@@ -251,10 +315,14 @@ fn another_config(daemon: &mut Daemon) -> Vec<Check> {
     });
     vec![
         expect(format!("it changes in {took:?} with a new process"), processes("libxray.so") != before),
-        expect("there is only one process", processes("libxray.so").len() == before.len()),
         expect(format!("connections opened during the change: {ways:?}"), ways.keys().all(|way| way == A || way == B)),
         all_go(BROWSER, B),
+        arrives("an open connection has time to finish", download.ask(), A),
+        expect("then the old process is gone", eventually(|| processes("libxray.so").len() == 1)),
+        expect(format!("and so is the connection: {}", download.ask()), download.ask() != A),
+        arrives("a call goes on", call.ask(), B),
         expect("back again", daemon.start(plan(A)).is_ok()),
+        all_go(BROWSER, A),
     ]
 }
 
@@ -285,7 +353,7 @@ fn apps_come_and_go(daemon: &mut Daemon) -> Vec<Check> {
 }
 
 fn another_network(daemon: &mut Daemon) -> Vec<Check> {
-    let mut old = Line::open(BROWSER, HOST);
+    let mut old = Line::open(BROWSER, 80, Type::STREAM);
     default_network("wlan0");
     thread::sleep(Duration::from_millis(300));
     let status = daemon.status();
@@ -368,11 +436,27 @@ fn xray_crashes(daemon: &mut Daemon) -> Vec<Check> {
     checks.extend([
         all_go(BROWSER, REFUSED),
         all_go(BANK, DIRECT),
-        goes("the local network", BROWSER, "10.0.0.1", DIRECT),
+        goes("the local network", BROWSER, NEIGHBOUR, DIRECT),
     ]);
     thread::sleep(Duration::from_secs(5));
     checks.extend([expect("later it tries again", daemon.status()["state"] == "on"), all_go(BROWSER, A)]);
     checks
+}
+
+fn bridge_crashes(daemon: &mut Daemon) -> Vec<Check> {
+    // The daemon is not patient after what has just happened to Xray, but this makes it forget.
+    let _ = daemon.start(plan(A));
+    let before = processes("bpf2socks");
+    // Without a chance to clean up, its programs go on leading everyone to a port that is closed.
+    run(&format!("kill -9 {}", before[0]));
+    thread::sleep(Duration::from_millis(500));
+    let status = daemon.status();
+    vec![
+        expect(format!("a new one takes over: {status}"), status["state"] == "on"),
+        expect("there is only one", processes("bpf2socks").len() == 1 && processes("bpf2socks") != before),
+        all_go(BROWSER, A),
+        all_go(BANK, DIRECT),
+    ]
 }
 
 fn daemon_crashes(daemon: &mut Daemon) -> Vec<Check> {
@@ -384,12 +468,13 @@ fn daemon_crashes(daemon: &mut Daemon) -> Vec<Check> {
         expect("there is a new one", processes("libxes2rayd.so work")[0] != worker),
         expect(format!("it goes on: {}", daemon.status()), daemon.status()["state"] == "on"),
         expect("the old Xray is gone", processes("libxray.so").len() == 1),
+        expect("bpf2socks, too", processes("bpf2socks").len() == usize::from(bridge())),
         all_go(BROWSER, A),
     ]
 }
 
 fn off_again(daemon: &mut Daemon, untouched: &BTreeSet<String>) -> Vec<Check> {
-    let mut line = Line::open(BROWSER, HOST);
+    let mut line = Line::open(BROWSER, 80, Type::STREAM);
     let began = Instant::now();
     let result = daemon.call("stop", Value::Null);
     let took = began.elapsed();
@@ -401,6 +486,7 @@ fn off_again(daemon: &mut Daemon, untouched: &BTreeSet<String>) -> Vec<Check> {
         expect("connections through the proxy end", line.ask() != A),
         expect(format!("nothing is left behind: {left:?}"), left.is_empty()),
         expect("Xray is gone", processes("libxray.so").is_empty()),
+        expect("bpf2socks as well", processes("bpf2socks").is_empty()),
         expect("the daemon stays while the app is open", !processes("libxes2rayd.so work").is_empty()),
     ];
     let _ = daemon.process.kill();
@@ -413,6 +499,7 @@ fn off_again(daemon: &mut Daemon, untouched: &BTreeSet<String>) -> Vec<Check> {
 fn plan(server: &str) -> Value {
     json!({
         "name": server,
+        "mode": if bridge() { "bpf2socks" } else { "tproxy" },
         "config": config(server),
         "apps": ["com.bank"],
         "ipv6": true,
@@ -439,7 +526,13 @@ fn config(server: &str) -> Value {
             "streamSettings": { "sockopt": { "tproxy": "tproxy" } },
         })
     };
-    json!({
+    let entrances = if bridge() {
+        vec![json!({ "tag": "socks", "listen": "127.0.0.1", "port": 1, "protocol": "socks", "sniffing": sniffing,
+                     "settings": { "auth": "noauth", "udp": true } })]
+    } else {
+        vec![tproxy("tproxy4", "127.0.0.1"), tproxy("tproxy6", "::1")]
+    };
+    let mut config = json!({
         "log": { "loglevel": "warning", "access": "none" },
         "stats": {},
         "policy": { "system": { "statsOutboundUplink": true, "statsOutboundDownlink": true } },
@@ -449,8 +542,6 @@ fn config(server: &str) -> Value {
         "inbounds": [
             { "tag": "metrics-in", "listen": "/proc/self/cwd/metrics.sock,0600", "protocol": "tunnel",
               "settings": { "address": "127.0.0.1", "port": 80, "network": "tcp" } },
-            tproxy("tproxy4", "127.0.0.1"),
-            tproxy("tproxy6", "::1"),
         ],
         "outbounds": [
             { "tag": format!("px-{server}"), "protocol": "vless",
@@ -466,10 +557,23 @@ fn config(server: &str) -> Value {
                 { "inboundTag": ["metrics-in"], "outboundTag": "metrics" },
                 { "ip": ["192.0.2.1", "2001:db8::1"], "port": 9, "outboundTag": "block" },
                 { "port": 53, "outboundTag": "dns" },
+                { "network": "tcp", "port": "5228-5230", "outboundTag": "direct" },
                 { "network": "tcp,udp", "balancerTag": "proxy" },
             ],
         },
-    })
+    });
+    config["inbounds"].as_array_mut().unwrap().extend(entrances);
+    config
+}
+
+/// For a server that is reached over TCP and has no IPv6.
+fn careful_plan() -> Value {
+    let mut plan = with(plan(A), json!({ "quic": false, "ipv6": false }));
+    if bridge() {
+        let rule = json!({ "network": "udp", "port": 443, "outboundTag": "block" });
+        plan["config"]["routing"]["rules"].as_array_mut().unwrap().insert(0, rule);
+    }
+    plan
 }
 
 /// Xray only talks to private addresses without encryption.
@@ -501,15 +605,64 @@ fn server_config() -> Value {
     })
 }
 
+/// Two control groups, for the phone and for everyone else.
+struct Groups(PathBuf);
+
+/// Takes the threads of everyone else.
+static OTHERS: OnceLock<File> = OnceLock::new();
+
+impl Groups {
+    const VARIABLE: &str = "PHONE_GROUPS";
+
+    /// None if the kernel is too old for them.
+    fn new(mode: &str) -> Option<Self> {
+        let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap();
+        let mut mounts = mounts.lines().filter(|line| line.contains(" - cgroup2 "));
+        let root = mounts.find_map(|line| line.split(' ').nth(4).filter(|root| Path::new(root).exists()))?;
+        let groups = Self(Path::new(root).join(format!("xes2ray-{}-{mode}", std::process::id())));
+        for name in ["phone", "others"] {
+            fs::create_dir_all(groups.0.join(name)).ok()?;
+            // Only in groups of this type can the threads of a process be apart.
+            fs::write(groups.0.join(name).join("cgroup.type"), "threaded").ok()?;
+        }
+        Some(groups)
+    }
+}
+
+impl Drop for Groups {
+    fn drop(&mut self) {
+        for group in [self.0.join("phone"), self.0.join("others"), self.0.clone()] {
+            // The last processes need a moment to go.
+            for _ in 0..100 {
+                if fs::remove_dir(&group).is_ok() || !group.exists() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
 struct Phone;
 
 impl Phone {
     #[expect(clippy::zombie_processes, reason = "the proxy server ends together with the phone")]
     fn build() {
-        run("mount -t sysfs sys /sys");
         fs::create_dir_all("/data").unwrap();
         for private in ["/data", "/run"] {
             run(&format!("mount -t tmpfs phone {private}"));
+        }
+        let groups = std::env::var(Groups::VARIABLE);
+        if let Ok(groups) = &groups {
+            OTHERS.set(File::options().write(true).open(format!("{groups}/others/cgroup.threads")).unwrap()).unwrap();
+            fs::create_dir("/run/phone").unwrap();
+            run(&format!("mount --bind {groups}/phone /run/phone"));
+        }
+        run("mount -t sysfs sys /sys");
+        if groups.is_ok() {
+            run("mount --move /run/phone /sys/fs/cgroup");
+            run("mount -t bpf bpf /sys/fs/bpf");
+            fs::write("/sys/fs/cgroup/cgroup.procs", "0").unwrap();
         }
         fs::create_dir_all("/data/adb").unwrap();
         fs::create_dir_all("/data/system").unwrap();
@@ -669,9 +822,15 @@ fn traces() -> BTreeSet<String> {
         // Counters change all the time.
         .map(|line| line.split('[').next().unwrap().trim().to_owned())
         .collect();
-    for setting in ["tcp_mtu_probing", "tcp_slow_start_after_idle"] {
+    for setting in ["tcp_mtu_probing", "tcp_slow_start_after_idle", "conf/wlan1/route_localnet"] {
         let value = fs::read_to_string(format!("/proc/sys/net/ipv4/{setting}")).unwrap_or_default();
         lines.insert(format!("{setting} {}", value.trim()));
+    }
+    for directory in ["/sys/fs/bpf", "/data/adb/xes2ray"] {
+        for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
+            let name = entry.file_name().into_string().unwrap();
+            lines.extend((name.contains("xes2ray") || name.contains("bpf2socks")).then_some(name));
+        }
     }
     lines
 }
@@ -687,18 +846,31 @@ impl App {
         Self { uid, mark: 0 }
     }
 
+    /// Runs `action` as this app. The firewall goes by the user who made a socket, which is the one for
+    /// file access, and BPF programs by the real one.
+    fn acts<T>(self, action: impl FnOnce() -> T) -> T {
+        const SAME: libc::uid_t = libc::uid_t::MAX;
+        let switch_to = |user: libc::uid_t| unsafe {
+            // The C library would do this for all threads.
+            assert_eq!(libc::syscall(libc::SYS_setresuid, user, SAME, SAME), 0);
+            libc::setfsuid(user);
+        };
+        switch_to(self.uid);
+        let result = action();
+        switch_to(0);
+        result
+    }
+
     fn socket(self, to: SocketAddr, kind: Type) -> io::Result<Socket> {
-        // As far as the kernel's rules are concerned, a socket belongs to the user who made it.
-        unsafe { libc::setfsuid(self.uid) };
-        let socket = Socket::new(Domain::for_address(to), kind, None);
-        unsafe { libc::setfsuid(0) };
-        let socket = socket?;
-        if self.mark != 0 {
-            socket.set_mark(self.mark)?;
-        }
-        socket.set_read_timeout(Some(Duration::from_secs(3)))?;
-        socket.connect_timeout(&to.into(), Duration::from_secs(3))?;
-        Ok(socket)
+        self.acts(|| {
+            let socket = Socket::new(Domain::for_address(to), kind, None)?;
+            if self.mark != 0 {
+                socket.set_mark(self.mark)?;
+            }
+            socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+            socket.connect_timeout(&to.into(), Duration::from_secs(3))?;
+            Ok(socket)
+        })
     }
 
     /// Asks a host from where this app's connections come.
@@ -730,9 +902,24 @@ impl App {
         ask().unwrap_or_else(describe)
     }
 
-    /// Whether something on the phone itself answers at `port`.
-    fn reaches(self, port: u16) -> bool {
-        self.socket(SocketAddr::new("127.0.0.1".parse().unwrap(), port), Type::STREAM).is_ok()
+    /// The same with a single packet. The answer has to come from the address it was sent to.
+    fn sends(self, host: &str, port: u16) -> String {
+        let to = SocketAddr::new(host.parse().unwrap(), port);
+        let ask = || -> io::Result<String> {
+            let socket = UdpSocket::bind("0.0.0.0:0")?;
+            socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+            socket.send_to(&QUESTION, to)?;
+            let mut answer = [0; 8];
+            let (_, from) = socket.recv_from(&mut answer)?;
+            Ok(if from == to { String::from_utf8_lossy(&answer).trim().to_owned() } else { from.to_string() })
+        };
+        self.acts(ask).unwrap_or_else(describe)
+    }
+
+    /// Looks where the daemon opens its ports for one that takes connections.
+    fn finds_port(self, host: &str) -> Option<u16> {
+        let host = host.parse().unwrap();
+        (10_000..30_000).find(|&port| self.socket(SocketAddr::new(host, port), Type::STREAM).is_ok())
     }
 }
 
@@ -749,8 +936,8 @@ fn describe(e: io::Error) -> String {
 struct Line(io::Result<Socket>);
 
 impl Line {
-    fn open(app: App, host: &str) -> Self {
-        let mut line = Self(app.socket(SocketAddr::new(host.parse().unwrap(), 80), Type::STREAM));
+    fn open(app: App, port: u16, kind: Type) -> Self {
+        let mut line = Self(app.socket(SocketAddr::new(HOST.parse().unwrap(), port), kind));
         line.ask();
         line
     }
@@ -788,6 +975,18 @@ fn meanwhile(app: App, action: impl FnOnce()) -> BTreeMap<String, usize> {
         done.store(true, Ordering::Relaxed);
         walker.join().unwrap()
     })
+}
+
+/// Whether `holds` within some seconds.
+fn eventually(holds: impl Fn() -> bool) -> bool {
+    let began = Instant::now();
+    while !holds() {
+        if began.elapsed() > Duration::from_secs(8) {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    true
 }
 
 /// Processes with `name` in their command line, but not those of the "internet".
@@ -871,6 +1070,7 @@ impl Daemon {
             fs::create_dir_all(directory).unwrap();
             fs::copy(daemon(), directory.join("libxes2rayd.so")).unwrap();
             std::os::unix::fs::symlink(xray(), directory.join("libxray.so")).unwrap();
+            std::os::unix::fs::symlink(bpf2socks(), directory.join("libbpf2socks.so")).unwrap();
         }
         let mut process = Command::new(directory.join("libxes2rayd.so"))
             .arg("ctl")
@@ -949,6 +1149,11 @@ fn xray() -> PathBuf {
         .map_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../xray/out/host/xray").into(), PathBuf::from)
 }
 
+fn bpf2socks() -> PathBuf {
+    std::env::var_os("BPF2SOCKS")
+        .map_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../bpf2socks/out/host/bpf2socks").into(), PathBuf::from)
+}
+
 fn has_ipv6() -> bool {
     Path::new("/proc/sys/net/ipv6").exists()
 }
@@ -961,7 +1166,7 @@ fn kernel() -> String {
     fs::read_to_string("/proc/sys/kernel/osrelease").unwrap().trim().to_owned()
 }
 
-/// Runs `action` in another network namespace.
+/// Runs `action` outside of the phone.
 fn inside<T: Send>(namespace: &str, action: impl FnOnce() -> T + Send) -> T {
     let namespace = File::open(format!("/run/netns/{namespace}")).unwrap();
     thread::scope(|scope| {
@@ -972,6 +1177,9 @@ fn inside<T: Send>(namespace: &str, action: impl FnOnce() -> T + Send) -> T {
                 "{}",
                 io::Error::last_os_error()
             );
+            if let Some(mut others) = OTHERS.get() {
+                others.write_all(b"0").unwrap();
+            }
             action()
         });
         run.join().unwrap()

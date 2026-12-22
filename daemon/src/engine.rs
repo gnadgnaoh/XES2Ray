@@ -1,6 +1,7 @@
 //! Decides what runs and which rules apply, from what the app asked for and what happens on the phone.
 
 use std::io;
+use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -8,19 +9,22 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::firewall::Policy;
+use crate::bridge::{self, Bridge, Task};
+use crate::firewall::{Entrance, Policy};
 use crate::kernel::{self, Kernel};
 use crate::log::Log;
 use crate::network::{Kind, Network};
 use crate::probe::{self, Verdict};
+use crate::process::{Process, Program};
 use crate::route::Family;
 use crate::state::{self, State};
 use crate::sys::Poll;
-use crate::xray::{Program, Traffic, USER, Xray};
+use crate::xray::{Traffic, USER, Xray};
 use crate::{android, diag, tether};
 
-/// Number of Xray's output in [`Poll`].
+/// Numbers of the outputs of Xray and bpf2socks in [`Poll`].
 pub const XRAY: u64 = 1;
+pub const BRIDGE: u64 = 5;
 
 /// Several things change when the phone moves to another network. This long after the first one they
 /// are looked at together.
@@ -29,11 +33,25 @@ const CALM: Duration = Duration::from_millis(80);
 /// An Xray that has lived this long was fine, and earlier failures no longer count.
 const STABLE: Duration = Duration::from_secs(60);
 
+/// Connections through an Xray that has been replaced get this long to finish.
+const GRACE: Duration = Duration::from_secs(5);
+
 /// After this many failures in a row apps are no longer kept waiting for the next attempt.
 const PATIENCE: u32 = 3;
 
 const FIRST_BREAK: Duration = Duration::from_secs(5);
 const LONGEST_BREAK: Duration = Duration::from_secs(600);
+
+/// How connections get from the apps to Xray.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// The firewall hands them over as they are.
+    #[default]
+    Tproxy,
+    /// BPF programs give them another destination.
+    Bpf2socks,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -63,6 +81,8 @@ pub struct Plan {
     name: String,
     /// Xray's config, complete but for what only the daemon knows.
     config: Value,
+    #[serde(default)]
+    mode: Mode,
     #[serde(default)]
     networks: Networks,
     /// Package names, and whether they are the only apps that use the proxy or the only ones that do not.
@@ -103,7 +123,8 @@ pub struct Status<'a> {
 
 pub struct Engine {
     poll: Rc<Poll>,
-    program: Program,
+    xray_program: Program,
+    bridge_program: Program,
     kernel: Kernel,
     pub log: Log,
     state: State,
@@ -112,23 +133,28 @@ pub struct Engine {
     /// User IDs of the apps in the plan.
     users: Vec<(u32, u32)>,
     xray: Option<Xray>,
+    /// The one before, while it finishes what it has begun, and until when it may do so.
+    old_xray: Option<(Xray, Instant)>,
+    bridge: Option<Bridge>,
     /// Which of two directories the next Xray gets. While it takes over there are two of them.
     turn: bool,
     failures: u32,
     problem: Option<String>,
     retry: Option<Instant>,
     look: Option<Instant>,
-    /// Whether the kernel has proven that it hands over connections.
-    tested: bool,
+    /// The mode in which connections have proven to arrive at Xray.
+    tested: Option<Mode>,
     /// What went through processes that have ended.
     traffic: Traffic,
 }
 
 impl Engine {
-    pub fn new(poll: Rc<Poll>, program: Program) -> Result<Self> {
+    /// `programs` is the directory with Xray and bpf2socks.
+    pub fn new(poll: Rc<Poll>, programs: &Path) -> Result<Self> {
         Ok(Self {
             poll,
-            program,
+            xray_program: Program::open(programs, "xray")?,
+            bridge_program: Program::open(programs, "bpf2socks")?,
             kernel: Kernel::open()?,
             log: Log::default(),
             state: State::load(),
@@ -136,12 +162,14 @@ impl Engine {
             network: Network::default(),
             users: Vec::new(),
             xray: None,
+            old_xray: None,
+            bridge: None,
             turn: false,
             failures: 0,
             problem: None,
             retry: None,
             look: None,
-            tested: false,
+            tested: None,
             traffic: Traffic::default(),
         })
     }
@@ -163,12 +191,11 @@ impl Engine {
         self.state.on
     }
 
-    /// Switches the proxy on or changes how it works. If Xray does not accept the plan, everything
-    /// stays as it was.
+    /// Switches the proxy on or changes how it works. If that fails, it goes on with the last plan.
     pub fn start(&mut self, plan: Plan) -> Result<()> {
-        let was_on = self.state.on;
+        let old = self.state.plan.clone().filter(|_| self.state.on);
         self.enter(plan).inspect_err(|_| {
-            if !was_on || self.xray.is_none() {
+            if old.is_none_or(|old| self.enter(old).is_err()) {
                 self.stop();
             }
         })
@@ -191,10 +218,10 @@ impl Engine {
         self.set_hardware_offload(!hotspot);
         self.save();
 
-        self.follow()?;
-        self.test()?;
-        // Connections through the old process live until the rules lead to the new one.
-        self.end(old);
+        self.lead()?;
+        if let Some(old) = old {
+            self.retire(old);
+        }
         Ok(())
     }
 
@@ -207,8 +234,7 @@ impl Engine {
     /// Makes room for another daemon, or for the phone to switch off.
     pub fn leave(&mut self) {
         if self.state.on && self.state.plan.as_ref().is_some_and(|plan| plan.strict) {
-            let xray = self.xray.take();
-            self.end(xray);
+            self.end_xray();
             let _ = self.follow();
         } else {
             self.clear();
@@ -224,10 +250,10 @@ impl Engine {
                 Err(e) => self.log.say("Error", format!("cannot remove the rules: {e:#}")),
             }
         }
+        self.end_bridge();
         kernel::restore(&mut self.state.settings);
         self.set_hardware_offload(true);
-        let xray = self.xray.take();
-        self.end(xray);
+        self.end_xray();
         self.since = None;
         self.retry = None;
         self.problem = None;
@@ -246,7 +272,7 @@ impl Engine {
                 return Ok(None);
             }
             if xray.can_become(config) {
-                match xray.change_server(&self.program, config) {
+                match xray.change_server(&self.xray_program, config) {
                     Ok(()) => return Ok(None),
                     Err(e) => self.log.say("Warning", format!("cannot change the server in place: {e:#}")),
                 }
@@ -257,36 +283,78 @@ impl Engine {
     }
 
     fn launch(&mut self, config: &Value) -> Result<Xray> {
+        self.end_old_xray();
         self.turn = !self.turn;
         let directory = state::path(if self.turn { "run-1" } else { "run-0" });
-        let xray = Xray::start(&self.program, config, directory, &mut |printed| self.log.add(printed))?;
-        self.poll.add(&xray, XRAY)?;
+        // bpf2socks only knows one port.
+        let port = self.bridge.as_ref().map(|bridge| bridge.task.socks);
+        let log = &mut |printed: &[u8]| self.log.add(printed);
+        let xray = Xray::start(&self.xray_program, config, directory, port, log)?;
+        self.poll.add(&xray.process, XRAY)?;
         Ok(xray)
     }
 
-    fn end(&mut self, xray: Option<Xray>) {
-        if let Some(mut xray) = xray {
-            if let Ok(traffic) = xray.traffic() {
-                self.traffic += traffic;
+    /// Everything leads to a new process now, but open connections still go through this one.
+    fn retire(&mut self, xray: Xray) {
+        let shares_port = self.xray.as_ref().is_some_and(|new| new.port == xray.port);
+        let alone = if shares_port { xray.close_door(&self.xray_program) } else { Ok(()) };
+        match alone.and_then(|()| Ok(self.poll.remove(&xray.process)?)) {
+            Ok(()) => self.old_xray = Some((xray, Instant::now() + GRACE)),
+            Err(e) => {
+                self.log.say("Warning", format!("cannot wait for open connections: {e:#}"));
+                self.end(Some(xray));
             }
-            xray.stop();
+        }
+    }
+
+    fn end_xray(&mut self) {
+        self.end_old_xray();
+        let xray = self.xray.take();
+        self.end(xray);
+    }
+
+    fn end_old_xray(&mut self) {
+        let old = self.old_xray.take();
+        self.end(old.map(|(xray, _)| xray));
+    }
+
+    fn end(&mut self, xray: Option<Xray>) {
+        if let Some(Ok(traffic)) = xray.map(|xray| xray.traffic()) {
+            self.traffic += traffic;
+        }
+    }
+
+    fn end_bridge(&mut self) {
+        self.bridge = None;
+        if let Err(e) = bridge::clean_up(&self.bridge_program) {
+            self.log.say("Error", format!("cannot remove what bpf2socks has left: {e:#}"));
         }
     }
 
     /// Xray has printed something, or it is gone.
     pub fn hear_xray(&mut self) {
         let Some(xray) = &mut self.xray else { return };
-        let mut printed = Vec::new();
-        let alive = xray.read_output(&mut printed);
-        self.log.add(&printed);
-        if alive {
-            return;
+        if let Some(end) = hear(&mut xray.process, &mut self.log) {
+            self.xray = None;
+            self.lose(end);
         }
-        let mut xray = self.xray.take().unwrap();
-        if xray.started.elapsed() > STABLE {
+    }
+
+    /// The same for bpf2socks.
+    pub fn hear_bridge(&mut self) {
+        let Some(bridge) = &mut self.bridge else { return };
+        if let Some(end) = hear(&mut bridge.process, &mut self.log) {
+            self.bridge = None;
+            self.lose(end);
+        }
+    }
+
+    /// A process has ended by itself.
+    fn lose(&mut self, Ending { reason, lived }: Ending) {
+        if lived > STABLE {
             self.failures = 0;
         }
-        self.fail(xray.stop());
+        self.fail(reason);
     }
 
     fn fail(&mut self, reason: String) {
@@ -302,33 +370,67 @@ impl Engine {
             android::tell_app(self.problem.as_deref().unwrap_or_default());
         }
         // From now on apps go on without the proxy, or without a network if that is what the user wants.
-        self.follow_or_complain();
+        if let Err(e) = self.follow() {
+            self.log.say("Error", format!("{e:#}"));
+        }
     }
 
     fn revive(&mut self) {
         self.retry = None;
-        let Some(plan) = &self.state.plan else { return };
-        let config = plan.config.clone();
-        match self.launch(&config) {
-            Ok(xray) => {
-                self.xray = Some(xray);
-                self.problem = None;
-                self.follow_or_complain();
-            }
+        match self.restart() {
+            Ok(()) => self.problem = None,
             Err(e) => self.fail(format!("{e:#}")),
         }
     }
 
+    /// Starts what is missing.
+    fn restart(&mut self) -> Result<()> {
+        let Some(plan) = &self.state.plan else { return Ok(()) };
+        if self.xray.is_none() {
+            let config = plan.config.clone();
+            self.xray = Some(self.launch(&config)?);
+        }
+        self.lead()
+    }
+
+    /// Leads connections to Xray, and makes sure that they arrive.
+    fn lead(&mut self) -> Result<()> {
+        self.follow()?;
+        self.test()
+    }
+
+    /// The plan, if it applies on this network.
+    fn active_plan(&self) -> Option<&Plan> {
+        self.state.plan.as_ref().filter(|plan| self.state.on && plan.networks.include(self.network.kind))
+    }
+
+    /// What bpf2socks has to do, if it is needed.
+    fn task(&self) -> Option<Task> {
+        let plan = self.active_plan().filter(|plan| plan.mode == Mode::Bpf2socks && self.retry.is_none())?;
+        let xray = self.xray.as_ref()?;
+        Some(Task {
+            socks: xray.port,
+            users: self.users.clone(),
+            only_users: plan.only_apps,
+            hotspot: plan.hotspot,
+            ipv6: plan.ipv6 && xray.ipv6 && self.kernel.without_ipv6.is_none(),
+        })
+    }
+
     /// The rules that fit the situation.
     fn policy(&self) -> Option<Policy> {
-        let plan = self.state.plan.as_ref().filter(|_| self.state.on)?;
-        if !plan.networks.include(self.network.kind) || (self.xray.is_none() && !plan.strict) {
-            return None;
-        }
-        let ipv6 = |xray: &&Xray| xray.ipv6 && self.kernel.without_ipv6.is_none();
-        Some(Policy {
-            port: self.xray.as_ref().map(|xray| xray.port),
-            port6: self.xray.as_ref().filter(ipv6).map(|xray| xray.port),
+        let plan = self.active_plan()?;
+        let entrance = match (plan.mode, &self.xray, &self.bridge) {
+            // It takes a break after too many failures.
+            _ if self.retry.is_some() => Entrance::Closed,
+            (Mode::Tproxy, Some(xray), _) => {
+                Entrance::Tproxy { port: xray.port, ipv6: xray.ipv6 && self.kernel.without_ipv6.is_none() }
+            }
+            (Mode::Bpf2socks, Some(_), Some(bridge)) => Entrance::Bridge { port: bridge.port },
+            _ => Entrance::Closed,
+        };
+        (entrance != Entrance::Closed || plan.strict).then(|| Policy {
+            entrance,
             users: self.users.clone(),
             only_users: plan.only_apps,
             hotspot: plan.hotspot,
@@ -338,36 +440,51 @@ impl Engine {
         })
     }
 
+    /// Makes bpf2socks and the rules fit the situation.
     fn follow(&mut self) -> Result<()> {
-        let policy = self.policy();
-        self.kernel.follow(policy.as_ref().map(|policy| (policy, &self.network)))
-    }
-
-    fn follow_or_complain(&mut self) {
-        if let Err(e) = self.follow() {
-            self.log.say("Error", format!("{e:#}"));
-            self.problem = Some(format!("{e:#}"));
+        let task = self.task();
+        let needed = task.is_some();
+        if let Some(task) = task.filter(|task| self.bridge.as_ref().is_none_or(|bridge| bridge.task != *task)) {
+            // There can only be one, and what slips through in between is refused.
+            self.bridge = None;
+            let bridge = Bridge::start(&self.bridge_program, task, &mut |printed| self.log.add(printed))?;
+            self.poll.add(&bridge, BRIDGE)?;
+            self.bridge = Some(bridge);
         }
+        if let Some(bridge) = &mut self.bridge {
+            bridge.follow(&self.network)?;
+        }
+        let policy = self.policy();
+        self.kernel.follow(policy.as_ref().map(|policy| (policy, &self.network)))?;
+        if !needed {
+            self.end_bridge();
+        }
+        Ok(())
     }
 
     /// Finds out whether connections really arrive at Xray. Once is enough, but it takes a network.
     fn test(&mut self) -> Result<()> {
-        let Some(policy) = self.policy().filter(|_| !self.tested) else { return Ok(()) };
+        let mode = self.active_plan().map(|plan| plan.mode);
+        let Some(policy) = self.policy().filter(|_| self.tested != mode) else { return Ok(()) };
         // User 9999 is nobody on Android.
         let user = if policy.only_users { policy.users.first().map(|users| users.0) } else { Some(9999) };
-        let Some(user) = user else { return Ok(()) };
+        let Some(user) = user.filter(|_| policy.entrance != Entrance::Closed) else { return Ok(()) };
+        let mut works = true;
         for (name, test) in [("TCP", probe::tcp as fn(Family, u32) -> Verdict), ("UDP", probe::udp)] {
             match test(Family::V4, user) {
-                Verdict::Works => self.tested = true,
+                Verdict::Works => {}
                 Verdict::Broken(why) => bail!("the kernel does not hand over {name} connections: {why}"),
-                Verdict::Unknown => {}
+                Verdict::Unknown => works = false,
             }
-            if policy.port6.is_some()
+            if policy.ipv6
                 && self.kernel.without_ipv6.is_none()
                 && let Verdict::Broken(why) = test(Family::V6, user)
             {
                 self.kernel.without_ipv6 = Some(format!("{name}: {why}"));
             }
+        }
+        if works {
+            self.tested = mode;
         }
         self.follow()
     }
@@ -383,6 +500,10 @@ impl Engine {
             return Ok(());
         }
         let network = self.kernel.network()?;
+        if self.kernel.stale {
+            // Someone has removed the rules, and may have done the same to the programs of bpf2socks.
+            self.bridge = None;
+        }
         // Without a connection everything stays as it is until there is one again.
         if network.interface.is_none() && self.network.interface.is_some() {
             return Ok(());
@@ -397,8 +518,7 @@ impl Engine {
                 self.log.say("Info", format!("cannot close old connections: {e}"));
             }
         }
-        self.follow()?;
-        self.test()
+        self.lead()
     }
 
     /// Apps were installed or removed. Returns whether ours is still there.
@@ -408,14 +528,17 @@ impl Engine {
         }
         if let Some(plan) = self.state.plan.as_ref().filter(|_| self.state.on) {
             self.users = users(plan);
-            self.follow_or_complain();
+            if let Err(e) = self.follow() {
+                self.fail(format!("{e:#}"));
+            }
         }
         true
     }
 
     /// When there is something to do again.
     pub fn deadline(&self) -> Option<Instant> {
-        self.look.into_iter().chain(self.retry).min()
+        let grace = self.old_xray.as_ref().map(|(_, until)| *until);
+        self.look.into_iter().chain(self.retry).chain(grace).min()
     }
 
     /// Does what is due.
@@ -424,11 +547,13 @@ impl Engine {
         if due(self.look)
             && let Err(e) = self.look_around()
         {
-            self.log.say("Error", format!("{e:#}"));
-            self.problem = Some(format!("{e:#}"));
+            self.fail(format!("{e:#}"));
         }
         if due(self.retry) {
             self.revive();
+        }
+        if due(self.old_xray.as_ref().map(|(_, until)| *until)) {
+            self.end_old_xray();
         }
     }
 
@@ -454,9 +579,12 @@ impl Engine {
     /// What went through the proxy and past it since the daemon started.
     pub fn traffic(&self) -> Result<Traffic> {
         let xray = self.xray.as_ref().context("Xray does not run")?;
-        let mut traffic = xray.traffic()?;
-        traffic += self.traffic;
-        Ok(traffic)
+        let mut sum = self.traffic;
+        sum += xray.traffic()?;
+        if let Some((old, _)) = &self.old_xray {
+            sum += old.traffic()?;
+        }
+        Ok(sum)
     }
 
     /// Android's shortcut through the modem's hardware. It would lead hotspot clients past the proxy.
@@ -477,6 +605,20 @@ impl Engine {
         self.stop();
         std::fs::remove_dir_all(state::DIRECTORY)
     }
+}
+
+/// How a process ended.
+struct Ending {
+    reason: String,
+    lived: Duration,
+}
+
+/// Takes what a process has printed. Returns how it ended if it did.
+fn hear(process: &mut Process, log: &mut Log) -> Option<Ending> {
+    let mut printed = Vec::new();
+    let alive = process.read_output(&mut printed);
+    log.add(&printed);
+    (!alive).then(|| Ending { lived: process.started.elapsed(), reason: process.stop() })
 }
 
 fn users(plan: &Plan) -> Vec<(u32, u32)> {
