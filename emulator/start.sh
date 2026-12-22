@@ -14,6 +14,8 @@ mkdir "$ANDROID_AVD_HOME"
 
 yes 2> /dev/null | "$tools/sdkmanager" --licenses > /dev/null || true
 "$tools/sdkmanager" emulator platform-tools "$package" > /dev/null
+# The phone reaches the server for the test by this address.
+sudo ip address add 198.51.100.7/32 dev lo
 echo no | "$tools/avdmanager" --silent create avd --force --name phone --package "$package"
 nohup emulator -avd phone -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics \
     -gpu swiftshader_indirect -memory 4096 -cores 4 > emulator.log 2>&1 &

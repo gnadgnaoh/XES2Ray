@@ -4,8 +4,8 @@
     test.py <package> <Xray for this machine> <directory for pictures and logs>
 
 The proxy server runs on this machine. It knows a web server that nobody else can reach, so whoever
-gets an answer from there went through the proxy. It also knows the name of that web server, and any
-name below it.
+gets an answer from there went through the proxy. It also is the only one that knows this web server
+by name, and by any name below that.
 """
 
 import http.server
@@ -25,12 +25,14 @@ import xml.etree.ElementTree
 
 APP = "io.github.gnadgnaoh.xes2ray"
 USER = "11111111-2222-4333-8444-555555555555"
-PORT = 18443
+# start.sh has given this machine an address like those on the internet. Android 17 lets an app only
+# talk to neighbours if it has the permission for that.
+SERVER, PORT = "198.51.100.7", 18443
 WEB = 18080
 
-HIDDEN, ADDRESS = "hidden.example", "203.0.113.80"
+HIDDEN, ADDRESS = "hidden.alt", "203.0.113.80"
 GREETING = "you came through the proxy"
-LINK = f"vless://{USER}@10.0.2.2:{PORT}?type=ws&path=%2Fway&encryption=none&security=none#Test%20server"
+LINK = f"vless://{USER}@{SERVER}:{PORT}?type=ws&path=%2Fway&encryption=none&security=none#Test%20server"
 
 PACKAGE, XRAY, RESULTS = (pathlib.Path(argument).resolve() for argument in sys.argv[1:4])
 ADB = pathlib.Path(os.environ["ANDROID_HOME"], "platform-tools", "adb")
@@ -102,8 +104,13 @@ def press(place):
 
 def picture(name):
     picture.count += 1
+    file = RESULTS / f"{picture.count:02}-{name}.png"
     data = subprocess.run([ADB, "exec-out", "screencap", "-p"], capture_output=True, timeout=60).stdout
-    (RESULTS / f"{picture.count:02}-{name}.png").write_bytes(data)
+    if data.startswith(b"\x89PNG"):
+        file.write_bytes(data)
+    else:
+        # On some versions only the emulator itself can take pictures.
+        print(adb("emu", "screenrecord", "screenshot", str(file)).strip())
 
 
 picture.count = 0
