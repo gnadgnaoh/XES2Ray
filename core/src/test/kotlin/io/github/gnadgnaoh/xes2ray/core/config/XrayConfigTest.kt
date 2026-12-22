@@ -1,0 +1,108 @@
+package io.github.gnadgnaoh.xes2ray.core.config
+
+import io.github.gnadgnaoh.xes2ray.core.Xray
+import io.github.gnadgnaoh.xes2ray.core.link.ID
+import io.github.gnadgnaoh.xes2ray.core.link.REALITY_KEY
+import io.github.gnadgnaoh.xes2ray.core.link.VlessLink
+import io.github.gnadgnaoh.xes2ray.core.link.jsonOf
+import io.github.gnadgnaoh.xes2ray.core.model.Auto
+import io.github.gnadgnaoh.xes2ray.core.model.Dns
+import io.github.gnadgnaoh.xes2ray.core.model.LogLevel
+import io.github.gnadgnaoh.xes2ray.core.model.Route
+import io.github.gnadgnaoh.xes2ray.core.model.Rule
+import io.github.gnadgnaoh.xes2ray.core.model.Server
+import io.github.gnadgnaoh.xes2ray.core.model.Settings
+import io.github.gnadgnaoh.xes2ray.core.text
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class XrayConfigTest {
+    private val links = mapOf(
+        "ws" to "type=ws&security=tls&path=%2Fa&host=a.example.com",
+        "xhttp" to "type=xhttp&security=tls&path=%2Fa&host=a.example.com&alpn=h3%2Ch2",
+        "h3" to "type=xhttp&security=tls&path=%2Fa&alpn=h3&mode=stream-one",
+        "vision" to "type=tcp&security=reality&sni=a.example.com&pbk=$REALITY_KEY&sid=ab&flow=xtls-rprx-vision",
+        "grpc" to "type=grpc&security=tls&serviceName=s",
+        "httpupgrade" to "type=httpupgrade&security=tls&path=%2Fa",
+        "kcp" to "type=kcp&security=tls&headerType=dtls&seed=s",
+        "hysteria" to "type=hysteria&security=tls&auth=x&alpn=h3",
+    ).mapValues { (id, query) -> server(id, "vless://$ID@a.example.com:443?$query") }
+
+    private fun server(id: String, link: String, via: String? = null) = Server(id, id, VlessLink.read(link).outbound, via = via)
+
+    private fun config(settings: Settings = Settings(), ipv6: Boolean = true) = XrayConfig(settings, Entry.Tproxy(12345), "/tmp/x.sock", ipv6)
+
+    private fun JsonObject.list(path: String): List<JsonObject> {
+        val parts = path.split('.')
+        val holder = parts.dropLast(1).fold(this) { at, key -> at.getValue(key).jsonObject }
+        return (holder.getValue(parts.last()) as JsonArray).map { it.jsonObject }
+    }
+
+    @Test
+    fun `xray accepts every transport`() {
+        for ((name, server) in links) assertNull(name, Xray.complaint(config().of(server)))
+    }
+
+    @Test
+    fun `xray accepts every setting`() {
+        val settings = listOf(
+            Settings(ipv6 = Auto.Off, quic = Auto.On, pushDirect = false, logLevel = LogLevel.None),
+            Settings(dns = Dns(listOf("https://dns.google/dns-query", "tcp://1.1.1.1"), "https+local://1.1.1.1/dns-query", mapOf("a.lan" to "192.168.1.2"))),
+            Settings(
+                rules = listOf(
+                    Rule(Route.Direct, domains = listOf("domain:vn"), ips = listOf("203.0.113.0/24", "2001:db8::/32")),
+                    Rule(Route.Block, domains = listOf("keyword:ads", "full:t.example.com")),
+                    Rule(Route.Proxy, ports = "80,8000-9000", network = "tcp"),
+                    Rule(Route.Block, enabled = false, domains = listOf("nonsense::")),
+                ),
+            ),
+        )
+        for (one in settings) assertNull(Xray.complaint(config(one, ipv6 = one.ipv6 != Auto.Off).of(links.getValue("ws"))))
+    }
+
+    @Test
+    fun `a server can go through others`() {
+        val far = links.getValue("xhttp").copy(via = "vision")
+        val near = links.getValue("vision").copy(via = "xhttp") // a loop, which has to end
+        val outbounds = config().of(far, listOf(far, near)).list("outbounds")
+        assertEquals(listOf("px-xhttp", "hop-vision", "direct", "block", "dns"), outbounds.map { it.text("tag") })
+        assertEquals("hop-vision", outbounds[0].text("streamSettings.sockopt.dialerProxy"))
+        assertNull(outbounds[1].text("streamSettings.sockopt.dialerProxy"))
+        assertNull(Xray.complaint(config().of(far, listOf(far, near))))
+    }
+
+    @Test
+    fun `the dialer of a chain is used by the download route too`() {
+        val split = links.getValue("xhttp").let {
+            val extra = """{"xhttpSettings":{"downloadSettings":{"address":"d.example.com","port":443,"network":"xhttp","security":"tls"}}}"""
+            it.copy(outbound = JsonObject(it.outbound + ("streamSettings" to JsonObject(it.outbound.getValue("streamSettings").jsonObject + jsonOf(extra)))), via = "ws")
+        }
+        val config = config().of(split, links.values.toList())
+        assertEquals("hop-ws", config.list("outbounds")[0].text("streamSettings.xhttpSettings.downloadSettings.sockopt.dialerProxy"))
+        assertTrue("full:d.example.com" in config.list("dns.servers")[0].getValue("domains").jsonArray.toString())
+        assertNull(Xray.complaint(config))
+    }
+
+    @Test
+    fun `quic is refused only when the server is reached over tcp`() {
+        val quicFriendly = links.filterValues { !config().blocksQuic(it) }.keys
+        assertEquals(setOf("h3", "kcp", "hysteria"), quicFriendly)
+        assertTrue(config(Settings(quic = Auto.Off)).blocksQuic(links.getValue("h3")))
+        assertFalse(config(Settings(quic = Auto.On)).blocksQuic(links.getValue("ws")))
+    }
+
+    @Test
+    fun `settings of transports that are not in use are left out`() {
+        val stream = links.getValue("ws").outbound.getValue("streamSettings").jsonObject
+        val leftovers = jsonOf("""{"xhttpSettings":{"mode":"nonsense"},"realitySettings":{"publicKey":"x"}}""")
+        val server = links.getValue("ws").copy(outbound = JsonObject(links.getValue("ws").outbound + ("streamSettings" to JsonObject(stream + leftovers))))
+        assertNull(Xray.complaint(config().of(server)))
+    }
+}

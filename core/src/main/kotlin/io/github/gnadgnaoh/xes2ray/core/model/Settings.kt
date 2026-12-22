@@ -1,0 +1,106 @@
+package io.github.gnadgnaoh.xes2ray.core.model
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+
+/** How traffic gets from the apps into Xray. */
+@Serializable
+enum class Mode {
+    /** Root: the kernel hands connections to Xray unchanged. */
+    @SerialName("tproxy") Tproxy,
+
+    /** No root: Android's VpnService. */
+    @SerialName("vpn") Vpn,
+}
+
+/** Networks on which the proxy is active. */
+@Serializable
+enum class Networks {
+    @SerialName("all") All,
+    @SerialName("wifi") Wifi,
+    @SerialName("mobile") Mobile,
+}
+
+@Serializable
+enum class AppFilter {
+    /** Everything except the listed apps uses the proxy. */
+    @SerialName("exclude") Exclude,
+
+    /** Only the listed apps use the proxy. */
+    @SerialName("include") Include,
+}
+
+/** A choice the app can make by itself. */
+@Serializable
+enum class Auto {
+    @SerialName("auto") Auto,
+    @SerialName("on") On,
+    @SerialName("off") Off,
+}
+
+/** What apps get after Xray failed several times in a row. */
+@Serializable
+enum class WhenDown {
+    @SerialName("direct") Direct,
+    @SerialName("block") Block,
+}
+
+@Serializable
+enum class LogLevel {
+    @SerialName("none") None,
+    @SerialName("error") Error,
+    @SerialName("warning") Warning,
+    @SerialName("info") Info,
+    @SerialName("debug") Debug,
+}
+
+@Serializable
+enum class Route {
+    @SerialName("proxy") Proxy,
+    @SerialName("direct") Direct,
+    @SerialName("block") Block,
+}
+
+/** A routing rule written by the user. Every condition that is not empty has to match. */
+@Serializable
+data class Rule(
+    val to: Route,
+    val name: String = "",
+    val enabled: Boolean = true,
+    /** Xray domain rules: `domain:`, `full:`, `regexp:`, `keyword:`, `geosite:`. */
+    val domains: List<String> = emptyList(),
+    /** Addresses, ranges or `geoip:`. */
+    val ips: List<String> = emptyList(),
+    val ports: String = "",
+    /** `tcp`, `udp`, or empty for both. */
+    val network: String = "",
+)
+
+@Serializable
+data class Dns(
+    /** Servers asked through the proxy, in Xray's notation. Empty picks one that fits the mode. */
+    val remote: List<String> = emptyList(),
+    /** Server for the proxy's own domain and for domains that go direct. Empty is the DNS of the network. */
+    val direct: String = "",
+    val hosts: Map<String, String> = emptyMap(),
+)
+
+@Serializable
+data class Settings(
+    val mode: Mode = Mode.Tproxy,
+    val networks: Networks = Networks.All,
+    val appFilter: AppFilter = AppFilter.Exclude,
+    val apps: Set<String> = emptySet(),
+    val hotspot: Boolean = false,
+    /** Auto proxies IPv6 only when the server can reach IPv6 addresses. */
+    val ipv6: Auto = Auto.Auto,
+    /** Whether apps may use QUIC. Auto refuses it when the server is reached over TCP. */
+    val quic: Auto = Auto.Auto,
+    /** Google's push connection stays outside the proxy, so that idle timeouts do not wake the phone. */
+    val pushDirect: Boolean = true,
+    val dns: Dns = Dns(),
+    val rules: List<Rule> = emptyList(),
+    val whenDown: WhenDown = WhenDown.Direct,
+    val autostart: Boolean = false,
+    val logLevel: LogLevel = LogLevel.Warning,
+)

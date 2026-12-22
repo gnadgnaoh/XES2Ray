@@ -1,0 +1,15 @@
+.gradle/
+.kotlin/
+build/
+local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+/daemon/target/
+/xray/src/
+/xray/out/
+/lab/out/
+/lab/cache/
+.idea/
+*.iml
