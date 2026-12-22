@@ -8,6 +8,8 @@ local.properties
 *.keystore
 /daemon/target/
 /daemon/out/
+/bpf2socks/src/
+/bpf2socks/out/
 /xray/src/
 /xray/out/
 /lab/out/

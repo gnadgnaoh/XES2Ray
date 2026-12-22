@@ -21,6 +21,7 @@ App Xray cho Android, viết mới hoàn toàn bằng Kotlin và Rust. App chạ
 | `daemon/` | `xes2rayd`, chương trình Rust chạy bằng quyền root |
 | `module/` | Module Magisk, KernelSU và APatch, chỉ để tự chạy khi mở máy |
 | `xray/` | Script build Xray từ mã nguồn gốc |
+| `bpf2socks/` | Script build [bpf2socks](https://github.com/Asterisk4Magisk/bpf2socks) từ mã nguồn gốc |
 
 ## Build
 
@@ -29,7 +30,8 @@ Cần JDK 21, Android SDK 37, Go theo `go.mod` của Xray, Rust theo `daemon/rus
 ```sh
 xray/build.sh host          # Xray cho máy tính, dùng khi chạy test
 ./gradlew :core:test -PxrayBin="$PWD/xray/out/host/xray"
-xray/build.sh arm64-v8a     # Xray và daemon cho điện thoại
+xray/build.sh arm64-v8a     # ba chương trình chạy trên điện thoại
+bpf2socks/build.sh arm64-v8a
 daemon/build.sh arm64-v8a
 ./gradlew :app:assembleRelease
 ```
@@ -44,4 +46,4 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E" cargo test --test phone
 
 ## Giấy phép
 
-[GPL-3.0](LICENSE). Xray-core dùng giấy phép [MPL-2.0](https://github.com/XTLS/Xray-core/blob/main/LICENSE).
+[GPL-3.0](LICENSE). Xray-core dùng giấy phép [MPL-2.0](https://github.com/XTLS/Xray-core/blob/main/LICENSE), bpf2socks dùng [GPL-3.0](https://github.com/Asterisk4Magisk/bpf2socks/blob/main/LICENSE).
