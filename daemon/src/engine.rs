@@ -30,7 +30,7 @@ pub const BRIDGE: u64 = 5;
 /// are looked at together.
 const CALM: Duration = Duration::from_millis(80);
 
-/// An Xray that has lived this long was fine, and earlier failures no longer count.
+/// After it has worked for this long, earlier failures no longer count.
 const STABLE: Duration = Duration::from_secs(60);
 
 /// Connections through an Xray that has been replaced get this long to finish.
@@ -139,6 +139,8 @@ pub struct Engine {
     /// Which of two directories the next Xray gets. While it takes over there are two of them.
     turn: bool,
     failures: u32,
+    /// Since when everything works.
+    fine: Option<Instant>,
     problem: Option<String>,
     retry: Option<Instant>,
     look: Option<Instant>,
@@ -166,6 +168,7 @@ impl Engine {
             bridge: None,
             turn: false,
             failures: 0,
+            fine: None,
             problem: None,
             retry: None,
             look: None,
@@ -219,6 +222,7 @@ impl Engine {
         self.save();
 
         self.lead()?;
+        self.fine = Some(Instant::now());
         if let Some(old) = old {
             self.retire(old);
         }
@@ -336,7 +340,7 @@ impl Engine {
         let Some(xray) = &mut self.xray else { return };
         if let Some(end) = hear(&mut xray.process, &mut self.log) {
             self.xray = None;
-            self.lose(end);
+            self.fail(end);
         }
     }
 
@@ -345,20 +349,15 @@ impl Engine {
         let Some(bridge) = &mut self.bridge else { return };
         if let Some(end) = hear(&mut bridge.process, &mut self.log) {
             self.bridge = None;
-            self.lose(end);
+            self.fail(end);
         }
-    }
-
-    /// A process has ended by itself.
-    fn lose(&mut self, Ending { reason, lived }: Ending) {
-        if lived > STABLE {
-            self.failures = 0;
-        }
-        self.fail(reason);
     }
 
     fn fail(&mut self, reason: String) {
         self.log.say("Error", &reason);
+        if self.fine.take().is_some_and(|since| since.elapsed() > STABLE) {
+            self.failures = 0;
+        }
         self.failures += 1;
         self.problem = Some(reason);
         if self.failures < PATIENCE {
@@ -378,7 +377,10 @@ impl Engine {
     fn revive(&mut self) {
         self.retry = None;
         match self.restart() {
-            Ok(()) => self.problem = None,
+            Ok(()) => {
+                self.problem = None;
+                self.fine = Some(Instant::now());
+            }
             Err(e) => self.fail(format!("{e:#}")),
         }
     }
@@ -607,18 +609,12 @@ impl Engine {
     }
 }
 
-/// How a process ended.
-struct Ending {
-    reason: String,
-    lived: Duration,
-}
-
 /// Takes what a process has printed. Returns how it ended if it did.
-fn hear(process: &mut Process, log: &mut Log) -> Option<Ending> {
+fn hear(process: &mut Process, log: &mut Log) -> Option<String> {
     let mut printed = Vec::new();
     let alive = process.read_output(&mut printed);
     log.add(&printed);
-    (!alive).then(|| Ending { lived: process.started.elapsed(), reason: process.stop() })
+    (!alive).then(|| process.stop())
 }
 
 fn users(plan: &Plan) -> Vec<(u32, u32)> {

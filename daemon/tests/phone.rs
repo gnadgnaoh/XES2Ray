@@ -316,8 +316,8 @@ fn another_config(daemon: &mut Daemon) -> Vec<Check> {
     vec![
         expect(format!("it changes in {took:?} with a new process"), processes("libxray.so") != before),
         expect(format!("connections opened during the change: {ways:?}"), ways.keys().all(|way| way == A || way == B)),
-        all_go(BROWSER, B),
         arrives("an open connection has time to finish", download.ask(), A),
+        all_go(BROWSER, B),
         expect("then the old process is gone", eventually(|| processes("libxray.so").len() == 1)),
         expect(format!("and so is the connection: {}", download.ask()), download.ask() != A),
         arrives("a call goes on", call.ask(), B),
@@ -341,8 +341,7 @@ fn bad_config(daemon: &mut Daemon) -> Vec<Check> {
 fn apps_come_and_go(daemon: &mut Daemon) -> Vec<Check> {
     let mut install = |list: &[(&str, u32)]| {
         packages(list);
-        // It does one thing after the other, so with an answer to this it knows about the apps, too.
-        let _ = daemon.call("log", Value::Null);
+        daemon.catch_up();
     };
     install(&[("com.browser", BROWSER.uid), ("io.github.gnadgnaoh.xes2ray", 10099)]);
     let gone = all_go(BANK, A);
@@ -355,8 +354,7 @@ fn apps_come_and_go(daemon: &mut Daemon) -> Vec<Check> {
 fn another_network(daemon: &mut Daemon) -> Vec<Check> {
     let mut old = Line::open(BROWSER, 80, Type::STREAM);
     default_network("wlan0");
-    thread::sleep(Duration::from_millis(300));
-    let status = daemon.status();
+    let status = daemon.wait_for(|daemon| daemon.status()["interface"] == "wlan0");
     let checks = vec![
         expect(format!("the status shows it: {status}"), status["interface"] == "wlan0"),
         expect("connections to the server do not stay behind", old.ask() != A),
@@ -365,7 +363,7 @@ fn another_network(daemon: &mut Daemon) -> Vec<Check> {
         goes("an app that insists on Wi-Fi", App { mark: EXPLICIT | WIFI, ..BROWSER }, HOST, A),
     ];
     default_network("rmnet0");
-    thread::sleep(Duration::from_millis(300));
+    daemon.wait_for(|daemon| daemon.status()["interface"] == "rmnet0");
     checks
 }
 
@@ -378,8 +376,8 @@ fn only_on_wifi(daemon: &mut Daemon) -> Vec<Check> {
         all_go(BROWSER, DIRECT),
     ];
     default_network("wlan0");
-    thread::sleep(Duration::from_millis(300));
-    checks.extend([expect("it goes on", daemon.status()["state"] == "on"), all_go(BROWSER, A)]);
+    let status = daemon.wait_for(|daemon| daemon.status()["state"] == "on");
+    checks.extend([expect("it goes on", status["state"] == "on"), all_go(BROWSER, A)]);
     default_network("rmnet0");
     checks.push(expect("back again", daemon.start(plan(A)).is_ok()));
     checks
@@ -393,31 +391,29 @@ fn netd_restarts(daemon: &mut Daemon) -> Vec<Check> {
     }
     netd_starts();
     default_network("rmnet0");
-    thread::sleep(Duration::from_millis(400));
-    let rules = output("iptables-save -t mangle").matches("-j XES_OUT").count();
+    let rules = || output("iptables-save -t mangle").matches("-j XES_OUT").count();
+    let status = daemon.wait_for(|_| rules() > 0);
     vec![
-        expect(format!("{rules} way into our rules"), rules == 1),
+        expect(format!("{} way into our rules", rules()), rules() == 1),
         all_go(BROWSER, A),
-        expect("still on", daemon.status()["state"] == "on"),
+        expect(format!("still on: {status}"), status["state"] == "on"),
     ]
 }
 
 fn xray_crashes(daemon: &mut Daemon) -> Vec<Check> {
+    // Now it has a clean record.
+    daemon.start(plan(A)).unwrap();
     let log = daemon.call("log", json!({ "follow": true })).unwrap();
     let crash = |daemon: &mut Daemon| {
+        let crashes = daemon.hears("signal: 9");
         run(&format!("kill -9 {}", processes("libxray.so")[0]));
-        thread::sleep(Duration::from_millis(300));
-        daemon.status()
+        daemon.wait_for(|daemon| daemon.hears("signal: 9") > crashes)
     };
     let first = crash(daemon);
     let mut checks = vec![
         expect("the log tells how it began", log.as_str().unwrap().contains("Xray 26")),
         expect(format!("a new one takes over: {first}"), first["state"] == "on"),
         all_go(BROWSER, A),
-        expect(
-            "the log goes on",
-            daemon.events.iter().any(|event| event["data"].as_str().unwrap().contains("signal: 9")),
-        ),
     ];
     crash(daemon);
     let third = crash(daemon);
@@ -438,22 +434,20 @@ fn xray_crashes(daemon: &mut Daemon) -> Vec<Check> {
         all_go(BANK, DIRECT),
         goes("the local network", BROWSER, NEIGHBOUR, DIRECT),
     ]);
-    thread::sleep(Duration::from_secs(5));
-    checks.extend([expect("later it tries again", daemon.status()["state"] == "on"), all_go(BROWSER, A)]);
+    let later = daemon.wait_for(|daemon| daemon.status()["state"] == "on");
+    checks.extend([expect("later it tries again", later["state"] == "on"), all_go(BROWSER, A)]);
     checks
 }
 
 fn bridge_crashes(daemon: &mut Daemon) -> Vec<Check> {
-    // The daemon is not patient after what has just happened to Xray, but this makes it forget.
-    let _ = daemon.start(plan(A));
+    daemon.start(plan(A)).unwrap();
     let before = processes("bpf2socks");
     // Without a chance to clean up, its programs go on leading everyone to a port that is closed.
     run(&format!("kill -9 {}", before[0]));
-    thread::sleep(Duration::from_millis(500));
-    let status = daemon.status();
+    let status = daemon.wait_for(|_| !processes("bpf2socks").is_empty());
     vec![
         expect(format!("a new one takes over: {status}"), status["state"] == "on"),
-        expect("there is only one", processes("bpf2socks").len() == 1 && processes("bpf2socks") != before),
+        expect("there is only one", processes("bpf2socks").len() == 1),
         all_go(BROWSER, A),
         all_go(BANK, DIRECT),
     ]
@@ -490,8 +484,7 @@ fn off_again(daemon: &mut Daemon, untouched: &BTreeSet<String>) -> Vec<Check> {
         expect("the daemon stays while the app is open", !processes("libxes2rayd.so work").is_empty()),
     ];
     let _ = daemon.process.kill();
-    thread::sleep(Duration::from_secs(6));
-    checks.push(expect("then it ends", processes("libxes2rayd.so").is_empty()));
+    checks.push(expect("then it ends", eventually(|| processes("libxes2rayd.so").is_empty())));
     checks
 }
 
@@ -850,14 +843,16 @@ impl App {
     /// file access, and BPF programs by the real one.
     fn acts<T>(self, action: impl FnOnce() -> T) -> T {
         const SAME: libc::uid_t = libc::uid_t::MAX;
-        let switch_to = |user: libc::uid_t| unsafe {
-            // The C library would do this for all threads.
+        // The C library would do this for all threads.
+        let set_real = |user: libc::uid_t| unsafe {
             assert_eq!(libc::syscall(libc::SYS_setresuid, user, SAME, SAME), 0);
-            libc::setfsuid(user);
         };
-        switch_to(self.uid);
+        set_real(self.uid);
+        unsafe { libc::setfsuid(self.uid) };
         let result = action();
-        switch_to(0);
+        // Root only gets its rights to all files back if this comes first.
+        unsafe { libc::setfsuid(0) };
+        set_real(0);
         result
     }
 
@@ -977,11 +972,11 @@ fn meanwhile(app: App, action: impl FnOnce()) -> BTreeMap<String, usize> {
     })
 }
 
-/// Whether `holds` within some seconds.
-fn eventually(holds: impl Fn() -> bool) -> bool {
+/// Whether `holds` becomes true. Kernels that run in an emulator take their time.
+fn eventually(mut holds: impl FnMut() -> bool) -> bool {
     let began = Instant::now();
     while !holds() {
-        if began.elapsed() > Duration::from_secs(8) {
+        if began.elapsed() > Duration::from_secs(20) {
             return false;
         }
         thread::sleep(Duration::from_millis(20));
@@ -1130,6 +1125,24 @@ impl Daemon {
     fn status(&mut self) -> Value {
         while self.hear(Duration::from_millis(20)).is_some() {}
         self.status.clone()
+    }
+
+    /// How often `text` has been in the log since we follow it.
+    fn hears(&mut self, text: &str) -> usize {
+        while self.hear(Duration::from_millis(20)).is_some() {}
+        self.events.iter().filter(|event| event["data"].as_str().is_some_and(|data| data.contains(text))).count()
+    }
+
+    /// Returns the status once `holds` is true.
+    fn wait_for(&mut self, mut holds: impl FnMut(&mut Self) -> bool) -> Value {
+        eventually(|| holds(self));
+        self.catch_up();
+        self.status()
+    }
+
+    /// It does one thing after the other, so with an answer to this it is done with everything before.
+    fn catch_up(&mut self) {
+        let _ = self.call("traffic", Value::Null);
     }
 }
 

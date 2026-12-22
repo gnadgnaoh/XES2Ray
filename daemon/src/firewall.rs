@@ -8,7 +8,7 @@ use std::mem::discriminant;
 use std::process::Command;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 
 use crate::bridge::tokens;
 use crate::network::Network;
@@ -99,15 +99,33 @@ pub fn apply(family: Family, policy: Option<(&Policy, &Network, u8)>) -> Result<
         Some((policy, network, generation)) => tables(family, policy, network, generation),
         None => vec![Table::new("mangle"), Table::new("filter")],
     };
-    let script = script(&save(family)?, &wanted);
-    sys::run(tool(family, "restore").args(["--noflush", "-w"]), script.as_bytes(), LIMIT).map(drop)
+    let mut current = save(family)?;
+    for _ in 0..10 {
+        let script = script(&current, &wanted);
+        let result = sys::run(tool(family, "restore").args(["--noflush", "-w"]), script.as_bytes(), LIMIT);
+        let Err(e) = result else { return Ok(()) };
+        // If Android has changed something in the meantime, our changes may not fit any more.
+        let now = save(family)?;
+        if now == current {
+            return Err(e);
+        }
+        current = now;
+    }
+    bail!("the firewall never stands still")
 }
 
 /// Other programs may hold the lock for a moment.
 const LIMIT: Duration = Duration::from_secs(20);
 
+/// The rules of everyone, without what always changes: the time and the counters of chains.
 fn save(family: Family) -> Result<String> {
-    Ok(String::from_utf8_lossy(&sys::run(&mut tool(family, "save"), &[], LIMIT)?.stdout).into_owned())
+    let saved = sys::run(&mut tool(family, "save"), &[], LIMIT)?.stdout;
+    Ok(tidy(&String::from_utf8_lossy(&saved)))
+}
+
+fn tidy(saved: &str) -> String {
+    let lines = saved.lines().filter(|line| !line.starts_with('#'));
+    lines.flat_map(|line| [if line.starts_with(':') { line.split('[').next().unwrap() } else { line }, "\n"]).collect()
 }
 
 fn tool(family: Family, action: &str) -> Command {
@@ -385,7 +403,7 @@ COMMIT
         table.chain("XES_OUT", &["-j RETURN"]);
         table.enter("OUTPUT", format_args!("-j XES_OUT"));
         assert_eq!(
-            script(NETD, &[table, Table::new("filter")]),
+            script(&tidy(NETD), &[table, Table::new("filter")]),
             "\
 *mangle
 -D PREROUTING -i lo -m mark --mark 0x200000/0x200000 -j XES_OLD

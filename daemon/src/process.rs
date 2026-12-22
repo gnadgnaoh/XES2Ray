@@ -60,7 +60,7 @@ pub struct Process {
     name: &'static str,
     child: Child,
     output: OwnedFd,
-    pub started: Instant,
+    started: Instant,
 }
 
 impl AsRawFd for Process {
