@@ -1,6 +1,5 @@
 package io.github.gnadgnaoh.xes2ray.core.schema
 
-import io.github.gnadgnaoh.xes2ray.core.flag
 import io.github.gnadgnaoh.xes2ray.core.link.inUse
 import io.github.gnadgnaoh.xes2ray.core.obj
 import io.github.gnadgnaoh.xes2ray.core.text
@@ -45,33 +44,34 @@ private val vlessFields = fields {
 
 private val muxFields = fields {
     add(
-        "enabled", t("Mux", "Gộp kết nối (Mux)"), Kind.Switch(),
+        "maxInnerConns", t("TCP connections sharing one", "Số kết nối TCP đi chung một"), Kind.Whole(0L..32767),
         t(
-            "Carries several connections in one. XHTTP already does this by itself, so leave it off there.",
-            "Chở nhiều kết nối trong một. XHTTP đã tự làm việc này nên hãy để tắt.",
+            "Saves handshakes when an app opens many connections. XHTTP already shares connections, so leave it empty there. It does not work with Vision.",
+            "Đỡ phải bắt tay nhiều lần khi app mở nhiều kết nối. XHTTP đã tự gộp nên hãy để trống. Không dùng được với Vision.",
         ),
-        basic = true,
+        "0", basic = true,
     )
-    inside("", { it.scope.flag("enabled") }) {
+    add(
+        "xudpMaxInnerConns", t("UDP flows sharing one", "Số luồng UDP đi chung một"), Kind.Whole(0L..32767),
+        t("With 0, UDP goes along with TCP if that is shared.", "Để 0 thì UDP đi cùng TCP nếu TCP có gộp."), "0",
+    )
+    inside("", { sharesConnections(it.scope) }) {
         add(
-            "concurrency", t("TCP connections per tunnel", "Số kết nối TCP mỗi đường hầm"), Kind.Whole(-1L..1024),
-            t("-1 keeps TCP out of Mux. Xray raises smaller values to 128.", "-1 là không gộp TCP. Xray nâng các giá trị nhỏ hơn lên 128."), "128",
-        )
-        add(
-            "xudpConcurrency", t("UDP flows per tunnel", "Số luồng UDP mỗi đường hầm"), Kind.Whole(-1L..1024),
-            t("0 shares the tunnels of TCP, -1 keeps UDP out of Mux.", "0 là đi chung đường hầm với TCP, -1 là không gộp UDP."), "0",
-        )
-        add(
-            "xudpProxyUDP443", t("QUIC (UDP 443) in Mux", "QUIC (UDP 443) trong Mux"),
+            "xudpProxyUDP443", t("QUIC (UDP 443)", "QUIC (UDP 443)"),
             Kind.Choice(
                 listOf(
                     Option(null, t("Reject, so apps use TCP", "Từ chối, để app chuyển sang TCP")),
-                    named("allow", "Allow", "Cho phép"), named("skip", "Send outside Mux", "Gửi ngoài Mux"),
+                    named("allow", "Share a connection", "Đi chung kết nối"), named("skip", "Use its own connection", "Đi kết nối riêng"),
                 ),
             ),
         )
+        add("maxReuseTimes", t("TCP connections until a new one", "Số kết nối TCP trước khi thay mới"), Kind.Whole(0L..65535), hint = "1024")
+        add("xudpMaxReuseTimes", t("UDP flows until a new one", "Số luồng UDP trước khi thay mới"), Kind.Whole(0L..65535), hint = "1024")
     }
 }
+
+/** Whether [multiplex] makes connections share one. */
+internal fun sharesConnections(multiplex: JsonObject) = multiplex.isSet("maxInnerConns") || multiplex.isSet("xudpMaxInnerConns")
 
 private val otherFields = fields {
     add(
@@ -108,14 +108,14 @@ private val downloadFields = fields {
 /** The XHTTP options that Xray reads for the download side. The rest is about uploads. */
 private val downloadTransport = setOf(
     "host", "path", "headers", "xPaddingBytes", "xPaddingObfsMode", "xPaddingPlacement", "xPaddingKey", "xPaddingHeader", "xPaddingMethod",
-    "sessionIDPlacement", "sessionIDKey", "xmux",
+    "sessionIDPlacement", "sessionIDKey", "xmux", "h2Params",
 )
 
 private val vlessSections = listOf(
     Section("server", t("Server", "Máy chủ"), "settings", vlessFields),
     Section("transport", t("Transport", "Truyền tải"), "streamSettings", transportFields),
     Section("security", t("Security", "Bảo mật"), "streamSettings", securityFields),
-    Section("mux", t("Mux", "Mux"), "mux", muxFields),
+    Section("mux", t("Shared connections (Mux)", "Gộp kết nối (Mux)"), "settings.multiplex", muxFields),
     Section("download", t("Download route", "Đường tải xuống"), DOWNLOAD, downloadFields, ::hasDownload),
     Section(
         "download.transport", t("Download route: XHTTP", "Đường tải xuống: XHTTP"), DOWNLOAD,

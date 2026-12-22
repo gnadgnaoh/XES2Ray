@@ -11,6 +11,8 @@ object Checks {
     private val hex = Regex("[0-9a-fA-F]*")
     private val uuidForm = Regex("[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}")
     private val bandwidth = Regex("(\\d+(?:\\.\\d+)?)\\s*(b|bps|k|kb|kbps|m|mb|mbps|g|gb|gbps|t|tb|tbps)?", RegexOption.IGNORE_CASE)
+    private val turnForm = Regex("(?:turn:(?://)?)?(\\[[^\\[\\]]+]|[^:/@?\\[\\]]+)(?::(\\d+))?(?:\\?transport=udp)?", RegexOption.IGNORE_CASE)
+    private val minecraftForm = Regex("(?!minecraft:|\\.\\.:)[a-z0-9_.-]+:[a-z0-9/._-]+")
 
     val host: Check = {
         if (isIp(it) || (it.length <= 253 && hostName.matches(it))) {
@@ -87,6 +89,25 @@ object Checks {
             null
         } else {
             Text("Must be an http:// or https:// address", "Phải là địa chỉ http:// hoặc https://")
+        }
+    }
+
+    /** Xray speaks with TURN servers over UDP only. */
+    val turnServer: Check = {
+        val place = turnForm.matchEntire(it)?.destructured
+        if (place != null && host(place.component1().removeSurrounding("[", "]")) == null && ports(place.component2().ifEmpty { "3478" }) == null) {
+            null
+        } else {
+            Text("Must be an address such as turn.example.com:3478", "Phải là địa chỉ dạng turn.example.com:3478")
+        }
+    }
+
+    /** A name of the kind Minecraft gives to its own things. */
+    val minecraftName: Check = {
+        if (minecraftForm.matches(it) && it.length <= 128) {
+            null
+        } else {
+            Text("Must be a name such as xmc:data, and not start with minecraft:", "Phải là tên dạng xmc:data và không bắt đầu bằng minecraft:")
         }
     }
 

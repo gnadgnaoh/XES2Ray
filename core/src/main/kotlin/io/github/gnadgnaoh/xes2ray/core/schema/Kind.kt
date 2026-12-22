@@ -54,12 +54,12 @@ sealed interface Kind {
         }
     }
 
-    /** Xray's Int32Range: "100" or "100-1000", one value picked at random each time. */
-    class Span(val range: LongRange, val unit: String = "") : Kind {
+    /** Xray's Int32Range: "100" or "100-1000", one value picked at random each time. With [asText] even a single number is written as text. */
+    class Span(val range: LongRange, val unit: String = "", val asText: Boolean = false) : Kind {
         override fun read(text: String): Parsed {
             val ends = text.split('-').map { it.trim().toLongOrNull() ?: return outside(range) }
             if (ends.size > 2 || ends.any { it !in range }) return outside(range)
-            return Parsed.Ok(if (ends.first() == ends.last()) JsonPrimitive(ends.first()) else JsonPrimitive(ends.joinToString("-")))
+            return Parsed.Ok(if (ends.first() == ends.last() && !asText) JsonPrimitive(ends.first()) else JsonPrimitive(ends.distinct().joinToString("-")))
         }
     }
 

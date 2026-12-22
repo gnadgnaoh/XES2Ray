@@ -82,7 +82,7 @@ class XrayConfigTest {
         val near = links.getValue("vision").copy(via = "xhttp") // a loop, which has to end
         val config = config(servers = listOf(far, near)).of(far)
         val outbounds = config.list("outbounds")
-        assertEquals(listOf("px-xhttp", "hop-vision", "direct", "block", "dns"), outbounds.map { it.text("tag") })
+        assertEquals(listOf("px-xhttp", "hop-vision", "direct", "block", "block-udp", "dns"), outbounds.map { it.text("tag") })
         assertEquals("hop-vision", outbounds[0].text("streamSettings.sockopt.dialerProxy"))
         assertNull(outbounds[1].text("streamSettings.sockopt.dialerProxy"))
         assertNull(Xray.complaint(config))
@@ -107,6 +107,17 @@ class XrayConfigTest {
         assertFalse(config(Settings(quic = Auto.Off)).allowsQuic(links.getValue("h3")))
         assertTrue(config(Settings(quic = Auto.On)).allowsQuic(links.getValue("ws")))
         assertFalse(config(servers = links.values).allowsQuic(links.getValue("h3").copy(via = "ws")))
+
+        fun sharing(multiplex: String) = links.getValue("kcp").let { it.copy(outbound = it.outbound.setting("settings.multiplex", jsonOf(multiplex))) }
+        assertFalse(config().allowsQuic(sharing("""{"maxInnerConns":8}""")))
+        assertTrue(config().allowsQuic(sharing("""{"maxInnerConns":8,"xudpProxyUDP443":"allow"}""")))
+    }
+
+    @Test
+    fun `blocked udp stays blocked`() {
+        val rules = listOf(Rule(Route.Block, domains = listOf("domain:example.com")), Rule(Route.Block, ports = "81", network = "udp"))
+        val routes = config(Settings(rules = rules, pushDirect = false)).of(links.getValue("ws")).list("routing.rules").takeLast(4)
+        assertEquals(listOf("block" to "tcp", "block-udp" to "udp", "block-udp" to "udp", null to "tcp,udp"), routes.map { it.text("outboundTag") to it.text("network") })
     }
 
     @Test

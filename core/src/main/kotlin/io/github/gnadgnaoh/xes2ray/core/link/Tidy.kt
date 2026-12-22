@@ -5,6 +5,7 @@ import io.github.gnadgnaoh.xes2ray.core.Text
 import io.github.gnadgnaoh.xes2ray.core.at
 import io.github.gnadgnaoh.xes2ray.core.clearing
 import io.github.gnadgnaoh.xes2ray.core.flag
+import io.github.gnadgnaoh.xes2ray.core.json
 import io.github.gnadgnaoh.xes2ray.core.obj
 import io.github.gnadgnaoh.xes2ray.core.setting
 import io.github.gnadgnaoh.xes2ray.core.text
@@ -28,8 +29,23 @@ fun tidy(outbound: JsonObject): Tidied {
     out.obj("streamSettings")?.let { out = out.setting("streamSettings", stream(it, notes)) }
     if (out.text("settings.encryption") == "none") out = out.clearing("settings.encryption")
     if (out.text("settings.flow") == "") out = out.clearing("settings.flow")
-    if (out.obj("mux") != null && !out.flag("mux.enabled")) out = out.clearing("mux")
-    return Tidied(pruned(out), notes)
+    out.obj("mux")?.let { mux ->
+        if (mux.flag("enabled") && out.obj("settings.multiplex") == null) out = out.setting("settings.multiplex", multiplex(mux))
+    }
+    return Tidied(pruned(out.clearing("mux")), notes)
+}
+
+/** The former `mux` object in the words of today. There, 0 was 8 connections and less than 0 was off. */
+private fun multiplex(mux: JsonObject): JsonObject {
+    fun count(name: String, usual: Int) = when (val count = mux.text(name)?.toIntOrNull() ?: 0) {
+        0 -> usual
+        else -> count.coerceAtLeast(0)
+    }
+    return json(
+        "maxInnerConns" to count("concurrency", 8).takeIf { it > 0 },
+        "xudpMaxInnerConns" to count("xudpConcurrency", 0).takeIf { it > 0 },
+        "xudpProxyUDP443" to mux.text("xudpProxyUDP443").takeIf { it != "reject" },
+    )
 }
 
 /**

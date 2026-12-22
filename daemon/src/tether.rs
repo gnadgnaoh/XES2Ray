@@ -7,9 +7,9 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::Duration;
 
-use crate::bridge;
+use crate::bpf::{self, Question};
 use crate::netlink::{Netlink, Request, put};
-use crate::{bpf, sys};
+use crate::{bridge, sys};
 
 /// `TC_H_CLSACT`, the place where programs can look at packets before and after everything else.
 const HOOKS: u32 = 0xffff_fff1;
@@ -30,6 +30,7 @@ const TCA_BPF_FD: u16 = 6;
 const TCA_BPF_NAME: u16 = 7;
 const TCA_BPF_FLAGS: u16 = 8;
 const TCA_BPF_FLAG_ACT_DIRECT: u32 = 1;
+const TC_ACT_OK: u32 = 0;
 
 /// Keeps packets that come in through `interface` on the normal way through the kernel. With
 /// `bridge` the programs of bpf2socks see them first.
@@ -43,8 +44,8 @@ pub fn hold(netlink: &mut Netlink, interface: &str, bridge: bool) -> io::Result<
         let request = Request::new(libc::RTM_NEWQDISC, libc::NLM_F_CREATE | libc::NLM_F_EXCL, &place);
         ignore(netlink.change(request.attribute(TCA_KIND, b"clsact\0")), &[libc::EEXIST])?;
     }
-    // r0 = TC_ACT_OK; exit
-    let hold = bpf::load(&[0xb7, 0x95]).and_then(|accept| attach(netlink, index, COMING_IN, HOLD, &accept));
+    let hold =
+        bpf::always(Question::Traffic, TC_ACT_OK).and_then(|accept| attach(netlink, index, COMING_IN, HOLD, &accept));
     if !bridge {
         // Without programs or a place for them there is no shortcut either.
         return ignore(hold, &[libc::ENOSYS, libc::ENOENT, libc::EINVAL, libc::EOPNOTSUPP]);

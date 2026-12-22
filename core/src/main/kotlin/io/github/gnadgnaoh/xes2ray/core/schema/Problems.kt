@@ -2,7 +2,6 @@ package io.github.gnadgnaoh.xes2ray.core.schema
 
 import io.github.gnadgnaoh.xes2ray.core.Text
 import io.github.gnadgnaoh.xes2ray.core.at
-import io.github.gnadgnaoh.xes2ray.core.flag
 import io.github.gnadgnaoh.xes2ray.core.link.inUse
 import io.github.gnadgnaoh.xes2ray.core.obj
 import io.github.gnadgnaoh.xes2ray.core.text
@@ -62,6 +61,7 @@ private fun conflicts(outbound: JsonObject): List<Problem> = buildList {
     val security = stream.text("security") ?: "none"
     val encrypted = (outbound.text("settings.encryption") ?: "none") != "none"
     val flow = outbound.text("settings.flow")
+    val multiplex = outbound.obj("settings.multiplex") ?: JsonObject(emptyMap())
     fun bad(section: String, path: String, en: String, vi: String) = add(Problem(section, path, t(en, vi)))
 
     if (security == "none" && !encrypted && !isPrivate(outbound.text("settings.address").orEmpty())) {
@@ -79,6 +79,9 @@ private fun conflicts(outbound: JsonObject): List<Problem> = buildList {
             "server", "settings.flow", "Vision needs RAW with TLS or REALITY, or VLESS encryption",
             "Vision cần RAW kèm TLS hoặc REALITY, hoặc mã hóa VLESS",
         )
+    }
+    if (flow != null && multiplex.isSet("maxInnerConns")) {
+        bad("mux", "settings.multiplex.maxInnerConns", "With Vision only UDP can share connections", "Dùng Vision thì chỉ gộp được UDP")
     }
     if (network == "hysteria" && security != "tls") {
         bad("security", "streamSettings.security", "Hysteria needs TLS", "Hysteria cần TLS")
@@ -123,16 +126,28 @@ private fun conflicts(outbound: JsonObject): List<Problem> = buildList {
         if (!encrypted) bad("server", "settings.encryption", "XDRIVE needs VLESS encryption", "XDRIVE cần mã hóa VLESS")
         if (flow != null) bad("server", "settings.flow", "XDRIVE does not support Vision", "XDRIVE không hỗ trợ Vision")
         if (outbound.isSet("settings.testpre")) bad("other", "settings.testpre", "XDRIVE cannot open connections in advance", "XDRIVE không mở sẵn kết nối được")
-        val outside = listOf("concurrency", "xudpConcurrency").any { outbound.text("mux.$it").orEmpty().startsWith("-") } ||
-            outbound.text("mux.xudpProxyUDP443") == "skip"
-        if (!outbound.flag("mux.enabled") || outside) bad("mux", "mux.enabled", "XDRIVE needs Mux for all traffic", "XDRIVE cần bật Mux cho mọi lưu lượng")
+        if (sharesConnections(multiplex) && multiplex.text("xudpProxyUDP443") == "skip") {
+            bad("mux", "settings.multiplex.xudpProxyUDP443", "XDRIVE has no other connection for QUIC", "XDRIVE không có kết nối riêng cho QUIC")
+        }
     }
     val congestion = stream.text("finalmask.quicParams.congestion").orEmpty()
     if (congestion == "force-brutal" && !stream.isSet("finalmask.quicParams.brutalUp")) {
         bad("mask", "streamSettings.finalmask.quicParams.brutalUp", "force-brutal needs your upload speed", "force-brutal cần có tốc độ tải lên của bạn")
     }
-    if (network == "xdrive" && congestion.endsWith("brutal") && stream.at("tlsSettings.alpn")?.let(::strings) == listOf("h3")) {
-        bad("mask", "streamSettings.finalmask.quicParams.congestion", "XDRIVE over HTTP/3 needs bbr or reno", "XDRIVE qua HTTP/3 phải dùng bbr hoặc reno")
+    if (network == "xhttp" && congestion == "brutal") {
+        bad(
+            "mask", "streamSettings.finalmask.quicParams.congestion",
+            "brutal is for Hysteria. With XHTTP choose force-brutal, bbr or reno", "brutal chỉ dành cho Hysteria. Với XHTTP hãy chọn force-brutal, bbr hoặc reno",
+        )
+    }
+    if (network == "xdrive" && stream.at("tlsSettings.alpn")?.let(::strings) == listOf("h3")) {
+        if (congestion.endsWith("brutal")) {
+            bad("mask", "streamSettings.finalmask.quicParams.congestion", "XDRIVE over HTTP/3 needs bbr or reno", "XDRIVE qua HTTP/3 phải dùng bbr hoặc reno")
+        }
+        val masks = (stream.at("finalmask.udp") as? JsonArray).orEmpty().map { (it as? JsonObject)?.text("type") }
+        if (stream.text("xdriveSettings.service") == "google-drive" && masks.any { it != "noise" }) {
+            bad("mask", "streamSettings.finalmask.udp", "Google Drive over HTTP/3 only takes noise", "Google Drive qua HTTP/3 chỉ dùng được gói nhiễu (noise)")
+        }
     }
     if (stream.at("sockopt.happyEyeballs.tryDelayMs") != null && stream.text("sockopt.domainStrategy") == null) {
         bad(
@@ -175,7 +190,7 @@ private fun storageProblems(xdrive: JsonObject): List<Problem> = buildList {
     }
 }
 
-private fun JsonObject.isSet(path: String) = text(path).let { it != null && it != "0" }
+internal fun JsonObject.isSet(path: String) = text(path).let { it != null && it != "0" }
 
 /** Whether Xray counts [address] as local and lets VLESS run there without encryption. */
 private fun isPrivate(address: String): Boolean {

@@ -11,6 +11,7 @@ import io.github.gnadgnaoh.xes2ray.core.model.Server
 import io.github.gnadgnaoh.xes2ray.core.model.Settings
 import io.github.gnadgnaoh.xes2ray.core.obj
 import io.github.gnadgnaoh.xes2ray.core.schema.Checks
+import io.github.gnadgnaoh.xes2ray.core.schema.sharesConnections
 import io.github.gnadgnaoh.xes2ray.core.schema.strings
 import io.github.gnadgnaoh.xes2ray.core.setting
 import io.github.gnadgnaoh.xes2ray.core.text
@@ -53,7 +54,8 @@ class XrayConfig(
 
     /** Whether apps may use QUIC through [server]. If it is reached over TCP, that takes ten times the work. */
     fun allowsQuic(server: Server): Boolean = settings.quic.or(
-        route(server).all { usesUdp(it.outbound, "streamSettings") && (it.outbound.obj(DOWNLOAD) == null || usesUdp(it.outbound, DOWNLOAD)) },
+        !dropsQuic(server.outbound) &&
+            route(server).all { usesUdp(it.outbound, "streamSettings") && (it.outbound.obj(DOWNLOAD) == null || usesUdp(it.outbound, DOWNLOAD)) },
     )
 
     /** The server and those it goes through, nearest to the destination first. */
@@ -79,7 +81,10 @@ class XrayConfig(
 
     private fun fixedOutbounds(names: List<String>): List<JsonObject> = listOf(
         json("tag" to DIRECT, "protocol" to "freedom"),
-        json("tag" to BLOCK, "protocol" to "blackhole"),
+        json("tag" to BLOCK, "protocol" to "freedom", "settings" to json("firewall" to listOf(json("action" to "block", "delay" to 0)))),
+        // Goes on for 30 to 90 seconds. Only the first packets of QUIC tell which name it is about, so
+        // later ones would get through if Xray looked at them anew.
+        json("tag" to BLOCK_UDP, "protocol" to "freedom", "settings" to json("firewall" to listOf(json("action" to "block")))),
         json(
             "tag" to DNS, "protocol" to "dns",
             "settings" to json(
@@ -161,9 +166,9 @@ class XrayConfig(
             add(rule(PROXY, "port" to 853, "domain" to listOf("regexp:.")))
             add(rule(BLOCK, "port" to 853))
             // With TPROXY the firewall refuses it, so that this does not depend on the server.
-            if (settings.mode != Mode.Tproxy && !allowsQuic(server)) add(rule(BLOCK, "network" to "udp", "port" to 443))
+            if (settings.mode != Mode.Tproxy && !allowsQuic(server)) add(rule(BLOCK_UDP, "network" to "udp", "port" to 443))
             if (settings.pushDirect) add(rule(DIRECT, "network" to "tcp", "port" to PUSH_PORTS))
-            for (rule in settings.rules) if (rule.enabled) add(custom(rule))
+            for (rule in settings.rules) if (rule.enabled) addAll(custom(rule))
             add(rule(PROXY, "network" to "tcp,udp"))
         }
         return json(
@@ -174,19 +179,19 @@ class XrayConfig(
         )
     }
 
-    private fun custom(rule: Rule): JsonObject {
-        val target = when (rule.to) {
-            Route.Proxy -> PROXY
-            Route.Direct -> DIRECT
-            Route.Block -> BLOCK
-        }
-        return rule(
+    private fun custom(rule: Rule): List<JsonObject> {
+        fun to(target: String, network: String = rule.network) = rule(
             target,
             "domain" to rule.domains.takeIf { it.isNotEmpty() },
             "ip" to rule.ips.takeIf { it.isNotEmpty() },
             "port" to rule.ports.takeIf { it.isNotEmpty() },
-            "network" to rule.network.takeIf { it.isNotEmpty() },
+            "network" to network.takeIf { it.isNotEmpty() },
         )
+        return when (rule.to) {
+            Route.Proxy -> listOf(to(PROXY))
+            Route.Direct -> listOf(to(DIRECT))
+            Route.Block -> listOf(to(BLOCK, "tcp"), to(BLOCK_UDP, "udp")).filter { rule.network in listOf("", it.text("network")) }
+        }
     }
 
     /** Servers are behind a balancer, which can be told to use another one. */
@@ -203,6 +208,7 @@ class XrayConfig(
         private const val PROXY = "proxy"
         private const val DIRECT = "direct"
         private const val BLOCK = "block"
+        private const val BLOCK_UDP = "block-udp"
         private const val DNS = "dns"
         private const val DNS_REMOTE = "dns-remote"
         private const val DNS_DIRECT = "dns-direct"
@@ -232,6 +238,12 @@ internal fun usesUdp(outbound: JsonObject, path: String): Boolean = when (outbou
     "kcp", "hysteria" -> true
     "xhttp" -> outbound.text("$path.security") == "tls" && outbound.at("$path.tlsSettings.alpn")?.let(::strings) == listOf("h3")
     else -> false
+}
+
+/** Whether Xray drops QUIC by itself, as it does with shared connections if it is not told otherwise. */
+private fun dropsQuic(outbound: JsonObject): Boolean {
+    val multiplex = outbound.obj("settings.multiplex") ?: return false
+    return sharesConnections(multiplex) && multiplex.text("xudpProxyUDP443") in listOf(null, "reject")
 }
 
 /** [outbound] with what Xray insists on, and without settings that are not in use. */

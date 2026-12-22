@@ -4,15 +4,19 @@ use std::fs::{self, Permissions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::ops::AddAssign;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::bpf::{self, Question};
 use crate::firewall::FROM_PROXY;
 use crate::process::{self, GROUP, Process, Program, Rights, free_port, listeners};
 use crate::{diag, sys};
@@ -69,7 +73,7 @@ pub struct Xray {
 
 impl Xray {
     /// Starts Xray and waits until it takes connections. With `port` it listens next to another one,
-    /// to take over from it. `log` gets what it prints.
+    /// and gets all new connections from then on. `log` gets what it prints.
     pub fn start(
         program: &Program,
         config: &Value,
@@ -94,6 +98,10 @@ impl Xray {
         for variable in ["HOME", "TMPDIR", "XRAY_LOCATION_ASSET"] {
             command.env(variable, HERE);
         }
+        // Those that come later join the group of the first one.
+        if listeners("tcp", port) == 0 {
+            lead_to_newest(&mut complete, &mut command);
+        }
         let entrances: Vec<_> =
             entrances(&complete, port).into_iter().map(|(table, port)| (table, port, listeners(table, port))).collect();
         let rights = Rights { user, capabilities: &CAPABILITIES, last_signal: libc::SIGKILL };
@@ -113,8 +121,9 @@ impl Xray {
         self.config == *config
     }
 
-    /// Moves new connections to the server in `config`. Open ones stay with the old one.
-    pub fn change_server(&mut self, program: &Program, config: &Value) -> Result<()> {
+    /// Moves new connections to the server in `config`. Open ones stay with the old one until
+    /// [`Self::forget`] gets what this returns.
+    pub fn change_server(&mut self, program: &Program, config: &Value) -> Result<Vec<String>> {
         self.changes += 1;
         let mut complete = config.clone();
         prepare(&mut complete, self.port, self.ipv6);
@@ -127,16 +136,14 @@ impl Xray {
 
         self.api(program, "ado", &[], &serde_json::to_vec(&json!({ "outbounds": outbounds }))?)?;
         self.api(program, "bo", &["-b", BALANCER, &first], &[])?;
-        let old = std::mem::replace(&mut self.server, new);
         self.config = config.clone();
-        let old: Vec<_> = old.iter().map(String::as_str).collect();
-        self.api(program, "rmo", &old, &[])
+        Ok(std::mem::replace(&mut self.server, new))
     }
 
-    /// Takes no more connections from bpf2socks, so that they all go to another one at the same port.
-    /// Open ones stay.
-    pub fn close_door(&self, program: &Program) -> Result<()> {
-        self.api(program, "rmi", &[SOCKS], &[])
+    /// Closes everything that still goes through an old server.
+    pub fn forget(&self, program: &Program, old: &[String]) -> Result<()> {
+        let tags: Vec<_> = old.iter().map(String::as_str).collect();
+        self.api(program, "rmo", &tags, &[])
     }
 
     /// Closes connections that start from one of `addresses`.
@@ -242,6 +249,25 @@ fn prepare(config: &mut Value, port: u16, ipv6: bool) {
         mark(&mut outbound["streamSettings"]);
         outbound.pointer_mut(DOWNLOAD).map(mark);
     }
+}
+
+/// Lets a new process take over from an old one at the port for SOCKS. As long as both listen there,
+/// the kernel leads new connections to the one that came last.
+fn lead_to_newest(config: &mut Value, command: &mut Command) {
+    const SO_ATTACH_REUSEPORT_EBPF: libc::c_int = 52;
+    let mut inbounds = config["inbounds"].as_array_mut().into_iter().flatten();
+    let Some(socks) = inbounds.find(|inbound| tag(inbound) == SOCKS) else { return };
+    // The kernel counts them from 0, and makes its own choice if there is no second one. Without
+    // programs bpf2socks does not work either, and can say what is missing.
+    let Ok(second) = bpf::always(Question::Socket, 1) else { return };
+    let option = |name: libc::c_int, value: libc::c_int| {
+        let [level, name, value] = [libc::SOL_SOCKET, name, value].map(|number| number.to_string());
+        json!({ "network": "tcp", "level": level, "opt": name, "value": value, "type": "int" })
+    };
+    socks["streamSettings"]["sockopt"]["customSockopt"] =
+        json!([option(libc::SO_REUSEPORT, 1), option(SO_ATTACH_REUSEPORT_EBPF, second.as_raw_fd())]);
+    // Xray gets the program under the same number.
+    unsafe { command.pre_exec(move || sys::check(libc::fcntl(second.as_raw_fd(), libc::F_SETFD, 0)).map(drop)) };
 }
 
 /// The ports at which Xray takes connections, and the kernel's lists in which they show up.

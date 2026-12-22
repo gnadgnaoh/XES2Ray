@@ -36,7 +36,7 @@ const RESTLESS: Duration = Duration::from_millis(500);
 /// After it has worked for this long, earlier failures no longer count.
 const STABLE: Duration = Duration::from_secs(60);
 
-/// Connections through an Xray that has been replaced get this long to finish.
+/// Connections through something that has been replaced get this long to finish.
 const GRACE: Duration = Duration::from_secs(5);
 
 /// After this many failures in a row apps are no longer kept waiting for the next attempt.
@@ -124,6 +124,13 @@ pub struct Status<'a> {
     without_ipv6: Option<&'a str>,
 }
 
+/// What has been replaced, but still has connections.
+enum Old {
+    Process(Xray),
+    /// A server, by the names that the current process has for it.
+    Server(Vec<String>),
+}
+
 pub struct Engine {
     poll: Rc<Poll>,
     xray_program: Program,
@@ -136,8 +143,8 @@ pub struct Engine {
     /// User IDs of the apps in the plan.
     users: Vec<(u32, u32)>,
     xray: Option<Xray>,
-    /// The one before, while it finishes what it has begun, and until when it may do so.
-    old_xray: Option<(Xray, Instant)>,
+    /// What was there before, and until when it may finish what it has begun.
+    old: Option<(Old, Instant)>,
     bridge: Option<Bridge>,
     /// Which of two directories the next Xray gets. While it takes over there are two of them.
     turn: bool,
@@ -168,7 +175,7 @@ impl Engine {
             network: Network::default(),
             users: Vec::new(),
             xray: None,
-            old_xray: None,
+            old: None,
             bridge: None,
             turn: false,
             failures: 0,
@@ -212,7 +219,7 @@ impl Engine {
         if self.xray.is_none() {
             self.network = self.kernel.network()?;
         }
-        let old = self.use_config(&plan.config)?;
+        self.use_config(&plan.config)?;
         self.failures = 0;
         self.retry = None;
         self.problem = None;
@@ -227,9 +234,6 @@ impl Engine {
 
         self.lead()?;
         self.fine = Some(Instant::now());
-        if let Some(old) = old {
-            self.retire(old);
-        }
         Ok(())
     }
 
@@ -273,25 +277,31 @@ impl Engine {
         }
     }
 
-    /// Makes Xray work with `config`. Returns the process that is not needed any more.
-    fn use_config(&mut self, config: &Value) -> Result<Option<Xray>> {
-        if let Some(xray) = &mut self.xray {
-            if xray.is(config) {
-                return Ok(None);
-            }
-            if xray.can_become(config) {
-                match xray.change_server(&self.xray_program, config) {
-                    Ok(()) => return Ok(None),
-                    Err(e) => self.log.say("Warning", format!("cannot change the server in place: {e:#}")),
+    /// Makes Xray work with `config`.
+    fn use_config(&mut self, config: &Value) -> Result<()> {
+        if self.xray.as_ref().is_some_and(|xray| xray.is(config)) {
+            return Ok(());
+        }
+        self.end_old();
+        if let Some(xray) = self.xray.as_mut().filter(|xray| xray.can_become(config)) {
+            match xray.change_server(&self.xray_program, config) {
+                Ok(old) => {
+                    self.old = Some((Old::Server(old), Instant::now() + GRACE));
+                    return Ok(());
                 }
+                Err(e) => self.log.say("Warning", format!("cannot change the server in place: {e:#}")),
             }
         }
         let new = self.launch(config)?;
-        Ok(self.xray.replace(new))
+        if let Some(old) = self.xray.replace(new) {
+            self.poll.remove(&old.process)?;
+            self.old = Some((Old::Process(old), Instant::now() + GRACE));
+        }
+        Ok(())
     }
 
     fn launch(&mut self, config: &Value) -> Result<Xray> {
-        self.end_old_xray();
+        self.end_old();
         let directory = state::path(if self.turn { "run-1" } else { "run-0" });
         // bpf2socks only knows one port.
         let port = self.bridge.as_ref().map(|bridge| bridge.task.socks);
@@ -302,32 +312,29 @@ impl Engine {
         Ok(xray)
     }
 
-    /// Everything leads to a new process now, but open connections still go through this one.
-    fn retire(&mut self, xray: Xray) {
-        let shares_port = self.xray.as_ref().is_some_and(|new| new.port == xray.port);
-        let alone = if shares_port { xray.close_door(&self.xray_program) } else { Ok(()) };
-        match alone.and_then(|()| Ok(self.poll.remove(&xray.process)?)) {
-            Ok(()) => self.old_xray = Some((xray, Instant::now() + GRACE)),
-            Err(e) => {
-                self.log.say("Warning", format!("cannot wait for open connections: {e:#}"));
-                self.end(Some(xray));
+    fn end_xray(&mut self) {
+        if let Some(xray) = self.xray.take() {
+            self.end(xray);
+        }
+        self.end_old();
+    }
+
+    fn end_old(&mut self) {
+        match self.old.take() {
+            Some((Old::Process(xray), _)) => self.end(xray),
+            Some((Old::Server(old), _)) => {
+                if let Some(xray) = &self.xray
+                    && let Err(e) = xray.forget(&self.xray_program, &old)
+                {
+                    self.log.say("Warning", format!("the old server may still be in use: {e:#}"));
+                }
             }
+            None => {}
         }
     }
 
-    fn end_xray(&mut self) {
-        self.end_old_xray();
-        let xray = self.xray.take();
-        self.end(xray);
-    }
-
-    fn end_old_xray(&mut self) {
-        let old = self.old_xray.take();
-        self.end(old.map(|(xray, _)| xray));
-    }
-
-    fn end(&mut self, xray: Option<Xray>) {
-        if let Some(Ok(traffic)) = xray.map(|xray| xray.traffic()) {
+    fn end(&mut self, xray: Xray) {
+        if let Ok(traffic) = xray.traffic() {
             self.traffic += traffic;
         }
     }
@@ -552,7 +559,7 @@ impl Engine {
 
     /// When there is something to do again.
     pub fn deadline(&self) -> Option<Instant> {
-        let grace = self.old_xray.as_ref().map(|(_, until)| *until);
+        let grace = self.old.as_ref().map(|(_, until)| *until);
         self.look.map(|(at, _)| at).into_iter().chain(self.retry).chain(grace).min()
     }
 
@@ -567,8 +574,8 @@ impl Engine {
         if due(self.retry) {
             self.revive();
         }
-        if due(self.old_xray.as_ref().map(|(_, until)| *until)) {
-            self.end_old_xray();
+        if due(self.old.as_ref().map(|(_, until)| *until)) {
+            self.end_old();
         }
     }
 
@@ -596,7 +603,7 @@ impl Engine {
         let xray = self.xray.as_ref().context("Xray does not run")?;
         let mut sum = self.traffic;
         sum += xray.traffic()?;
-        if let Some((old, _)) = &self.old_xray {
+        if let Some((Old::Process(old), _)) = &self.old {
             sum += old.traffic()?;
         }
         Ok(sum)

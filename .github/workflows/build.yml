@@ -13,6 +13,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # Ends the names of all artifacts. A run that tries two updates builds everything twice.
+  VERSION: ${{ inputs.ref || github.sha }}
+
 concurrency:
   group: build-${{ inputs.ref || github.ref }}
   cancel-in-progress: true
@@ -46,7 +50,7 @@ jobs:
         run: xray/build.sh ${{ matrix.abi }}
       - uses: actions/upload-artifact@v7
         with:
-          name: xray-${{ matrix.abi }}
+          name: xray-${{ matrix.abi }}-${{ env.VERSION }}
           path: xray/out/${{ matrix.abi }}/xray
           if-no-files-found: error
 
@@ -61,7 +65,7 @@ jobs:
       - run: for abi in host arm64-v8a armeabi-v7a x86_64 x86; do bpf2socks/build.sh $abi; done
       - uses: actions/upload-artifact@v7
         with:
-          name: bpf2socks
+          name: bpf2socks-${{ env.VERSION }}
           path: bpf2socks/out
           if-no-files-found: error
 
@@ -80,14 +84,14 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
       - uses: actions/download-artifact@v8
         with:
-          name: xray-host
+          name: xray-host-${{ env.VERSION }}
           path: xray/out/host
       - run: chmod +x xray/out/host/xray
       - run: ./gradlew :core:test -PxrayBin="$PWD/xray/out/host/xray"
       - if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: core-test-report
+          name: core-test-report-${{ env.VERSION }}
           path: core/build/reports/tests/test
 
   daemon:
@@ -112,11 +116,11 @@ jobs:
       - run: cargo test --bins --locked
       - uses: actions/download-artifact@v8
         with:
-          name: xray-host
+          name: xray-host-${{ env.VERSION }}
           path: xray/out/host
       - uses: actions/download-artifact@v8
         with:
-          name: bpf2socks
+          name: bpf2socks-${{ env.VERSION }}
           path: bpf2socks/out
       - run: chmod +x ../xray/out/host/xray ../bpf2socks/out/host/bpf2socks
       - name: Phone simulator
@@ -131,7 +135,7 @@ jobs:
       - run: for abi in arm64-v8a armeabi-v7a x86_64 x86; do ./build.sh $abi; done
       - uses: actions/upload-artifact@v7
         with:
-          name: daemon
+          name: daemon-${{ env.VERSION }}
           path: daemon/out
           if-no-files-found: error
 

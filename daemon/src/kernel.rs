@@ -101,13 +101,11 @@ impl Kernel {
     }
 }
 
-const SETTINGS: [(&str, &str); 3] = [
+const SETTINGS: [(&str, &str); 2] = [
     // Finds the right packet size on networks that swallow the messages about it.
     ("/proc/sys/net/ipv4/tcp_mtu_probing", "1"),
     // The shared connection to the server keeps its speed over short breaks.
     ("/proc/sys/net/ipv4/tcp_slow_start_after_idle", "0"),
-    // When a process stops listening, connections that wait there go to the one that takes over.
-    ("/proc/sys/net/ipv4/tcp_migrate_req", "1"),
 ];
 
 /// Changes settings of the kernel in favour of the proxy, and adds their old values to `before`.

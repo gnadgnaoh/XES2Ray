@@ -12,15 +12,21 @@ const BPF_MAP_DELETE_ELEM: libc::c_int = 3;
 const BPF_PROG_LOAD: libc::c_int = 5;
 const BPF_OBJ_GET: libc::c_int = 7;
 
-const BPF_PROG_TYPE_SCHED_CLS: u32 = 3;
+/// What the kernel asks a program when there is a packet.
+pub enum Question {
+    /// Which of the sockets at a port gets it.
+    Socket = 1,
+    /// What to do with it at an interface.
+    Traffic = 3,
+}
 
 /// Each command reads the members of `union bpf_attr` that belong to it.
 fn call<T>(command: libc::c_int, attributes: &T) -> libc::c_int {
     unsafe { libc::syscall(libc::SYS_bpf, command, attributes, size_of::<T>()) as libc::c_int }
 }
 
-/// Loads a program that looks at packets.
-pub fn load(instructions: &[u64]) -> io::Result<OwnedFd> {
+/// Loads a program that always gives the same answer.
+pub fn always(question: Question, answer: u32) -> io::Result<OwnedFd> {
     #[repr(C)]
     struct Attributes {
         kind: u32,
@@ -35,8 +41,10 @@ pub fn load(instructions: &[u64]) -> io::Result<OwnedFd> {
     let unlimited = libc::rlimit { rlim_cur: libc::RLIM_INFINITY, rlim_max: libc::RLIM_INFINITY };
     unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &unlimited) };
 
+    // r0 = answer; exit
+    let instructions = [u64::from(answer) << 32 | 0xb7, 0x95];
     let attributes = Attributes {
-        kind: BPF_PROG_TYPE_SCHED_CLS,
+        kind: question as u32,
         count: instructions.len() as u32,
         instructions: instructions.as_ptr() as u64,
         license: c"GPL".as_ptr() as u64,

@@ -121,10 +121,10 @@ class VlessLinkTest {
     @Test
     fun `settings a link cannot carry are named`() {
         val outbound = jsonOf(
-            """{"protocol":"vless","settings":{"address":"a.example.com","port":443,"id":"$ID"},"mux":{"enabled":true},
+            """{"protocol":"vless","settings":{"address":"a.example.com","port":443,"id":"$ID","multiplex":{"maxInnerConns":8}},
             "streamSettings":{"network":"ws","security":"tls","sockopt":{"tcpUserTimeout":10000},"wsSettings":{"path":"/a","headers":{"X":"y"}},
             "tlsSettings":{"serverName":"a.example.com"}}}""",
         )
-        assertEquals(listOf("mux", "streamSettings.sockopt", "streamSettings.wsSettings.headers"), VlessLink.lostBy(outbound))
+        assertEquals(listOf("settings.multiplex", "streamSettings.sockopt", "streamSettings.wsSettings.headers"), VlessLink.lostBy(outbound))
     }
 }

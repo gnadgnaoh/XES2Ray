@@ -323,11 +323,13 @@ fn hotspot(daemon: &mut Daemon) -> Vec<Check> {
 }
 
 fn another_server(daemon: &mut Daemon) -> Vec<Check> {
+    eventually(|| processes("libxray.so").len() == 1);
     let before = processes("libxray.so");
     let mut download = Line::open(BROWSER, 80, Type::STREAM);
-    let began = Instant::now();
+    let mut call = Line::open(BROWSER, 4000, Type::DGRAM);
     let mut took = Duration::ZERO;
     let ways = meanwhile(BROWSER, || {
+        let began = Instant::now();
         let result = daemon.start(plan(B));
         took = began.elapsed();
         result.unwrap();
@@ -336,7 +338,9 @@ fn another_server(daemon: &mut Daemon) -> Vec<Check> {
         expect(format!("it changes in {took:?} in the same process"), processes("libxray.so") == before),
         expect(format!("connections opened during the change: {ways:?}"), ways.keys().all(|way| way == A || way == B)),
         all_go(BROWSER, B),
-        arrives("an open connection stays", download.ask(), A),
+        arrives("an open connection has time to finish", download.ask(), A),
+        expect("then it is closed", eventually(|| download.ask() != A)),
+        arrives("a call goes on", call.ask(), B),
         expect("back again", daemon.start(plan(A)).is_ok()),
         all_go(BROWSER, A),
         counts(daemon, 1000),
@@ -532,7 +536,6 @@ fn off_again(daemon: &mut Daemon, untouched: &BTreeSet<String>) -> Vec<Check> {
     checks
 }
 
-/// What the app would ask for.
 /// What the app asks for. These plans are written by its own tests.
 fn plan(name: &str) -> Value {
     let plans = if bridge() { include_str!("plans/bpf2socks.json") } else { include_str!("plans/tproxy.json") };
@@ -557,28 +560,21 @@ const CAREFUL: &str = "careful";
 const SERVER: &str = "10.77.0.1";
 const ID: &str = "00000000-0000-4000-8000-000000000001";
 
-/// The proxy server. Each of its two doors has an exit of its own.
-fn server_config() -> Value {
-    let inbound = |tag: &str, port: u16| {
-        json!({ "tag": tag, "listen": SERVER, "port": port, "protocol": "vless",
-                "settings": { "clients": [{ "id": ID }], "decryption": "none" } })
-    };
-    let outbound = |tag: &str, address: &str| {
+/// A proxy server. Its connections to the internet come from addresses that end with `exit`.
+fn server_config(port: u16, exit: u16) -> Value {
+    let outbound = |tag: &str, address: String| {
         // Servers normally refuse to connect to special addresses like those of this test.
-        let settings = json!({ "finalRules": [{ "action": "allow" }] });
+        let settings = json!({ "firewall": [{ "action": "allow" }] });
         json!({ "tag": tag, "protocol": "freedom", "sendThrough": address, "settings": settings })
     };
-    let rule = |from: &str, range: &str, to: &str| json!({ "inboundTag": [from], "ip": [range], "outboundTag": to });
     json!({
         "log": { "loglevel": "warning", "access": "none" },
-        "inbounds": [inbound(A, 8001), inbound(B, 8002)],
-        "outbounds": [
-            outbound("a4", "203.0.113.101"), outbound("a6", "2001:db8:ff::101"),
-            outbound("b4", "203.0.113.102"), outbound("b6", "2001:db8:ff::102"),
-        ],
-        "routing": { "rules": [
-            rule(A, "0.0.0.0/0", "a4"), rule(A, "::/0", "a6"), rule(B, "0.0.0.0/0", "b4"), rule(B, "::/0", "b6"),
-        ] },
+        "inbounds": [{
+            "listen": SERVER, "port": port, "protocol": "vless",
+            "settings": { "clients": [{ "id": ID }], "decryption": "none" },
+        }],
+        "outbounds": [outbound("v4", format!("203.0.113.{exit}")), outbound("v6", format!("2001:db8:ff::{exit}"))],
+        "routing": { "rules": [{ "ip": ["::/0"], "outboundTag": "v6" }] },
     })
 }
 
@@ -623,7 +619,7 @@ impl Drop for Groups {
 struct Phone;
 
 impl Phone {
-    #[expect(clippy::zombie_processes, reason = "the proxy server ends together with the phone")]
+    #[expect(clippy::zombie_processes, reason = "the proxy servers end together with the phone")]
     fn build() {
         fs::create_dir_all("/data").unwrap();
         for private in ["/data", "/run"] {
@@ -709,9 +705,12 @@ impl Phone {
                     });
                 }
             }
-            let mut xray =
-                Command::new(xray()).args(["run", "-c", "stdin:"]).stdin(Stdio::piped()).spawn().expect("Xray");
-            xray.stdin.take().unwrap().write_all(server_config().to_string().as_bytes()).unwrap();
+            // Servers a and b.
+            for config in [server_config(8001, 101), server_config(8002, 102)] {
+                let mut command = Command::new(xray());
+                let mut xray = command.args(["run", "-c", "stdin:"]).stdin(Stdio::piped()).spawn().expect("Xray");
+                xray.stdin.take().unwrap().write_all(config.to_string().as_bytes()).unwrap();
+            }
         });
     }
 }

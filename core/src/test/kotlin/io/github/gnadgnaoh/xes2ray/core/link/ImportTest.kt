@@ -1,5 +1,6 @@
 package io.github.gnadgnaoh.xes2ray.core.link
 
+import io.github.gnadgnaoh.xes2ray.core.obj
 import java.util.Base64
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -38,5 +39,16 @@ class ImportTest {
             ),
             server.outbound,
         )
+    }
+
+    @Test
+    fun `the former mux object`() {
+        fun multiplex(mux: String) = readServers(
+            """{"protocol":"vless","settings":{"address":"a.example.com","port":443,"id":"$ID"},"mux":$mux}""",
+        ).servers.single().outbound.obj("settings.multiplex")
+        assertEquals(jsonOf("""{"maxInnerConns":8}"""), multiplex("""{"enabled":true}"""))
+        assertEquals(jsonOf("""{"xudpMaxInnerConns":16,"xudpProxyUDP443":"allow"}"""), multiplex("""{"enabled":true,"concurrency":-1,"xudpConcurrency":16,"xudpProxyUDP443":"allow"}"""))
+        assertEquals(null, multiplex("""{"enabled":true,"concurrency":-1,"xudpConcurrency":-1,"xudpProxyUDP443":"reject"}"""))
+        assertEquals(null, multiplex("""{"enabled":false,"concurrency":8}"""))
     }
 }

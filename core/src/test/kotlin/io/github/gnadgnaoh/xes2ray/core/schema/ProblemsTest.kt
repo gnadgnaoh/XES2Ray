@@ -32,10 +32,10 @@ class ProblemsTest {
     fun `the app and xray agree on every field`() {
         val racing = """{"domainStrategy":"UseIP","happyEyeballs":{"tryDelayMs":250}}"""
         val setups = listOf(
-            "raw" to """{"settings":{"flow":"xtls-rprx-vision"},"mux":{"enabled":true}}""",
+            "raw" to """{"settings":{"flow":"xtls-rprx-vision","multiplex":{"xudpMaxInnerConns":8}}}""",
             "raw detailed" to """{"streamSettings":{"tlsSettings":{"certificates":[]},"sockopt":$racing}}""",
             "raw http" to """{"streamSettings":{"rawSettings":{"header":{"type":"http"}}}}""",
-            "ws" to """{"streamSettings":{"network":"ws"}}""",
+            "ws" to """{"settings":{"multiplex":{"maxInnerConns":8}},"streamSettings":{"network":"ws"}}""",
             "httpupgrade" to """{"streamSettings":{"network":"httpupgrade"}}""",
             "grpc" to """{"streamSettings":{"network":"grpc","security":"reality","realitySettings":{"serverName":"a.example.com","publicKey":"$key32"}}}""",
             "kcp" to """{"streamSettings":{"network":"kcp"}}""",
@@ -46,7 +46,7 @@ class ProblemsTest {
             "xhttp split" to """{"streamSettings":{"network":"xhttp","xhttpSettings":{"downloadSettings":{"network":"xhttp","security":"reality","port":443,
                 "realitySettings":{"serverName":"a.example.com","publicKey":"$key32"},"sockopt":$racing,
                 "xhttpSettings":{"xPaddingObfsMode":true,"sessionIDPlacement":"query"}}}}}""",
-            "xdrive" to """{"settings":{"encryption":"mlkem768x25519plus.native.0rtt.$key32"},"mux":{"enabled":true},
+            "xdrive" to """{"settings":{"encryption":"mlkem768x25519plus.native.0rtt.$key32","multiplex":{"maxInnerConns":8}},
                 "streamSettings":{"network":"xdrive","xdriveSettings":{"service":"s3","remoteFolder":"f","secrets":["a","b"],
                 "s3":{"endpoint":"https://s3.example.com","region":"r","bucket":"bucket"}}}}""",
         )
@@ -69,7 +69,7 @@ class ProblemsTest {
         val problems = changed.mapValues { problemsOf(it.value) }.filterValues { it.isNotEmpty() }
         assertEquals("only Xray objects", "", (complaints - problems.keys).entries.joinToString("\n"))
         // Xray loads these and fails later, on the first connection.
-        val later = setOf("settings.flow", "streamSettings.security")
+        val later = setOf("settings.flow", "settings.multiplex.maxInnerConns", "streamSettings.security")
         val early = (problems - complaints.keys).filterValues { found -> found.none { it.path in later } }
         assertEquals("only the app objects", "", early.entries.joinToString("\n"))
 
@@ -98,7 +98,7 @@ class ProblemsTest {
             is Kind.Authorities -> listOf(CERTIFICATE)
             is Kind.Raw -> listOf(kind.example)
             is Kind.Part -> return listOf(kind.initial)
-            is Kind.Layers -> return kind.types.map { jsonList(json("type" to it.type, "settings" to filled(it))) }
+            is Kind.Layers -> return kind.types.flatMap { layer -> filled(layer).map { jsonList(json("type" to layer.type, "settings" to it)) } }
             is Kind.Records -> return listOf(JsonArray(listOf(filled(kind.fields))))
             is Kind.Lines -> listOf(
                 when (field.path) {
@@ -118,12 +118,14 @@ class ProblemsTest {
         }
     }
 
-    private fun filled(layer: Layer): JsonObject {
+    private fun filled(layer: Layer): List<JsonObject> {
         val all = filled(layer.fields)
         return when (layer.type) {
-            "noise" -> JsonObject(all - "script")
-            "realm" -> JsonObject(all + jsonOf("""{"url":"realm://token@a.example.com/name","stunServers":["stun.example.com:3478"]}"""))
-            else -> all
+            "noise" -> listOf(JsonObject(all - "script"))
+            "realm" -> listOf(JsonObject(all + jsonOf("""{"url":"realm://token@a.example.com/name","stunServers":["stun.example.com:3478"]}""")))
+            // Some of its fields take the place of others.
+            "xmc" -> listOf(all, filled(layer.fields.filter { it.path !in setOf("yggdrasil", "noPadding") }))
+            else -> listOf(all)
         }
     }
 
@@ -138,13 +140,14 @@ class ProblemsTest {
         "echConfigList" to "https://1.1.1.1/dns-query", "cipherSuites" to "TLS_AES_128_GCM_SHA256", "publicKey" to key32, "shortId" to "0123abcd",
         "spiderX" to "/x", "mldsa65Verify" to key1952, "brutalUp" to "20 mbps", "brutalDown" to "1g", "remotePorts" to "443,20000-30000",
         "endpoint" to "https://s3.example.com", "bucket" to "bucket", "level" to "6", "opt" to "13", "value" to "1", "customTable" to "",
-        "username" to "Steve", "uuid" to ID, "method" to "GET", "version" to "1.1", "status" to "200", "path" to "/a?ed=2048", "sessionIDTable" to "hex",
+        "username" to "Steve", "uuid" to ID, "server" to "turn:turn.example.com:3478?transport=udp", "dataChannel" to "app:data", "paddingChannel" to "app:pad",
+        "method" to "GET", "version" to "1.1", "status" to "200", "path" to "/a?ed=2048", "sessionIDTable" to "hex",
     )
 
     /** What the app refuses, Xray refuses as well, so the messages are never wrong. */
     @Test
     fun `xray refuses what the app calls a problem`() {
-        val drive = """{"settings":{"encryption":"mlkem768x25519plus.native.0rtt.$key32"},"mux":{"enabled":true},"""
+        val drive = """{"settings":{"encryption":"mlkem768x25519plus.native.0rtt.$key32"},"""
         val refused = listOf(
             """{"streamSettings":{"security":null}}""",
             """{"streamSettings":{"network":"ws","security":"reality","realitySettings":{"serverName":"a.example.com","publicKey":"$key32"}}}""",
@@ -153,7 +156,8 @@ class ProblemsTest {
             """{"streamSettings":{"network":"xhttp","xhttpSettings":{"sessionIDTable":"hex"}}}""",
             """{"streamSettings":{"network":"xhttp","xhttpSettings":{"xmux":{"maxConnections":2,"maxConcurrency":3}}}}""",
             """{"streamSettings":{"network":"xdrive","xdriveSettings":{"service":"local"}}}""",
-            """{"settings":{"encryption":"mlkem768x25519plus.native.0rtt.$key32"},"streamSettings":{"network":"xdrive","xdriveSettings":{"service":"local"}}}""",
+            """{"settings":{"encryption":"mlkem768x25519plus.native.0rtt.$key32","multiplex":{"maxInnerConns":8,"xudpProxyUDP443":"skip"}},
+                "streamSettings":{"network":"xdrive","xdriveSettings":{"service":"local","remoteFolder":"x"}}}""",
             """{"settings":{"id":"${"x".repeat(31)}"}}""",
             """{"settings":{"encryption":"mlkem768x25519plus.native.0rtt.abc"}}""",
             """{"settings":{"flow":"xtls-rprx-direct"}}""",
@@ -164,12 +168,15 @@ class ProblemsTest {
             """{"streamSettings":{"finalmask":{"quicParams":{"congestion":"force-brutal"}}}}""",
             """{"streamSettings":{"finalmask":{"udp":[{"type":"udphop","settings":{"mode":"intervalRemote","interval":3}}]}}}""",
             """{"streamSettings":{"finalmask":{"tcp":[{"type":"nonsense"}]}}}""",
+            """{"streamSettings":{"finalmask":{"udp":[{"type":"turn","settings":{"servers":[{"server":"turns:a.example.com","username":"a","password":"b"}]}}]}}}""",
             """{"sendThrough":"example.com"}""",
             """{"streamSettings":{"network":"kcp","kcpSettings":{"mtu":1400,"maxSendingWindow":1399}}}""",
             """{"streamSettings":{"network":"xhttp","xhttpSettings":{"sessionIDTable":"number","sessionIDLength":9}}}""",
             """$drive"streamSettings":{"network":"xdrive","xdriveSettings":{"service":"google-drive","remoteFolder":"x","secrets":["a","b"]}}}""",
             """$drive"streamSettings":{"network":"xdrive","tlsSettings":{"alpn":["h3"]},"xdriveSettings":{"service":"local","remoteFolder":"x"},
                 "finalmask":{"quicParams":{"congestion":"brutal"}}}}""",
+            """$drive"streamSettings":{"network":"xdrive","tlsSettings":{"alpn":["h3"]},"xdriveSettings":{"service":"google-drive","remoteFolder":"x",
+                "secrets":["a","b","c"]},"finalmask":{"udp":[{"type":"salamander","settings":{"password":"x"}}]}}}""",
         )
         for (changes in refused) assertTrue(changes, problemsOf(vless(changes)).isNotEmpty())
         assertEquals(refused, Xray.complaints(refused.associateWith(::vless)).keys.toList())

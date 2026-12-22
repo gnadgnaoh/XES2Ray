@@ -24,7 +24,7 @@ class UpstreamFieldsTest {
         "only for servers" to listOf(
             "streamSettings.tlsSettings.(rejectUnknownSni|echServerKeys)",
             "streamSettings.realitySettings.(show|target|dest|type|xver|serverNames|privateKey|minClientVer|maxClientVer|maxTimeDiff|shortIds|mldsa65Seed|limitFallback.*)",
-            "streamSettings.xhttpSettings.(noSSEHeader|scMaxBufferedPosts|scStreamUpServerSecs|serverMaxHeaderBytes|h2Params)",
+            "streamSettings.xhttpSettings.(noSSEHeader|scMaxBufferedPosts|scStreamUpServerSecs|serverMaxHeaderBytes)",
             "streamSettings.(raw|ws|httpupgrade)Settings.acceptProxyProtocol",
             "streamSettings.hysteriaSettings.masquerade.*",
             "streamSettings.finalmask.(tcp|udp).filter.*",
@@ -41,7 +41,7 @@ class UpstreamFieldsTest {
             "streamSettings.finalmask.(tcp|udp).sudoku.(custom_table|custom_tables|padding_min|padding_max)",
         ),
         "removed by Xray or without effect" to listOf(
-            "proxySettings", "settings.(seed|email)", "streamSettings.tlsSettings.allowInsecure", "streamSettings.kcpSettings.(header|seed)",
+            "mux", "proxySettings", "settings.(seed|email)", "streamSettings.tlsSettings.allowInsecure", "streamSettings.kcpSettings.(header|seed)",
         ),
         "writes secrets or noise to the log" to listOf(
             "streamSettings.(tls|reality)Settings.masterKeyLog", "streamSettings.finalmask.quicParams.debug",

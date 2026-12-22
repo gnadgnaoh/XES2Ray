@@ -179,7 +179,26 @@
         },
         {
           "tag": "block",
-          "protocol": "blackhole"
+          "protocol": "freedom",
+          "settings": {
+            "firewall": [
+              {
+                "action": "block",
+                "delay": 0
+              }
+            ]
+          }
+        },
+        {
+          "tag": "block-udp",
+          "protocol": "freedom",
+          "settings": {
+            "firewall": [
+              {
+                "action": "block"
+              }
+            ]
+          }
         },
         {
           "tag": "dns",
@@ -481,7 +500,26 @@
         },
         {
           "tag": "block",
-          "protocol": "blackhole"
+          "protocol": "freedom",
+          "settings": {
+            "firewall": [
+              {
+                "action": "block",
+                "delay": 0
+              }
+            ]
+          }
+        },
+        {
+          "tag": "block-udp",
+          "protocol": "freedom",
+          "settings": {
+            "firewall": [
+              {
+                "action": "block"
+              }
+            ]
+          }
         },
         {
           "tag": "dns",
@@ -785,7 +823,26 @@
         },
         {
           "tag": "block",
-          "protocol": "blackhole"
+          "protocol": "freedom",
+          "settings": {
+            "firewall": [
+              {
+                "action": "block",
+                "delay": 0
+              }
+            ]
+          }
+        },
+        {
+          "tag": "block-udp",
+          "protocol": "freedom",
+          "settings": {
+            "firewall": [
+              {
+                "action": "block"
+              }
+            ]
+          }
         },
         {
           "tag": "dns",

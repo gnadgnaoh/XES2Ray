@@ -217,6 +217,10 @@ private fun Fields.xhttp() {
         add("uplinkChunkSize", t("Upload data per item", "Dữ liệu mỗi phần"), Kind.Span(64..INT, "B"))
     }
     inside("xmux.") { xmux("3 connections", "3 kết nối") }
+    add(
+        "h2Params", t("HTTP/2 options", "Tùy chọn HTTP/2"), Kind.Raw("""{"MaxReceiveBufferPerStream": 4194303}"""),
+        t("Those of Go's HTTP2Config, with durations in nanoseconds.", "Theo HTTP2Config của Go, thời gian tính bằng nano giây."),
+    )
 }
 
 /** Reuse of HTTP connections, the same for XHTTP and XDRIVE. [en] and [vi] describe the default. */
