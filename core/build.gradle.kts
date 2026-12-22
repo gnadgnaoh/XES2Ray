@@ -26,4 +26,9 @@ tasks.test {
     val xray = providers.gradleProperty("xrayBin").orElse(providers.environmentVariable("XRAY_BIN"))
     inputs.property("xray", xray.orElse(""))
     environment("XRAY_BIN", xray.getOrElse(""))
+    // Plans that the tests of the daemon run with. UPDATE_PLANS=1 writes them anew.
+    val plans = rootProject.layout.projectDirectory.dir("daemon/tests/plans")
+    inputs.dir(plans).withPathSensitivity(PathSensitivity.NONE)
+    environment("PLANS", plans.asFile.path)
+    inputs.property("updatePlans", providers.environmentVariable("UPDATE_PLANS").orElse(""))
 }

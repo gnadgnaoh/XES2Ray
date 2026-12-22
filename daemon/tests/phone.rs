@@ -255,7 +255,7 @@ fn no_quic() -> &'static str {
 }
 
 fn without_quic_and_ipv6(daemon: &mut Daemon) -> Vec<Check> {
-    let result = daemon.start(careful_plan());
+    let result = daemon.start(plan(CAREFUL));
     let began = Instant::now();
     let quic = BROWSER.asks(HOST, 443, Type::DGRAM);
     let took = began.elapsed();
@@ -302,7 +302,7 @@ fn hotspot(daemon: &mut Daemon) -> Vec<Check> {
         all_go(BROWSER, A),
     ]);
 
-    let result = daemon.start(with(careful_plan(), json!({ "hotspot": true })));
+    let result = daemon.start(with(plan(CAREFUL), json!({ "hotspot": true })));
     checks.extend([
         expect(format!("it changes: {result:?}"), result.is_ok()),
         arrives("QUIC", inside("laptop", || SYSTEM.asks(HOST, 443, Type::DGRAM)), no_quic()),
@@ -533,16 +533,10 @@ fn off_again(daemon: &mut Daemon, untouched: &BTreeSet<String>) -> Vec<Check> {
 }
 
 /// What the app would ask for.
-fn plan(server: &str) -> Value {
-    json!({
-        "name": server,
-        "mode": if bridge() { "bpf2socks" } else { "tproxy" },
-        "config": config(server),
-        "apps": ["com.bank"],
-        "ipv6": true,
-        "quic": true,
-        "directPorts": ["5228:5230"],
-    })
+/// What the app asks for. These plans are written by its own tests.
+fn plan(name: &str) -> Value {
+    let plans = if bridge() { include_str!("plans/bpf2socks.json") } else { include_str!("plans/tproxy.json") };
+    serde_json::from_str::<Value>(plans).unwrap()[name].take()
 }
 
 fn with(mut plan: Value, changes: Value) -> Value {
@@ -552,74 +546,14 @@ fn with(mut plan: Value, changes: Value) -> Value {
     plan
 }
 
-/// Shaped like the configs of the app.
 fn config(server: &str) -> Value {
-    let port = if server == A { 8001 } else { 8002 };
-    let sniffing = json!({ "enabled": true, "destOverride": ["http", "tls", "quic"] });
-    let tproxy = |tag: &str, listen: &str| {
-        let networks = if tag.starts_with("dns") { "udp" } else { "tcp,udp" };
-        json!({
-            "tag": tag, "listen": listen, "port": 1, "protocol": "tunnel", "sniffing": sniffing,
-            "settings": { "allowedNetwork": networks, "followRedirect": true },
-            "streamSettings": { "sockopt": { "tproxy": "tproxy" } },
-        })
-    };
-    let entrances = if bridge() {
-        vec![json!({ "tag": "socks", "listen": "127.0.0.1", "port": 1, "protocol": "socks", "sniffing": sniffing,
-                     "settings": { "auth": "noauth", "udp": true } })]
-    } else {
-        vec![
-            tproxy("tproxy4", "127.0.0.1"),
-            tproxy("dns4", "127.0.0.1"),
-            tproxy("tproxy6", "::1"),
-            tproxy("dns6", "::1"),
-        ]
-    };
-    let mut config = json!({
-        "log": { "loglevel": "warning", "access": "none" },
-        "stats": {},
-        "policy": { "system": { "statsOutboundUplink": true, "statsOutboundDownlink": true } },
-        "api": { "tag": "api", "listen": "/proc/self/cwd/api.sock,0600", "services": ["HandlerService", "RoutingService"] },
-        "metrics": { "tag": "metrics" },
-        "dns": { "tag": "dns-remote", "hosts": { "xes2ray.test": "10.9.8.7" }, "servers": ["1.1.1.1"] },
-        "inbounds": [
-            { "tag": "metrics-in", "listen": "/proc/self/cwd/metrics.sock,0600", "protocol": "tunnel",
-              "settings": { "address": "127.0.0.1", "port": 80, "network": "tcp" } },
-        ],
-        "outbounds": [
-            { "tag": format!("px-{server}"), "protocol": "vless",
-              "settings": { "address": SERVER, "port": port, "id": ID, "encryption": "none" } },
-            { "tag": "direct", "protocol": "freedom" },
-            { "tag": "block", "protocol": "blackhole" },
-            { "tag": "dns", "protocol": "dns", "settings": { "rules": [
-                { "action": "hijack", "qType": "1,28" }, { "action": "return", "qType": "64-65" }, { "action": "direct" }] } },
-        ],
-        "routing": {
-            "balancers": [{ "tag": "proxy", "selector": ["px-"] }],
-            "rules": [
-                { "inboundTag": ["metrics-in"], "outboundTag": "metrics" },
-                { "ip": ["192.0.2.1", "2001:db8::1"], "port": 9, "outboundTag": "block" },
-                { "port": 53, "outboundTag": "dns" },
-                { "network": "tcp", "port": "5228-5230", "outboundTag": "direct" },
-                { "network": "tcp,udp", "balancerTag": "proxy" },
-            ],
-        },
-    });
-    config["inbounds"].as_array_mut().unwrap().extend(entrances);
-    config
+    plan(server)["config"].take()
 }
 
-/// For a server that is reached over TCP and has no IPv6.
-fn careful_plan() -> Value {
-    let mut plan = with(plan(A), json!({ "quic": false, "ipv6": false }));
-    if bridge() {
-        let rule = json!({ "network": "udp", "port": 443, "outboundTag": "block" });
-        plan["config"]["routing"]["rules"].as_array_mut().unwrap().insert(0, rule);
-    }
-    plan
-}
+/// A plan with server a, which leaves the app to find out that it is reached over TCP and has no IPv6.
+const CAREFUL: &str = "careful";
 
-/// Xray only talks to private addresses without encryption.
+/// Where the plans expect the proxy server.
 const SERVER: &str = "10.77.0.1";
 const ID: &str = "00000000-0000-4000-8000-000000000001";
 

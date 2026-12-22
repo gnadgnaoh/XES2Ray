@@ -9,8 +9,8 @@ enum class Mode {
     /** Root: the kernel hands connections to Xray unchanged. */
     @SerialName("tproxy") Tproxy,
 
-    /** No root: Android's VpnService. */
-    @SerialName("vpn") Vpn,
+    /** Root: BPF programs lead connections to bpf2socks, which passes them on to Xray. */
+    @SerialName("bpf2socks") Bpf2socks,
 }
 
 /** Networks on which the proxy is active. */
@@ -35,7 +35,10 @@ enum class AppFilter {
 enum class Auto {
     @SerialName("auto") Auto,
     @SerialName("on") On,
-    @SerialName("off") Off,
+    @SerialName("off") Off;
+
+    /** What it comes down to if the app would choose [choice]. */
+    fun or(choice: Boolean): Boolean = if (this == Auto) choice else this == On
 }
 
 /** What apps get after Xray failed several times in a row. */

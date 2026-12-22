@@ -8,15 +8,18 @@ import io.github.gnadgnaoh.xes2ray.core.link.jsonOf
 import io.github.gnadgnaoh.xes2ray.core.model.Auto
 import io.github.gnadgnaoh.xes2ray.core.model.Dns
 import io.github.gnadgnaoh.xes2ray.core.model.LogLevel
+import io.github.gnadgnaoh.xes2ray.core.model.Mode
 import io.github.gnadgnaoh.xes2ray.core.model.Route
 import io.github.gnadgnaoh.xes2ray.core.model.Rule
 import io.github.gnadgnaoh.xes2ray.core.model.Server
 import io.github.gnadgnaoh.xes2ray.core.model.Settings
+import io.github.gnadgnaoh.xes2ray.core.setting
 import io.github.gnadgnaoh.xes2ray.core.text
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -37,7 +40,8 @@ class XrayConfigTest {
 
     private fun server(id: String, link: String, via: String? = null) = Server(id, id, VlessLink.read(link).outbound, via = via)
 
-    private fun config(settings: Settings = Settings(), ipv6: Boolean = true) = XrayConfig(settings, Entry.Tproxy(12345), "/tmp/x.sock", ipv6)
+    private fun config(settings: Settings = Settings(), servers: Collection<Server> = emptyList(), ipv6: Boolean = true) =
+        XrayConfig(settings, servers.toList(), ipv6)
 
     private fun JsonObject.list(path: String): List<JsonObject> {
         val parts = path.split('.')
@@ -48,6 +52,11 @@ class XrayConfigTest {
     @Test
     fun `xray accepts every transport`() {
         for ((name, server) in links) assertNull(name, Xray.complaint(config().of(server)))
+    }
+
+    @Test
+    fun `xray accepts every mode`() {
+        for (mode in Mode.entries) assertNull(mode.name, Xray.complaint(config(Settings(mode)).of(links.getValue("ws"))))
     }
 
     @Test
@@ -71,11 +80,12 @@ class XrayConfigTest {
     fun `a server can go through others`() {
         val far = links.getValue("xhttp").copy(via = "vision")
         val near = links.getValue("vision").copy(via = "xhttp") // a loop, which has to end
-        val outbounds = config().of(far, listOf(far, near)).list("outbounds")
+        val config = config(servers = listOf(far, near)).of(far)
+        val outbounds = config.list("outbounds")
         assertEquals(listOf("px-xhttp", "hop-vision", "direct", "block", "dns"), outbounds.map { it.text("tag") })
         assertEquals("hop-vision", outbounds[0].text("streamSettings.sockopt.dialerProxy"))
         assertNull(outbounds[1].text("streamSettings.sockopt.dialerProxy"))
-        assertNull(Xray.complaint(config().of(far, listOf(far, near))))
+        assertNull(Xray.complaint(config))
     }
 
     @Test
@@ -84,7 +94,7 @@ class XrayConfigTest {
             val extra = """{"xhttpSettings":{"downloadSettings":{"address":"d.example.com","port":443,"network":"xhttp","security":"tls"}}}"""
             it.copy(outbound = JsonObject(it.outbound + ("streamSettings" to JsonObject(it.outbound.getValue("streamSettings").jsonObject + jsonOf(extra)))), via = "ws")
         }
-        val config = config().of(split, links.values.toList())
+        val config = config(servers = links.values).of(split)
         assertEquals("hop-ws", config.list("outbounds")[0].text("streamSettings.xhttpSettings.downloadSettings.sockopt.dialerProxy"))
         assertTrue("full:d.example.com" in config.list("dns.servers")[0].getValue("domains").jsonArray.toString())
         assertNull(Xray.complaint(config))
@@ -92,10 +102,48 @@ class XrayConfigTest {
 
     @Test
     fun `quic is refused only when the server is reached over tcp`() {
-        val quicFriendly = links.filterValues { !config().blocksQuic(it) }.keys
+        val quicFriendly = links.filterValues(config()::allowsQuic).keys
         assertEquals(setOf("h3", "kcp", "hysteria"), quicFriendly)
-        assertTrue(config(Settings(quic = Auto.Off)).blocksQuic(links.getValue("h3")))
-        assertFalse(config(Settings(quic = Auto.On)).blocksQuic(links.getValue("ws")))
+        assertFalse(config(Settings(quic = Auto.Off)).allowsQuic(links.getValue("h3")))
+        assertTrue(config(Settings(quic = Auto.On)).allowsQuic(links.getValue("ws")))
+        assertFalse(config(servers = links.values).allowsQuic(links.getValue("h3").copy(via = "ws")))
+    }
+
+    @Test
+    fun `with other servers only their outbounds differ`() {
+        val config = config(servers = links.values)
+        val rests = links.values.map { server ->
+            val whole = config.of(server)
+            JsonObject(whole + ("outbounds" to JsonArray(whole.list("outbounds").drop(1))))
+        }
+        assertEquals(1, rests.distinct().size)
+        assertEquals("full:a.example.com", rests[0].list("dns.servers")[0].getValue("domains").jsonArray[0].jsonPrimitive.content)
+    }
+
+    @Test
+    fun `apps that get no ipv6 are told of no such addresses`() {
+        val servers = config(ipv6 = false).of(links.getValue("ws")).list("dns.servers")
+        assertEquals(listOf("UseSystem", "UseIPv4", "UseIPv4"), servers.map { it.text("queryStrategy") })
+    }
+
+    @Test
+    fun `connections suit a phone unless the user wants something else`() {
+        fun stream(server: Server) = config().of(server).list("outbounds")[0].getValue("streamSettings").jsonObject
+        val tcp = jsonOf(
+            """{"tcpKeepAliveIdle":240,"tcpKeepAliveInterval":60,"tcpUserTimeout":30000,"domainStrategy":"UseIP","happyEyeballs":{"tryDelayMs":250}}""",
+        )
+        assertEquals(tcp, stream(links.getValue("ws"))["sockopt"])
+        assertEquals(jsonOf("""{"domainStrategy":"UseIPv4v6"}"""), stream(links.getValue("h3"))["sockopt"])
+        assertEquals("30", stream(links.getValue("h3")).text("finalmask.quicParams.keepAlivePeriod"))
+        assertEquals("262144", stream(links.getValue("xhttp")).text("xhttpSettings.scMaxEachPostBytes"))
+        assertNull(stream(links.getValue("h3")).text("xhttpSettings.scMaxEachPostBytes"))
+
+        val own = jsonOf("""{"tcpKeepAliveIdle":-1,"tcpUserTimeout":5000,"domainStrategy":"AsIs"}""")
+        val chosen = links.getValue("ws").let { it.copy(outbound = it.outbound.setting("streamSettings.sockopt", own)) }
+        assertEquals(JsonObject(own + tcp.filterKeys { it == "happyEyeballs" }), stream(chosen)["sockopt"])
+
+        val address = links.getValue("ws").let { it.copy(outbound = it.outbound.setting("settings.address", "2001:db8::1")) }
+        assertNull(stream(address).text("sockopt.domainStrategy"))
     }
 
     @Test

@@ -4,8 +4,7 @@ import io.github.gnadgnaoh.xes2ray.core.EmptyObject
 import io.github.gnadgnaoh.xes2ray.core.at
 import io.github.gnadgnaoh.xes2ray.core.json
 import io.github.gnadgnaoh.xes2ray.core.link.inUse
-import io.github.gnadgnaoh.xes2ray.core.model.Auto
-import io.github.gnadgnaoh.xes2ray.core.model.LogLevel
+import io.github.gnadgnaoh.xes2ray.core.model.Mode
 import io.github.gnadgnaoh.xes2ray.core.model.Route
 import io.github.gnadgnaoh.xes2ray.core.model.Rule
 import io.github.gnadgnaoh.xes2ray.core.model.Server
@@ -18,64 +17,59 @@ import io.github.gnadgnaoh.xes2ray.core.text
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
-/** How traffic enters Xray. */
-sealed interface Entry {
-    /** Transparent sockets on both loopback addresses, fed by TPROXY rules. */
-    class Tproxy(val port: Int) : Entry
-}
-
-/** Builds complete Xray configs. */
+/**
+ * Builds Xray's configs. They are complete but for what only the daemon knows: it fills in the ports at
+ * which connections arrive, and the marks of sockets.
+ */
 class XrayConfig(
     private val settings: Settings,
-    private val entry: Entry,
-    /** Path of the Unix socket for Xray's API. */
-    private val apiSocket: String,
+    /** All servers of the user, to find those that others go through. */
+    private val servers: List<Server>,
     /** Whether apps get IPv6 through the proxy. */
     private val ipv6: Boolean,
 ) {
-    /** Config that sends everything to [server]. [all] is searched for the servers it goes through. */
-    fun of(server: Server, all: List<Server> = emptyList()): JsonObject {
-        val route = route(server, all)
-        val serverDomains = route.mapNotNull { it.outbound.text("settings.address") } +
-            route.mapNotNull { it.outbound.text("$DOWNLOAD.address") }
-        val local = serverDomains.filterNot(Checks::isIp).distinct().map { "full:$it" }
-        val direct = settings.rules.filter { it.enabled && it.to == Route.Direct }.flatMap(Rule::domains)
+    /**
+     * Config that sends everything to [server]. With other servers only the outbounds with [SERVER] and
+     * [HOP] in their tags differ, so that the daemon can change them while Xray goes on running.
+     */
+    fun of(server: Server): JsonObject {
+        val names = namesForNetwork(servers + server)
         return json(
             "log" to json("access" to "none", "loglevel" to settings.logLevel.name.lowercase(), "dnsLog" to false),
-            "api" to json("tag" to "api", "listen" to apiSocket, "services" to listOf("HandlerService", "RoutingService", "StatsService")),
+            "api" to json("tag" to "api", "listen" to socket("api.sock"), "services" to listOf("HandlerService", "RoutingService")),
+            "metrics" to json("tag" to METRICS),
             "stats" to EmptyObject,
-            "policy" to json("system" to json("statsOutboundUplink" to true, "statsOutboundDownlink" to true)),
-            "dns" to dns(local + direct),
-            "inbounds" to inbounds(),
-            "outbounds" to outbounds(route) + fixedOutbounds(local + direct),
+            "policy" to json(
+                // Apps that wait for messages send something every few minutes, some only twice an hour.
+                "levels" to json("0" to json("connIdle" to 1800)),
+                "system" to json("statsOutboundUplink" to true, "statsOutboundDownlink" to true),
+            ),
+            "dns" to dns(names),
+            "inbounds" to entrances() + metrics(),
+            "outbounds" to outbounds(route(server)) + fixedOutbounds(names),
             "routing" to routing(server),
         )
     }
 
-    /** Outbounds for [server] alone, to swap servers while Xray keeps running. */
-    fun outboundsOf(server: Server, all: List<Server> = emptyList()): List<JsonObject> = outbounds(route(server, all))
-
-    /** Whether apps have to use TCP instead of QUIC while connected through [server]. */
-    fun blocksQuic(server: Server): Boolean = when (settings.quic) {
-        Auto.On -> false
-        Auto.Off -> true
-        Auto.Auto -> !usesUdp(server.outbound)
-    }
+    /** Whether apps may use QUIC through [server]. If it is reached over TCP, that takes ten times the work. */
+    fun allowsQuic(server: Server): Boolean = settings.quic.or(
+        route(server).all { usesUdp(it.outbound, "streamSettings") && (it.outbound.obj(DOWNLOAD) == null || usesUdp(it.outbound, DOWNLOAD)) },
+    )
 
     /** The server and those it goes through, nearest to the destination first. */
-    private fun route(server: Server, all: List<Server>): List<Server> {
+    private fun route(server: Server): List<Server> {
         val route = mutableListOf(server)
         while (true) {
-            val next = all.find { it.id == route.last().via } ?: return route
+            val next = servers.find { it.id == route.last().via } ?: return route
             if (route.any { it.id == next.id }) return route
             route += next
         }
     }
 
     private fun outbounds(route: List<Server>): List<JsonObject> = route.mapIndexed { i, server ->
-        val tagged = server.outbound.setting("tag", if (i == 0) proxyTag(server) else hopTag(server))
+        val tagged = server.outbound.setting("tag", (if (i == 0) SERVER else HOP) + server.id)
         val next = route.getOrNull(i + 1)
-        complete(if (next == null) tagged else dialedBy(tagged, hopTag(next)))
+        forPhones(complete(if (next == null) tagged else dialedBy(tagged, HOP + next.id)))
     }
 
     private fun dialedBy(outbound: JsonObject, tag: String): JsonObject {
@@ -83,16 +77,15 @@ class XrayConfig(
         return if (out.obj(DOWNLOAD) == null) out else out.setting("$DOWNLOAD.sockopt.dialerProxy", tag)
     }
 
-    private fun fixedOutbounds(local: List<String>): List<JsonObject> = listOf(
+    private fun fixedOutbounds(names: List<String>): List<JsonObject> = listOf(
         json("tag" to DIRECT, "protocol" to "freedom"),
         json("tag" to BLOCK, "protocol" to "blackhole"),
         json(
             "tag" to DNS, "protocol" to "dns",
             "settings" to json(
-                "rules" to listOfNotNull(
-                    // Asked straight at the DNS server the system chose. The proxy's own domain must never
-                    // depend on the proxy, and names of the local network are known only there.
-                    json("action" to "direct", "domain" to local + LOCAL_NAMES),
+                "rules" to listOf(
+                    // Goes on to the DNS server that was asked.
+                    json("action" to "direct", "domain" to names + LOCAL_NAMES),
                     json("action" to "hijack", "qType" to "1,28"),
                     // Without HTTPS and SVCB records apps do not try QUIC or ECH first.
                     json("action" to "return", "qType" to "64-65"),
@@ -102,65 +95,92 @@ class XrayConfig(
         ),
     )
 
-    private fun inbounds(): List<JsonObject> = when (entry) {
-        is Entry.Tproxy -> listOf("127.0.0.1", "::1").map { address ->
-            json(
-                "tag" to if (address == "::1") "tproxy6" else "tproxy4",
-                "listen" to address, "port" to entry.port, "protocol" to "tunnel",
-                "settings" to json("allowedNetwork" to "tcp,udp", "followRedirect" to true),
-                "sniffing" to json("enabled" to true, "destOverride" to listOf("http", "tls", "quic")),
-                "streamSettings" to json("sockopt" to json("tproxy" to "tproxy")),
+    private fun entrances(): List<JsonObject> {
+        val sniffing = json("enabled" to true, "destOverride" to listOf("http", "tls", "quic"))
+        fun transparent(tag: String, address: String, networks: String) = json(
+            "tag" to tag, "listen" to address, "port" to 1, "protocol" to "tunnel",
+            "settings" to json("allowedNetwork" to networks, "followRedirect" to true),
+            "sniffing" to sniffing.takeIf { networks != "udp" },
+            "streamSettings" to json("sockopt" to json("tproxy" to "tproxy")),
+        )
+        return when (settings.mode) {
+            Mode.Tproxy -> listOf("4" to "127.0.0.1", "6" to "::1").flatMap { (version, address) ->
+                listOf(transparent("tproxy$version", address, "tcp,udp"), transparent("dns$version", address, "udp"))
+            }
+            Mode.Bpf2socks -> listOf(
+                json(
+                    "tag" to "socks", "listen" to "127.0.0.1", "port" to 1, "protocol" to "socks",
+                    "settings" to json("auth" to "noauth", "udp" to true), "sniffing" to sniffing,
+                ),
             )
         }
     }
 
-    private fun dns(local: List<String>): JsonObject {
-        val remote = settings.dns.remote.ifEmpty { listOf("1.1.1.1", "8.8.8.8") }
+    private fun metrics() = json(
+        "tag" to METRICS_DOOR, "listen" to socket("metrics.sock"), "protocol" to "tunnel",
+        "settings" to json("allowedNetwork" to "tcp", "rewriteAddress" to "127.0.0.1", "rewritePort" to 80),
+    )
+
+    private fun dns(names: List<String>): JsonObject {
         val direct = settings.dns.direct.ifEmpty { "localhost" }
+        val remote = settings.dns.remote.ifEmpty { listOf("1.1.1.1", "8.8.8.8") }
         return json(
-            "tag" to DNS_QUERIES,
+            "tag" to DNS_REMOTE,
             "hosts" to settings.dns.hosts.takeIf { it.isNotEmpty() },
-            "servers" to listOfNotNull(
-                local.takeIf { it.isNotEmpty() }?.let {
-                    json("address" to direct, "domains" to it, "skipFallback" to true, "finalQuery" to true, "tag" to DNS_DIRECT)
-                },
-            ) + remote.map { json("address" to it, "timeoutMs" to 3000) },
-            "queryStrategy" to if (ipv6) "UseIP" else "UseIPv4",
+            "servers" to listOf(
+                json(
+                    "tag" to DNS_DIRECT, "address" to direct, "domains" to names, "skipFallback" to true, "finalQuery" to true,
+                    "queryStrategy" to "UseSystem",
+                ),
+            ) + remote.map { json("address" to it, "timeoutMs" to 3000, "queryStrategy" to "UseIPv4".takeIf { !ipv6 }) },
             "serveStale" to true,
             "serveExpiredTTL" to 86400,
         )
     }
 
+    /**
+     * Names that are asked at the DNS server of the network: those of servers, as the way to them must
+     * not depend on them, those with which phones look for login pages, and those that go direct.
+     */
+    private fun namesForNetwork(servers: List<Server>): List<String> {
+        val addresses = servers.flatMap { listOfNotNull(it.outbound.text("settings.address"), it.outbound.text("$DOWNLOAD.address")) }
+        val full = (addresses.filterNot(Checks::isIp) + LOGIN_CHECKS).distinct().sorted().map { "full:$it" }
+        return full + settings.rules.filter { it.enabled && it.to == Route.Direct }.flatMap(Rule::domains)
+    }
+
     private fun routing(server: Server): JsonObject {
-        val inbounds = inbounds().map { it.getValue("tag") }
         val rules = buildList {
+            add(rule(METRICS, "inboundTag" to listOf(METRICS_DOOR)))
+            // Where the daemon knocks to see whether connections arrive here.
+            add(rule(BLOCK, "ip" to listOf("192.0.2.1", "2001:db8::1"), "port" to 9))
             add(rule(DIRECT, "inboundTag" to listOf(DNS_DIRECT)))
-            add(json("inboundTag" to listOf(DNS_QUERIES), "balancerTag" to PROXY))
-            add(rule(DNS, "inboundTag" to inbounds, "port" to 53))
-            // Android tries DNS over TLS at the address of the network's DNS server first. Turned away
-            // here it falls back to port 53. A connection with a name is one the user has set up.
-            add(json("inboundTag" to inbounds, "port" to 853, "domain" to listOf("regexp:."), "balancerTag" to PROXY))
-            add(rule(BLOCK, "inboundTag" to inbounds, "port" to 853))
-            if (blocksQuic(server)) add(rule(BLOCK, "network" to "udp", "port" to 443))
+            add(rule(PROXY, "inboundTag" to listOf(DNS_REMOTE)))
+            add(rule(DNS, "port" to 53))
+            // Android first tries TLS with the DNS server of the network. When that is refused it asks as
+            // usual. A connection with a name is one the user has set up.
+            add(rule(PROXY, "port" to 853, "domain" to listOf("regexp:.")))
+            add(rule(BLOCK, "port" to 853))
+            // With TPROXY the firewall refuses it, so that this does not depend on the server.
+            if (settings.mode != Mode.Tproxy && !allowsQuic(server)) add(rule(BLOCK, "network" to "udp", "port" to 443))
             if (settings.pushDirect) add(rule(DIRECT, "network" to "tcp", "port" to PUSH_PORTS))
             for (rule in settings.rules) if (rule.enabled) add(custom(rule))
-            add(json("network" to "tcp,udp", "balancerTag" to PROXY))
+            add(rule(PROXY, "network" to "tcp,udp"))
         }
         return json(
             // Rules with addresses need them for connections known by name. The answer is in the DNS cache.
             "domainStrategy" to if (settings.rules.any { it.enabled && it.ips.isNotEmpty() }) "IPIfNonMatch" else "AsIs",
-            "balancers" to listOf(json("tag" to PROXY, "selector" to listOf(PROXY_PREFIX))),
+            "balancers" to listOf(json("tag" to PROXY, "selector" to listOf(SERVER))),
             "rules" to rules,
         )
     }
 
     private fun custom(rule: Rule): JsonObject {
         val target = when (rule.to) {
-            Route.Proxy -> "balancerTag" to PROXY
-            Route.Direct -> "outboundTag" to DIRECT
-            Route.Block -> "outboundTag" to BLOCK
+            Route.Proxy -> PROXY
+            Route.Direct -> DIRECT
+            Route.Block -> BLOCK
         }
-        return json(
+        return rule(
             target,
             "domain" to rule.domains.takeIf { it.isNotEmpty() },
             "ip" to rule.ips.takeIf { it.isNotEmpty() },
@@ -169,32 +189,48 @@ class XrayConfig(
         )
     }
 
-    private fun rule(outbound: String, vararg conditions: Pair<String, Any?>) = json("outboundTag" to outbound, *conditions)
+    /** Servers are behind a balancer, which can be told to use another one. */
+    private fun rule(target: String, vararg conditions: Pair<String, Any?>) =
+        json((if (target == PROXY) "balancerTag" else "outboundTag") to target, *conditions)
 
     companion object {
-        /** Tags of the outbounds that the balancer picks from. */
-        const val PROXY_PREFIX = "px-"
-        const val PROXY = "proxy"
-        const val DIRECT = "direct"
-        const val BLOCK = "block"
-        const val DNS = "dns"
         const val PUSH_PORTS = "5228-5230"
 
-        private const val DNS_QUERIES = "dns-remote"
+        /** Tags of the outbound of the server, and of those it goes through, start with these. */
+        private const val SERVER = "px-"
+        private const val HOP = "hop-"
+
+        private const val PROXY = "proxy"
+        private const val DIRECT = "direct"
+        private const val BLOCK = "block"
+        private const val DNS = "dns"
+        private const val DNS_REMOTE = "dns-remote"
         private const val DNS_DIRECT = "dns-direct"
-        private const val DOWNLOAD = "streamSettings.xhttpSettings.downloadSettings"
+        private const val METRICS = "metrics"
+        private const val METRICS_DOOR = "metrics-in"
+
+        /** Names that only mean something in the network the phone is in. */
         private val LOCAL_NAMES = listOf("domain:local", "domain:lan", "domain:home.arpa", "domain:in-addr.arpa", "domain:ip6.arpa", "regexp:^[^.]+$")
 
-        fun proxyTag(server: Server) = PROXY_PREFIX + server.id
+        /** Names that phones ask for to find out whether a network wants them to log in. */
+        private val LOGIN_CHECKS = listOf(
+            "connectivitycheck.gstatic.com", "connectivitycheck.android.com", "connectivitycheck.grapheneos.network",
+            "connect.rom.miui.com", "connectivitycheck.platform.hicloud.com", "conn1.coloros.com", "conn2.coloros.com",
+            "conn1.oppomobile.com", "conn2.oppomobile.com", "wifi.vivo.com.cn",
+        )
 
-        private fun hopTag(server: Server) = "hop-" + server.id
+        /** A Unix socket in the directory Xray runs in, for its user alone. */
+        private fun socket(name: String) = "/proc/self/cwd/$name,0600"
     }
 }
 
-/** Whether the connection to the server runs over UDP. */
-fun usesUdp(outbound: JsonObject): Boolean = when (outbound.text("streamSettings.network")) {
+/** Where XHTTP describes a second connection for downloads. */
+internal const val DOWNLOAD = "streamSettings.xhttpSettings.downloadSettings"
+
+/** Whether the connection that [outbound] describes at [path] runs over UDP. */
+internal fun usesUdp(outbound: JsonObject, path: String): Boolean = when (outbound.text("$path.network")) {
     "kcp", "hysteria" -> true
-    "xhttp" -> outbound.at("streamSettings.tlsSettings.alpn")?.let(::strings) == listOf("h3")
+    "xhttp" -> outbound.text("$path.security") == "tls" && outbound.at("$path.tlsSettings.alpn")?.let(::strings) == listOf("h3")
     else -> false
 }
 
