@@ -4,7 +4,8 @@
     test.py <package> <Xray for this machine> <directory for pictures and logs>
 
 The proxy server runs on this machine. It knows a web server that nobody else can reach, so whoever
-gets an answer from there went through the proxy.
+gets an answer from there went through the proxy. It also knows the name of that web server, and any
+name below it.
 """
 
 import http.server
@@ -12,6 +13,7 @@ import json
 import os
 import pathlib
 import re
+import secrets
 import shlex
 import socketserver
 import subprocess
@@ -26,7 +28,7 @@ USER = "11111111-2222-4333-8444-555555555555"
 PORT = 18443
 WEB = 18080
 
-HIDDEN = "hidden.example"
+HIDDEN, ADDRESS = "hidden.example", "203.0.113.80"
 GREETING = "you came through the proxy"
 LINK = f"vless://{USER}@10.0.2.2:{PORT}?type=ws&path=%2Fway&encryption=none&security=none#Test%20server"
 
@@ -122,13 +124,14 @@ def fetch(protocol, host, port=80):
 
 
 def is_proxied():
-    return GREETING in fetch("tcp", HIDDEN)
+    # Android would remember for a day that a name does not exist, so nobody may have asked for it before.
+    return GREETING in fetch("tcp", f"{secrets.token_hex(4)}.{HIDDEN}")
 
 
 def situation():
     """What helps to find out why there is no way through the proxy."""
     return "\n".join([
-        fetch("tcp", HIDDEN), fetch("tcp", "203.0.113.80"), " ".join(programs()), daemon_log()[-3000:],
+        fetch("tcp", HIDDEN), fetch("tcp", ADDRESS), " ".join(programs()), daemon_log()[-3000:],
         root("iptables-save -c -t mangle; ip rule"),
     ])
 
@@ -184,7 +187,7 @@ def serve():
         threading.Thread(target=server.serve_forever, daemon=True).start()
     config = {
         "log": {"loglevel": "info"},
-        "dns": {"hosts": {"hidden.example": "203.0.113.80"}, "servers": ["localhost"]},
+        "dns": {"hosts": {f"domain:{HIDDEN}": ADDRESS}, "servers": ["localhost"]},
         "inbounds": [{
             "port": PORT, "protocol": "vless",
             "settings": {"clients": [{"id": USER}], "decryption": "none"},
@@ -193,12 +196,13 @@ def serve():
         "outbounds": [
             {"tag": "free", "protocol": "freedom"},
             {"tag": "dns", "protocol": "dns"},
-            {"tag": "web", "protocol": "freedom", "settings": {"redirect": f"127.0.0.1:{WEB}"}},
+            # Without the rule Xray would not let others into this machine.
+            {"tag": "web", "protocol": "freedom", "settings": {"redirect": f"127.0.0.1:{WEB}", "firewall": [{"action": "allow"}]}},
         ],
         "routing": {"rules": [
             {"port": 53, "outboundTag": "dns"},
-            {"ip": ["203.0.113.80"], "outboundTag": "web"},
-            {"domain": ["full:hidden.example"], "outboundTag": "web"},
+            {"ip": [ADDRESS], "outboundTag": "web"},
+            {"domain": [f"domain:{HIDDEN}"], "outboundTag": "web"},
         ]},
     }
     log = open(RESULTS / "server.log", "w")
@@ -222,7 +226,7 @@ def step(name, good, details=lambda: ""):
 
 def everything():
     before = traces()
-    step("without the proxy the hidden host cannot be reached", not is_proxied())
+    step("without the proxy the hidden host cannot be reached", GREETING not in fetch("tcp", HIDDEN))
 
     print(adb("install", "-g" if API < 33 else "-r", str(PACKAGE), limit=180).strip())
     user = int(re.search(r"(?:userId|appId)=(\d+)", shell(f"dumpsys package {APP}")).group(1))
@@ -232,17 +236,19 @@ def everything():
     picture("server")
 
     tap("Home")
-    tap("Proxy")
+    button = tap("Proxy")
+    if API >= 33:
+        tap("ALLOW")
     step("without root the app says so", find("not allowed to use root") is not None)
     picture("denied")
 
     allow(user, True)
-    button = tap("Proxy")
-    if API >= 33:
-        tap("Allow")
+    press(button)
     if not step("TPROXY works", until(is_proxied), situation):
         return
-    step("UDP works, too", GREETING in fetch("udp", HIDDEN, 9), situation)
+    step("UDP works, too", GREETING in fetch("udp", ADDRESS, 9), situation)
+    if API >= 30:
+        step("names are asked for anew", GREETING in fetch("tcp", HIDDEN), lambda: fetch("tcp", HIDDEN))
     time.sleep(2)
     picture("on")
 
