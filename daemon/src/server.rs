@@ -2,7 +2,7 @@
 //!
 //! Every message is JSON with its length in front, as four bytes with the highest first. Requests are
 //! `{"id", "method", "params"}`, answers `{"id", "result"}` or `{"id", "error"}`. In between come
-//! events: `{"event", "data"}`.
+//! events: `{"event", "data"}`. If there is no daemon to talk to, `ctl` says so with the event "failure".
 
 use std::collections::BTreeMap;
 use std::io::Write;

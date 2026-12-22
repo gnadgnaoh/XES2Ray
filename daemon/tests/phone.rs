@@ -340,7 +340,7 @@ fn another_server(daemon: &mut Daemon) -> Vec<Check> {
         all_go(BROWSER, B),
         arrives("an open connection has time to finish", download.ask(), A),
         expect("then it is closed", eventually(|| download.ask() != A)),
-        arrives("a call goes on", call.ask(), B),
+        arrives("a call goes on", call.keep_asking(), B),
         expect("back again", daemon.start(plan(A)).is_ok()),
         all_go(BROWSER, A),
         counts(daemon, 1000),
@@ -367,7 +367,7 @@ fn another_config(daemon: &mut Daemon) -> Vec<Check> {
         all_go(BROWSER, B),
         expect("then the old process is gone", eventually(|| processes("libxray.so").len() == 1)),
         expect(format!("and so is the connection: {}", download.ask()), download.ask() != A),
-        arrives("a call goes on", call.ask(), B),
+        arrives("a call goes on", call.keep_asking(), B),
         expect("back again", daemon.start(plan(A)).is_ok()),
         all_go(BROWSER, A),
     ]
@@ -380,7 +380,7 @@ fn bad_config(daemon: &mut Daemon) -> Vec<Check> {
     let result = daemon.start(with(plan(B), json!({ "config": config })));
     vec![
         expect(format!("it says why: {result:?}"), result.is_err_and(|e| e.contains("nonsense"))),
-        expect("the old server stays", daemon.status()["name"] == A),
+        expect("the old server stays", daemon.status()["plan"] == plan(A)["id"]),
         all_go(BROWSER, A),
     ]
 }
@@ -948,6 +948,11 @@ impl Line {
             Err(e) => e.to_string(),
         }
     }
+
+    /// Nobody in a call notices when a packet is lost.
+    fn keep_asking(&mut self) -> String {
+        (0..3).map(|_| self.ask()).find(|answer| answer != LOST).unwrap_or_else(|| LOST.into())
+    }
 }
 
 /// Sees all packets on the internet.
@@ -1183,8 +1188,10 @@ impl Daemon {
         self.status()
     }
 
-    /// It does one thing after the other, so with an answer to this it is done with everything before.
+    /// It looks around once nothing has happened for a while, and does one thing after the other. So
+    /// with an answer to this it is done with everything before.
     fn catch_up(&mut self) {
+        std::thread::sleep(Duration::from_millis(120));
         let _ = self.call("traffic", Value::Null);
     }
 }

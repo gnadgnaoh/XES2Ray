@@ -80,6 +80,9 @@ impl Networks {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Plan {
+    /// The app recognises its plan by this.
+    #[serde(default)]
+    id: String,
     /// Name of the server.
     name: String,
     /// Xray's config, complete but for what only the daemon knows.
@@ -113,6 +116,8 @@ pub struct Plan {
 #[serde(rename_all = "camelCase")]
 pub struct Status<'a> {
     state: &'static str,
+    /// The plan that is followed.
+    plan: Option<&'a str>,
     name: Option<&'a str>,
     /// When the proxy was switched on, on the clock that counts from the start of the phone.
     since: Option<u64>,
@@ -233,6 +238,10 @@ impl Engine {
         self.save();
 
         self.lead()?;
+        if let Some((_, until)) = &mut self.old {
+            // Only from now on it gets no new ones.
+            *until = Instant::now() + GRACE;
+        }
         self.fine = Some(Instant::now());
         Ok(())
     }
@@ -588,6 +597,7 @@ impl Engine {
                 Some(_) if self.xray.is_none() || self.problem.is_some() => "down",
                 Some(_) => "on",
             },
+            plan: plan.map(|plan| plan.id.as_str()),
             name: plan.map(|plan| plan.name.as_str()),
             since: self.since,
             interface: self.network.interface.as_deref(),

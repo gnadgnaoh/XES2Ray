@@ -1,5 +1,6 @@
 {
   "a": {
+    "id": "c0ba441eabf71d88",
     "name": "a",
     "config": {
       "log": {
@@ -263,6 +264,7 @@
     "autostart": false
   },
   "b": {
+    "id": "62cba6310e69723b",
     "name": "b",
     "config": {
       "log": {
@@ -526,6 +528,7 @@
     "autostart": false
   },
   "careful": {
+    "id": "c649deaced5e58b9",
     "name": "a",
     "config": {
       "log": {

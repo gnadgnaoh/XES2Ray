@@ -22,6 +22,8 @@ import kotlinx.serialization.json.jsonObject
 @Serializable
 data class Status(
     val state: State = State.Off,
+    /** [Plan.id] of the plan that is followed. */
+    val plan: String? = null,
     /** Name of the server. */
     val name: String? = null,
     /** When it was switched on, on the clock that counts from the start of the phone, in milliseconds. */
@@ -67,6 +69,9 @@ sealed interface Message {
     class Refusal(val id: Int, val reason: String) : Message
     class NewStatus(val status: Status) : Message
     class NewLog(val lines: String) : Message
+
+    /** There is no daemon, and this is why. */
+    class Failure(val reason: String) : Message
 }
 
 /** Exchanges messages with xes2rayd: JSON with its length in front. */
@@ -101,6 +106,7 @@ class Messages(input: InputStream, output: OutputStream) {
             id != null -> message.text("error")?.let { Message.Refusal(id, it) } ?: Message.Answer(id, message["result"] ?: JsonNull)
             message.text("event") == "status" -> Message.NewStatus(if (data is JsonNull) Status() else AppJson.decodeFromJsonElement(data))
             message.text("event") == "log" -> Message.NewLog(message.text("data").orEmpty())
+            message.text("event") == "failure" -> Message.Failure(message.text("data").orEmpty())
             else -> throw IOException("xes2rayd said something unknown")
         }
     }

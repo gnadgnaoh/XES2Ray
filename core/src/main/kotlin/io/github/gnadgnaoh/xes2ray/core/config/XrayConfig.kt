@@ -52,6 +52,25 @@ class XrayConfig(
         )
     }
 
+    /**
+     * Config for trying [servers], each in the way in which it would be used. What comes in at the Unix
+     * socket [door] goes through the one whose id is the name of the user.
+     */
+    fun forChecks(servers: List<Server>, door: String): JsonObject = json(
+        "log" to json("access" to "none", "loglevel" to "info"),
+        "dns" to json("servers" to listOf(serverOfNetwork(emptyList()))),
+        "inbounds" to listOf(
+            json(
+                "listen" to "$door,0600", "protocol" to "http",
+                "settings" to json("accounts" to servers.map { json("user" to it.id, "pass" to it.id) }),
+            ),
+        ),
+        "outbounds" to servers.flatMap { outbounds(route(it)) }.distinctBy { it.text("tag") } + json("tag" to DIRECT, "protocol" to "freedom"),
+        "routing" to json(
+            "rules" to listOf(rule(DIRECT, "inboundTag" to listOf(DNS_DIRECT))) + servers.map { rule(tagOf(it), "user" to listOf(it.id)) },
+        ),
+    )
+
     /** Whether apps may use QUIC through [server]. If it is reached over TCP, that takes ten times the work. */
     fun allowsQuic(server: Server): Boolean = settings.quic.or(
         !dropsQuic(server.outbound) &&
@@ -69,7 +88,7 @@ class XrayConfig(
     }
 
     private fun outbounds(route: List<Server>): List<JsonObject> = route.mapIndexed { i, server ->
-        val tagged = server.outbound.setting("tag", (if (i == 0) SERVER else HOP) + server.id)
+        val tagged = server.outbound.setting("tag", if (i == 0) tagOf(server) else HOP + server.id)
         val next = route.getOrNull(i + 1)
         forPhones(complete(if (next == null) tagged else dialedBy(tagged, HOP + next.id)))
     }
@@ -127,21 +146,21 @@ class XrayConfig(
     )
 
     private fun dns(names: List<String>): JsonObject {
-        val direct = settings.dns.direct.ifEmpty { "localhost" }
         val remote = settings.dns.remote.ifEmpty { listOf("1.1.1.1", "8.8.8.8") }
         return json(
             "tag" to DNS_REMOTE,
             "hosts" to settings.dns.hosts.takeIf { it.isNotEmpty() },
-            "servers" to listOf(
-                json(
-                    "tag" to DNS_DIRECT, "address" to direct, "domains" to names, "skipFallback" to true, "finalQuery" to true,
-                    "queryStrategy" to "UseSystem",
-                ),
-            ) + remote.map { json("address" to it, "timeoutMs" to 3000, "queryStrategy" to "UseIPv4".takeIf { !ipv6 }) },
+            "servers" to listOf(serverOfNetwork(names)) + remote.map { json("address" to it, "timeoutMs" to 3000, "queryStrategy" to "UseIPv4".takeIf { !ipv6 }) },
             "serveStale" to true,
             "serveExpiredTTL" to 86400,
         )
     }
+
+    /** The DNS server that is asked without the proxy. */
+    private fun serverOfNetwork(names: List<String>) = json(
+        "tag" to DNS_DIRECT, "address" to settings.dns.direct.ifEmpty { "localhost" }, "domains" to names,
+        "skipFallback" to true, "finalQuery" to true, "queryStrategy" to "UseSystem",
+    )
 
     /**
      * Names that are asked at the DNS server of the network: those of servers, as the way to them must
@@ -224,6 +243,9 @@ class XrayConfig(
             "connect.rom.miui.com", "connectivitycheck.platform.hicloud.com", "conn1.coloros.com", "conn2.coloros.com",
             "conn1.oppomobile.com", "conn2.oppomobile.com", "wifi.vivo.com.cn",
         )
+
+        /** Tag of the outbound that leads to [server]. */
+        internal fun tagOf(server: Server) = SERVER + server.id
 
         /** A Unix socket in the directory Xray runs in, for its user alone. */
         private fun socket(name: String) = "/proc/self/cwd/$name,0600"

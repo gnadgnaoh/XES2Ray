@@ -23,7 +23,11 @@ pub fn relay() -> Result<()> {
     const INPUT: u64 = 0;
 
     let (mut input, mut output) = (io::stdin().lock(), io::stdout().lock());
-    let mut socket = connect()?;
+    let mut socket = match connect() {
+        Ok(socket) => socket,
+        // On the other output nobody could tell our words from those of `su`.
+        Err(e) => return Ok(output.write_all(&frame(&json!({ "event": "failure", "data": format!("{e:#}") })))?),
+    };
     let poll = Poll::new()?;
     poll.add(&input, INPUT)?;
     poll.add(&socket, 1)?;

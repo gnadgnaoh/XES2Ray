@@ -1,0 +1,151 @@
+package io.github.gnadgnaoh.xes2ray.core.check
+
+import com.sun.net.httpserver.HttpServer
+import io.github.gnadgnaoh.xes2ray.core.Xray
+import io.github.gnadgnaoh.xes2ray.core.config.XrayConfig
+import io.github.gnadgnaoh.xes2ray.core.json
+import io.github.gnadgnaoh.xes2ray.core.link.ID
+import io.github.gnadgnaoh.xes2ray.core.link.VlessLink
+import io.github.gnadgnaoh.xes2ray.core.model.Server
+import io.github.gnadgnaoh.xes2ray.core.model.Settings
+import java.io.File
+import java.io.IOException
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.StandardProtocolFamily
+import java.net.UnixDomainSocketAddress
+import java.nio.channels.Channels
+import java.nio.channels.SocketChannel
+import kotlin.concurrent.schedule
+import kotlinx.serialization.json.JsonObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+/** Tries servers that run on this computer. The internet behind them is a small web server. */
+class ServerCheckTest {
+    private val directory = kotlin.io.path.createTempDirectory("check").toFile()
+    private val web = HttpServer.create(InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0)
+    private val processes = mutableListOf<Process>()
+    private val ports = List(3) { ServerSocket(0).use { it.localPort } }
+
+    @Before
+    fun startServers() {
+        web.createContext("/generate_204") { it.sendResponseHeaders(204, -1) }
+        web.createContext("/cdn-cgi/trace") {
+            val place = "fl=1\nip=203.0.113.5\nloc=VN\n".encodeToByteArray()
+            it.sendResponseHeaders(200, place.size.toLong())
+            it.responseBody.use { body -> body.write(place) }
+        }
+        web.start()
+        fun entrance(port: Int, tag: String, stream: JsonObject) = json(
+            "tag" to tag, "listen" to "127.0.0.1", "port" to port, "protocol" to "vless",
+            "settings" to json("clients" to listOf(json("id" to ID)), "decryption" to "none"), "streamSettings" to stream,
+        )
+        val internet = "127.0.0.1:${web.address.port}"
+        processes += Xray.program.run(
+            json(
+                "log" to json("loglevel" to "none"),
+                "inbounds" to listOf(
+                    entrance(ports[0], "all", json("network" to "raw")),
+                    entrance(ports[1], "ipv4", json("network" to "ws", "wsSettings" to json("path" to "/right"))),
+                ),
+                "outbounds" to listOf(
+                    json("protocol" to "freedom", "settings" to json("redirect" to internet, "firewall" to listOf(json("action" to "allow")))),
+                    json("tag" to "here", "protocol" to "freedom", "settings" to json("firewall" to listOf(json("action" to "allow")))),
+                    json("tag" to "nowhere", "protocol" to "freedom", "settings" to json("firewall" to listOf(json("action" to "block")))),
+                ),
+                "routing" to json(
+                    "rules" to listOf(
+                        json("ip" to listOf("127.0.0.1"), "outboundTag" to "here"),
+                        json("inboundTag" to listOf("ipv4"), "domain" to listOf("full:ipv6.google.com"), "outboundTag" to "nowhere"),
+                    ),
+                ),
+            ),
+        ) {}
+        eventually { ports.take(2).forEach { Socket("127.0.0.1", it).close() } }
+    }
+
+    @After
+    fun stop() {
+        web.stop(0)
+        processes.forEach(Process::destroy)
+        directory.deleteRecursively()
+    }
+
+    private fun server(id: String, port: Int, query: String, user: String = ID, via: String? = null) =
+        Server(id, id, VlessLink.read("vless://$user@127.0.0.1:$port?$query").outbound, via = via)
+
+    private fun check(servers: List<Server>, tested: List<Server> = servers): Map<String, Check> {
+        val door = File(directory, "door").path
+        val check = ServerCheck { limit -> connect(door, limit) }
+        processes += Xray.program.run(XrayConfig(Settings(), servers, ipv6 = true).forChecks(tested, door), check::hear)
+        eventually { connect(door, 1000).close() }
+        return tested.parallelStream().map { it.id to check.of(it) }.toList().toMap()
+    }
+
+    private fun connect(door: String, limit: Int): Line {
+        val channel = SocketChannel.open(StandardProtocolFamily.UNIX)
+        channel.connect(UnixDomainSocketAddress.of(door))
+        val timer = java.util.Timer(true)
+        timer.schedule(limit.toLong()) { channel.close() }
+        return object : Line {
+            override val input = Channels.newInputStream(channel)
+            override val output = Channels.newOutputStream(channel)
+            override fun close() {
+                timer.cancel()
+                channel.close()
+            }
+        }
+    }
+
+    private fun eventually(action: () -> Unit) {
+        repeat(200) {
+            try {
+                return action()
+            } catch (_: IOException) {
+                Thread.sleep(20)
+            }
+        }
+        action()
+    }
+
+    @Test
+    fun `it tells how well servers work`() {
+        val near = server("near", ports[0], "type=tcp")
+        val checks = check(listOf(near, server("old", ports[1], "type=ws&path=%2Fright"), server("far", ports[0], "type=tcp", via = "old")))
+        for ((name, check) in checks) {
+            assertNull(name, check.details)
+            assertNull(name, check.problem)
+            assertTrue(name, check.delay!! <= check.opening!!)
+            assertEquals(name, "VN", check.country)
+        }
+        assertEquals(mapOf("near" to true, "old" to false, "far" to true), checks.mapValues { it.value.ipv6 })
+    }
+
+    @Test
+    fun `it tells what is wrong`() {
+        val checks = check(
+            listOf(
+                server("port", ports[2], "type=tcp"),
+                server("name", 443, "type=tcp").let { it.copy(outbound = VlessLink.read("vless://$ID@nothing.invalid:443?type=tcp").outbound) },
+                server("user", ports[0], "type=tcp", user = "99999999-0000-4000-8000-000000000000"),
+                server("path", ports[1], "type=ws&path=%2Fwrong"),
+                server("tls", ports[0], "type=tcp&security=tls&sni=a.example.com"),
+            ),
+        )
+        assertTrue(checks.values.all { it.delay == null })
+        val problems = mapOf(
+            "port" to "Nothing listens there", "name" to "was not found", "user" to "user ID", "path" to "error 404", "tls" to "connection breaks",
+        )
+        for ((name, words) in problems) {
+            val problem = checks.getValue(name).problem?.en.orEmpty()
+            assertTrue("$name: $problem", words in problem)
+        }
+    }
+}

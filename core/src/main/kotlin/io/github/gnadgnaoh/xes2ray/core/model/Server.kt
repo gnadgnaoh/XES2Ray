@@ -15,8 +15,9 @@ data class Server(
     val id: String,
     val name: String,
     val outbound: JsonObject,
-    val group: String = "",
     val note: String = "",
+    /** Id of the subscription it came with. */
+    val subscription: String? = null,
     /** Id of the server this one is reached through. */
     val via: String? = null,
     /** Link parameters that mean nothing to Xray, kept so that exporting gives them back. */
