@@ -3,6 +3,7 @@ name: Build
 on:
   push:
     branches: [main]
+    paths-ignore: ["**.md", "emulator/**", ".github/workflows/phones.yml"]
   pull_request:
   workflow_dispatch:
   workflow_call:

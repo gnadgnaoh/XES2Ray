@@ -8,15 +8,27 @@ magisk=v31.1
 work=$(mktemp -d)
 tools="$ANDROID_HOME/cmdline-tools/latest/bin"
 PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+# The tools do not agree on where this is.
+export ANDROID_AVD_HOME="$work/avd"
+mkdir "$ANDROID_AVD_HOME"
 
 yes 2> /dev/null | "$tools/sdkmanager" --licenses > /dev/null || true
 "$tools/sdkmanager" emulator platform-tools "$package" > /dev/null
 echo no | "$tools/avdmanager" --silent create avd --force --name phone --package "$package"
 nohup emulator -avd phone -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics \
     -gpu swiftshader_indirect -memory 4096 -cores 4 > emulator.log 2>&1 &
+emulator=$!
 
 booted() {
-    timeout 240 adb wait-for-device shell 'until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 1; done'
+    for _ in $(seq 120); do
+        if [ "$(timeout 5 adb shell getprop sys.boot_completed 2> /dev/null)" = 1 ]; then
+            return
+        fi
+        kill -0 $emulator
+        sleep 2
+    done
+    echo "Android does not start" >&2
+    exit 1
 }
 booted
 
