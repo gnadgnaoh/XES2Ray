@@ -29,6 +29,16 @@ const TPROXY4: &str = "tproxy4";
 const TPROXY6: &str = "tproxy6";
 const SOCKS: &str = "socks";
 
+/// Xray sends all packets from one port of an app where the first of them went. Soon after a DNS query
+/// that port may belong to another app, so DNS has inbounds of its own.
+const DNS4: &str = "dns4";
+const DNS6: &str = "dns6";
+
+/// Where they are if the others are at `port`.
+pub const fn dns_port(port: u16) -> u16 {
+    port + 1
+}
+
 /// Where Xray talks SOCKS. An address of its own lets the firewall tell what goes there, also the
 /// packets for ports that Xray opens later.
 pub const SOCKS_ADDRESS: Ipv4Addr = Ipv4Addr::new(127, 86, 0, 1);
@@ -83,10 +93,11 @@ impl Xray {
         for variable in ["HOME", "TMPDIR", "XRAY_LOCATION_ASSET"] {
             command.env(variable, HERE);
         }
-        let entrances: Vec<_> = entrances(&complete).into_iter().map(|table| (table, listeners(table, port))).collect();
+        let entrances: Vec<_> =
+            entrances(&complete, port).into_iter().map(|(table, port)| (table, port, listeners(table, port))).collect();
         let rights = Rights { user, capabilities: &CAPABILITIES, last_signal: libc::SIGKILL };
         let mut process = Process::start(program, command, &serde_json::to_vec(&complete)?, rights)?;
-        process.wait_until(|| entrances.iter().all(|&(table, before)| listeners(table, port) > before), log)?;
+        process.wait_until(|| entrances.iter().all(|&(table, port, before)| listeners(table, port) > before), log)?;
 
         let server = tags(&complete);
         Ok(Self { process, directory, port, ipv6, config: config.clone(), server, changes: 0 })
@@ -205,16 +216,16 @@ fn prepare(config: &mut Value, port: u16, ipv6: bool) {
         inbounds.retain(|inbound| ipv6 || inbound["listen"] != "::1");
         for inbound in inbounds {
             match tag(inbound) {
-                TPROXY4 | TPROXY6 => {
-                    inbound["port"] = port.into();
-                    mark(&mut inbound["streamSettings"]);
-                }
+                TPROXY4 | TPROXY6 => inbound["port"] = port.into(),
+                DNS4 | DNS6 => inbound["port"] = dns_port(port).into(),
                 SOCKS => {
                     inbound["listen"] = SOCKS_ADDRESS.to_string().into();
                     inbound["port"] = port.into();
+                    continue;
                 }
-                _ => {}
+                _ => continue,
             }
+            mark(&mut inbound["streamSettings"]);
         }
     }
     for outbound in config["outbounds"].as_array_mut().into_iter().flatten() {
@@ -223,18 +234,17 @@ fn prepare(config: &mut Value, port: u16, ipv6: bool) {
     }
 }
 
-/// The kernel's lists in which the sockets show up that Xray takes connections with.
-fn entrances(config: &Value) -> Vec<&'static str> {
-    let mut tables = Vec::new();
-    for inbound in config["inbounds"].as_array().into_iter().flatten() {
-        tables.extend_from_slice(match tag(inbound) {
-            TPROXY4 => &["tcp", "udp"],
-            TPROXY6 => &["tcp6", "udp6"],
-            SOCKS => &["tcp"],
-            _ => &[],
-        });
-    }
-    tables
+/// The ports at which Xray takes connections, and the kernel's lists in which they show up.
+fn entrances(config: &Value, port: u16) -> Vec<(&'static str, u16)> {
+    let of = |inbound| match tag(inbound) {
+        TPROXY4 => vec![("tcp", port), ("udp", port)],
+        TPROXY6 => vec![("tcp6", port), ("udp6", port)],
+        DNS4 => vec![("udp", dns_port(port))],
+        DNS6 => vec![("udp6", dns_port(port))],
+        SOCKS => vec![("tcp", port)],
+        _ => vec![],
+    };
+    config["inbounds"].as_array().into_iter().flatten().flat_map(of).collect()
 }
 
 fn outbounds(config: &Value) -> impl Iterator<Item = &Value> {
@@ -294,7 +304,10 @@ mod tests {
 
     fn config(server: &str) -> Value {
         json!({
-            "inbounds": [{ "tag": "tproxy4", "listen": "127.0.0.1" }, { "tag": "tproxy6", "listen": "::1" }, { "tag": "metrics" }],
+            "inbounds": [
+                { "tag": "tproxy4", "listen": "127.0.0.1" }, { "tag": "dns4", "listen": "127.0.0.1" },
+                { "tag": "tproxy6", "listen": "::1" }, { "tag": "metrics" },
+            ],
             "outbounds": [
                 { "tag": format!("px-{server}"), "streamSettings": {
                     "sockopt": { "dialerProxy": "hop-x" },
@@ -311,8 +324,13 @@ mod tests {
         let mut config = config("a");
         prepare(&mut config, 12345, true);
         assert_eq!(config["inbounds"][0]["port"], 12345);
-        assert_eq!(config["inbounds"][1]["streamSettings"]["sockopt"]["mark"], FROM_PROXY);
-        assert_eq!(config["inbounds"][2], json!({ "tag": "metrics" }));
+        assert_eq!(config["inbounds"][1]["port"], 12346);
+        assert_eq!(config["inbounds"][2]["streamSettings"]["sockopt"]["mark"], FROM_PROXY);
+        assert_eq!(config["inbounds"][3], json!({ "tag": "metrics" }));
+        assert_eq!(
+            entrances(&config, 12345),
+            [("tcp", 12345), ("udp", 12345), ("udp", 12346), ("tcp6", 12345), ("udp6", 12345)]
+        );
         let stream = &config["outbounds"][0]["streamSettings"];
         assert_eq!(stream["sockopt"]["mark"], FROM_PROXY);
         assert_eq!(stream["xhttpSettings"]["downloadSettings"]["sockopt"]["mark"], FROM_PROXY);
@@ -324,7 +342,7 @@ mod tests {
     fn a_kernel_without_ipv6_gets_no_listener_for_it() {
         let mut config = config("a");
         prepare(&mut config, 12345, false);
-        assert_eq!(config["inbounds"].as_array().unwrap().len(), 2);
+        assert_eq!(config["inbounds"].as_array().unwrap().len(), 3);
     }
 
     #[test]

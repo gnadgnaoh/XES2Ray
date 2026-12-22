@@ -188,11 +188,15 @@ fn counts(daemon: &mut Daemon, least: u64) -> Check {
 }
 
 fn dns() -> Vec<Check> {
-    let netd = App { uid: 0, mark: EXPLICIT | PROTECTED | MOBILE };
+    let netd = App { mark: EXPLICIT | PROTECTED | MOBILE, ..App::of(0) };
+    // Soon after a DNS query an app may get the same port, which Xray still remembers.
+    let next = App { port: 45678, ..BROWSER };
     let mut checks = vec![
         arrives("the system asks for an app", netd.resolves("10.0.0.1"), PROXY_DNS),
         arrives("an app asks by itself", BROWSER.resolves("10.0.0.1"), PROXY_DNS),
         arrives("an excluded app asks by itself", BANK.resolves("10.0.0.1"), DIRECT),
+        arrives("an app asks from a port", next.resolves("10.0.0.1"), PROXY_DNS),
+        arrives("the port is used for something else", next.asks(HOST, 4000, Type::DGRAM), A),
         arrives(
             "the system asks on Wi-Fi",
             App { mark: EXPLICIT | PROTECTED | WIFI, ..netd }.resolves("10.1.0.1"),
@@ -245,9 +249,10 @@ fn without_quic_and_ipv6(daemon: &mut Daemon) -> Vec<Check> {
 }
 
 fn hotspot(daemon: &mut Daemon) -> Vec<Check> {
-    // Android does not mind if it is there already.
-    run("tc qdisc replace dev wlan1 clsact");
-    let shortcuts = || output("tc filter show dev wlan1 ingress").contains("xes2ray");
+    // The place for Android's shortcut. Kernels before 4.5 do not have it.
+    let place = "qdisc replace dev wlan1 clsact".split(' ');
+    let possible = Command::new("tc").args(place).stderr(Stdio::null()).status().unwrap().success();
+    let shortcuts = || possible && output("tc filter show dev wlan1 ingress").contains("xes2ray");
     let laptop = |way: &str| {
         let (text, holds) = inside("laptop", || all_go(SYSTEM, way));
         (format!("laptop, {text}"), holds)
@@ -265,7 +270,7 @@ fn hotspot(daemon: &mut Daemon) -> Vec<Check> {
             PROXY_DNS,
         ),
         arrives("the laptop asks someone else", inside("laptop", || SYSTEM.resolves(HOST)), PROXY_DNS),
-        expect("Android's shortcut is held", shortcuts()),
+        expect("Android's shortcut is held", shortcuts() == possible),
         all_go(BROWSER, A),
     ]);
 
@@ -523,9 +528,10 @@ fn config(server: &str) -> Value {
     let port = if server == A { 8001 } else { 8002 };
     let sniffing = json!({ "enabled": true, "destOverride": ["http", "tls", "quic"] });
     let tproxy = |tag: &str, listen: &str| {
+        let networks = if tag.starts_with("dns") { "udp" } else { "tcp,udp" };
         json!({
             "tag": tag, "listen": listen, "port": 1, "protocol": "tunnel", "sniffing": sniffing,
-            "settings": { "allowedNetwork": "tcp,udp", "followRedirect": true },
+            "settings": { "allowedNetwork": networks, "followRedirect": true },
             "streamSettings": { "sockopt": { "tproxy": "tproxy" } },
         })
     };
@@ -533,7 +539,12 @@ fn config(server: &str) -> Value {
         vec![json!({ "tag": "socks", "listen": "127.0.0.1", "port": 1, "protocol": "socks", "sniffing": sniffing,
                      "settings": { "auth": "noauth", "udp": true } })]
     } else {
-        vec![tproxy("tproxy4", "127.0.0.1"), tproxy("tproxy6", "::1")]
+        vec![
+            tproxy("tproxy4", "127.0.0.1"),
+            tproxy("dns4", "127.0.0.1"),
+            tproxy("tproxy6", "::1"),
+            tproxy("dns6", "::1"),
+        ]
     };
     let mut config = json!({
         "log": { "loglevel": "warning", "access": "none" },
@@ -695,6 +706,7 @@ impl Phone {
             run(&format!("ip link set {phone} up"));
             run(&format!("ip -n {there} addr add {number}.{theirs}/24 dev {other}"));
             run6(&format!("ip -n {there} addr add {v6}:{theirs}/64 dev {other}"));
+            run6(&format!("ip -n {there} addr add fe80::{theirs}/64 dev {other}"));
             run(&format!("ip -n {there} link set {other} up"));
         }
         run(&format!("ip -n internet addr add {SERVER}/32 dev lo"));
@@ -781,13 +793,14 @@ fn netd_starts() {
         for (interface, id, table, v4, v6) in NETWORKS {
             let (net, gate) = match family {
                 "-4" => (format!("{v4}.0/24"), format!("{v4}.1")),
-                _ => (format!("{v6}:/64"), format!("{v6}:1")),
+                _ => (format!("{v6}:/64"), "fe80::1".to_owned()),
             };
-            run(&format!("ip {family} route replace {net} dev {interface} table {table}"));
-            run(&format!("ip {family} route replace default via {gate} dev {interface} table {table}"));
             run(&format!("ip {family} rule add pref 16000 fwmark {:#x}/0x1ffff iif lo lookup {table}", EXPLICIT | id));
             run(&format!("ip {family} rule add pref 17000 iif lo oif {interface} lookup {table}"));
             run(&format!("ip {family} rule add pref 23000 fwmark {id:#x}/0x1ffff iif lo lookup {table}"));
+            // Old kernels look for the gateway with the rules.
+            run(&format!("ip {family} route replace {net} dev {interface} table {table}"));
+            run(&format!("ip {family} route replace default via {gate} dev {interface} table {table}"));
         }
         run(&format!("ip {family} route replace {local} dev wlan1 table 97"));
         run(&format!("ip {family} rule add pref 20000 fwmark 0x0/0x10000 lookup 97"));
@@ -842,11 +855,13 @@ fn traces() -> BTreeSet<String> {
 struct App {
     uid: u32,
     mark: u32,
+    /// Where its connections come from, if that matters.
+    port: u16,
 }
 
 impl App {
     const fn of(uid: u32) -> Self {
-        Self { uid, mark: 0 }
+        Self { uid, mark: 0, port: 0 }
     }
 
     /// Runs `action` as this app. The firewall goes by the user who made a socket, which is the one for
@@ -871,6 +886,10 @@ impl App {
             let socket = Socket::new(Domain::for_address(to), kind, None)?;
             if self.mark != 0 {
                 socket.set_mark(self.mark)?;
+            }
+            if self.port != 0 {
+                let any = if to.is_ipv4() { IpAddr::from([0; 4]) } else { IpAddr::from([0; 16]) };
+                socket.bind(&SocketAddr::new(any, self.port).into())?;
             }
             socket.set_read_timeout(Some(Duration::from_secs(3)))?;
             socket.connect_timeout(&to.into(), Duration::from_secs(3))?;

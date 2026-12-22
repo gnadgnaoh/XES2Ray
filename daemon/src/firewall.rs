@@ -15,7 +15,7 @@ use crate::network::Network;
 use crate::process::GROUP;
 use crate::route::{EXPLICIT, Family, NET_ID, TO_PROXY};
 use crate::sys;
-use crate::xray::SOCKS_ADDRESS;
+use crate::xray::{SOCKS_ADDRESS, dns_port};
 
 /// Mark of every packet Xray sends. Its sockets carry it until the very last packet, also after
 /// Xray has closed them and nothing else tells whose they are.
@@ -43,7 +43,8 @@ const OURS: &str = "XES_";
 /// How connections get to Xray.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Entrance {
-    /// The kernel hands them over at this port. Not every kernel can do that for IPv6.
+    /// The kernel hands them over at this port, and DNS at the one that belongs to it. Not every kernel
+    /// can do that for IPv6.
     Tproxy { port: u16, ipv6: bool },
     /// bpf2socks takes them at this port before there is a packet. What still gets here has slipped
     /// through and is refused.
@@ -284,9 +285,9 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
     table.chain("XES_IN", &[]);
     if let Some(port) = port {
         let address = loopback(family);
-        for protocol in ["tcp", "udp"] {
+        for (packets, port) in [("tcp", port), ("udp --dport 53", dns_port(port)), ("udp", port)] {
             let target = format!("TPROXY --on-ip {address} --on-port {port} --tproxy-mark {TO_PROXY:#x}/{TO_PROXY:#x}");
-            table.rule("XES_IN", format_args!("-p {protocol} -j {target}"));
+            table.rule("XES_IN", format_args!("-p {packets} -j {target}"));
         }
     }
     table.chain("XES_GUARD", &["! -o lo -j DROP"]);
@@ -347,8 +348,9 @@ fn filter(family: Family, policy: &Policy, network: &Network) -> Table {
     // To everyone but those they are meant for, our ports look closed.
     for protocol in ["tcp", "udp"] {
         if let Some(port) = policy.port(family) {
+            let ports = format!("{port}:{}", dns_port(port));
             let address = loopback(family);
-            table.enter("OUTPUT", format_args!("-o lo -d {address} -p {protocol} --dport {port} -j XES_REJECT"));
+            table.enter("OUTPUT", format_args!("-o lo -d {address} -p {protocol} --dport {ports} -j XES_REJECT"));
         }
         if let Entrance::Bridge { port } = policy.entrance {
             let others = format!("-p {protocol} --dport {port} ! -d {} -j XES_REJECT", tokens(family));

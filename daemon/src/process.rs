@@ -12,6 +12,7 @@ use std::{env, io};
 use anyhow::{Context, Result, bail};
 
 use crate::sys::{self, check};
+use crate::xray::dns_port;
 
 /// Group of all processes that carry traffic for the proxy. Android gives this number to nobody.
 pub const GROUP: u32 = 8642;
@@ -146,14 +147,18 @@ fn last_line(printed: &[u8]) -> Option<String> {
     Some(line.trim().trim_start_matches("Failed to start: ").to_owned())
 }
 
-/// A port that nothing uses. Below the range from which connections get theirs.
+/// A port that nothing uses, and neither the one for DNS that belongs to it. Below the range from which
+/// connections get theirs.
 pub fn free_port(ipv6: bool) -> Result<u16> {
     use std::hash::{BuildHasher, Hasher, RandomState};
     use std::net::{TcpListener, UdpSocket};
     for _ in 0..100 {
         let port = 10_000 + (RandomState::new().build_hasher().finish() % 20_000) as u16;
-        let free =
-            |address: &str| TcpListener::bind((address, port)).is_ok() && UdpSocket::bind((address, port)).is_ok();
+        let free = |address: &str| {
+            [port, dns_port(port)]
+                .into_iter()
+                .all(|port| TcpListener::bind((address, port)).is_ok() && UdpSocket::bind((address, port)).is_ok())
+        };
         if free("0.0.0.0") && (!ipv6 || free("::")) {
             return Ok(port);
         }

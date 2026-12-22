@@ -44,11 +44,10 @@ pub fn hold(netlink: &mut Netlink, interface: &str, bridge: bool) -> io::Result<
         ignore(netlink.change(request.attribute(TCA_KIND, b"clsact\0")), &[libc::EEXIST])?;
     }
     // r0 = TC_ACT_OK; exit
-    let accept_everything = bpf::load(&[0xb7, 0x95])?;
-    let hold = attach(netlink, index, COMING_IN, HOLD, &accept_everything);
+    let hold = bpf::load(&[0xb7, 0x95]).and_then(|accept| attach(netlink, index, COMING_IN, HOLD, &accept));
     if !bridge {
-        // Without hooks there is no shortcut either.
-        return ignore(hold, &[libc::ENOENT, libc::EINVAL, libc::EOPNOTSUPP]);
+        // Without programs or a place for them there is no shortcut either.
+        return ignore(hold, &[libc::ENOSYS, libc::ENOENT, libc::EINVAL, libc::EOPNOTSUPP]);
     }
     hold?;
     for (way, program) in [COMING_IN, GOING_OUT].into_iter().zip(bridge::hotspot_programs()) {

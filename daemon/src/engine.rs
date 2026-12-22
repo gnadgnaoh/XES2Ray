@@ -508,13 +508,13 @@ impl Engine {
             return Ok(());
         }
         let network = self.kernel.network()?;
-        if self.kernel.stale {
-            // Someone has removed the rules, and may have done the same to the programs of bpf2socks.
-            self.bridge = None;
-        }
         // Without a connection everything stays as it is until there is one again.
         if network.interface.is_none() && self.network.interface.is_some() {
             return Ok(());
+        }
+        if self.kernel.stale {
+            // Someone has removed the rules, and may have done the same to the programs of bpf2socks.
+            self.bridge = None;
         }
         let old = std::mem::replace(&mut self.network, network);
         if old.interface != self.network.interface {

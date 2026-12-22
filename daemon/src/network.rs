@@ -105,9 +105,11 @@ impl Network {
             id: ways.iter().flatten().find_map(|way| rules.iter().find_map(|rule| rule.network_id(way.table))),
             tethered,
             connected: connected(&addresses),
-            addresses: addresses
-                .iter()
-                .filter(|address| ways.iter().flatten().any(|way| way.interface == address.interface))
+            addresses: Family::BOTH
+                .into_iter()
+                .zip(&ways)
+                .filter_map(|(family, way)| Some((family, way.as_ref()?.interface)))
+                .flat_map(|way| addresses.iter().filter(move |at| (Family::of(&at.address), at.interface) == way))
                 .map(|address| address.address)
                 .collect(),
         })
