@@ -1,10 +1,5 @@
 {
- "mux": {
-  "concurrency": "int16",
-  "enabled": "bool",
-  "xudpConcurrency": "int16",
-  "xudpProxyUDP443": "string"
- },
+ "mux": "jsontext.Value",
  "protocol": "string",
  "proxySettings": "jsontext.Value",
  "sendThrough": "string",
@@ -15,6 +10,13 @@
   "flow": "string",
   "id": "string",
   "level": "uint32",
+  "multiplex": {
+   "maxInnerConns": "int16",
+   "maxReuseTimes": "int32",
+   "xudpMaxInnerConns": "int16",
+   "xudpMaxReuseTimes": "int32",
+   "xudpProxyUDP443": "string"
+  },
   "port": "uint16",
   "reverse": {
    "sniffing": {
@@ -30,11 +32,7 @@
   "seed": "string",
   "testpre": "uint32",
   "testseed": "[]uint32",
-  "vnext": {
-   "address": "conf.Address",
-   "port": "uint16",
-   "users": "[]jsontext.Value"
-  }
+  "vnext": "jsontext.Value"
  },
  "streamSettings": {
   "address": "conf.Address",
@@ -76,6 +74,9 @@
      "errors": "[][]conf.TCPItem",
      "servers": "[][]conf.TCPItem"
     },
+    "proxy-protocol": {
+     "version": "uint32"
+    },
     "sudoku": {
      "ascii": "string",
      "customTable": "string",
@@ -89,9 +90,21 @@
      "password": "string"
     },
     "xmc": {
+     "dataChannel": "string",
      "hostname": "string",
+     "noPadding": "bool",
+     "paddingChannel": "string",
+     "paddings": "[]conf.XMCPaddingTurn",
      "password": "string",
-     "profiles": "[]conf.XMCProfile"
+     "profiles": "[]conf.XMCProfile",
+     "protocolVersion": "uint32",
+     "yggdrasil": {
+      "allow": "[]conf.XMCYggdrasilAllow",
+      "api": "string",
+      "password": "string",
+      "player": "string",
+      "username": "string"
+     }
     }
    },
    "udp": {
@@ -197,6 +210,17 @@
      "padding_max": "uint32",
      "padding_min": "uint32",
      "password": "string"
+    },
+    "turn": {
+     "idle": "int64",
+     "lifetime": "int64",
+     "noChannelBind": "bool",
+     "servers": {
+      "password": "string",
+      "server": "string",
+      "username": "string"
+     },
+     "timeout": "int64"
     },
     "udphop": {
      "interval": "conf.Int32Range",
