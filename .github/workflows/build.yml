@@ -26,7 +26,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: xray/out/${{ matrix.abi }}
-          key: xray-${{ matrix.abi }}-${{ hashFiles('versions.env', 'xray/build.sh') }}
+          key: xray-${{ matrix.abi }}-${{ hashFiles('versions.env', 'native.sh', 'xray/build.sh') }}
       - if: steps.cache.outputs.cache-hit != 'true'
         run: xray/source.sh
       - if: steps.cache.outputs.cache-hit != 'true'
@@ -37,7 +37,7 @@ jobs:
       - if: steps.cache.outputs.cache-hit != 'true' && matrix.abi != 'host'
         run: . ./versions.env && yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null
       - if: steps.cache.outputs.cache-hit != 'true'
-        run: env -u ANDROID_NDK_HOME xray/build.sh ${{ matrix.abi }}
+        run: xray/build.sh ${{ matrix.abi }}
       - uses: actions/upload-artifact@v7
         with:
           name: xray-${{ matrix.abi }}
@@ -66,6 +66,45 @@ jobs:
         with:
           name: core-test-report
           path: core/build/reports/tests/test
+
+  daemon:
+    name: Daemon
+    needs: xray
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: daemon
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            daemon/target
+          key: daemon-${{ hashFiles('versions.env', 'daemon/Cargo.lock', 'daemon/rust-toolchain.toml') }}
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- --deny warnings
+      - run: cargo test --bins --locked
+      - uses: actions/download-artifact@v8
+        with:
+          name: xray-host
+          path: xray/out/host
+      - run: chmod +x ../xray/out/host/xray
+      - name: Phone simulator
+        run: |
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E"
+          for kind in nft legacy; do
+              sudo update-alternatives --set iptables "/usr/sbin/iptables-$kind"
+              sudo update-alternatives --set ip6tables "/usr/sbin/ip6tables-$kind"
+              cargo test --test phone --locked
+          done
+      - run: . ../versions.env && yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null
+      - run: for abi in arm64-v8a armeabi-v7a x86_64 x86; do ./build.sh $abi; done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: daemon
+          path: daemon/out
+          if-no-files-found: error
 
   fields:
     name: Server editor is up to date

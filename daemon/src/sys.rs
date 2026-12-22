@@ -1,0 +1,136 @@
+//! Thin wrappers around the system calls that the standard library lacks.
+
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+
+pub fn check(result: libc::c_int) -> io::Result<libc::c_int> {
+    if result < 0 { Err(io::Error::last_os_error()) } else { Ok(result) }
+}
+
+/// Takes ownership of a descriptor that a system call just returned.
+pub fn owned(result: libc::c_int) -> io::Result<OwnedFd> {
+    check(result).map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Tells which of many descriptors can be read. Each has a number of the caller's choice.
+pub struct Poll(OwnedFd);
+
+impl Poll {
+    pub fn new() -> io::Result<Self> {
+        owned(unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) }).map(Self)
+    }
+
+    pub fn add(&self, fd: &impl AsRawFd, number: u64) -> io::Result<()> {
+        let mut event = libc::epoll_event { events: libc::EPOLLIN as u32, u64: number };
+        check(unsafe { libc::epoll_ctl(self.0.as_raw_fd(), libc::EPOLL_CTL_ADD, fd.as_raw_fd(), &mut event) }).map(drop)
+    }
+
+    /// Waits until something can be read or `deadline` has passed. The clock behind it stands still
+    /// while the phone sleeps, so waiting never wakes it up.
+    pub fn wait(&self, deadline: Option<Instant>) -> io::Result<Vec<u64>> {
+        let timeout = match deadline {
+            // Rounded up, or the last millisecond would be spent spinning.
+            Some(at) => {
+                at.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000).min(i32::MAX as u128) as i32
+            }
+            None => -1,
+        };
+        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 16];
+        match check(unsafe { libc::epoll_wait(self.0.as_raw_fd(), events.as_mut_ptr(), events.len() as i32, timeout) })
+        {
+            Ok(count) => Ok(events[..count as usize].iter().map(|event| event.u64).collect()),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Delivers `signals` through a descriptor instead of a handler.
+pub fn signal_fd(signals: &[libc::c_int]) -> io::Result<OwnedFd> {
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for &signal in signals {
+            libc::sigaddset(&mut set, signal);
+        }
+        check(libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()))?;
+        owned(libc::signalfd(-1, &set, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK))
+    }
+}
+
+/// Numbers of the signals waiting in a descriptor made by [`signal_fd`].
+pub fn signals(fd: &impl AsRawFd) -> Vec<i32> {
+    let mut found = Vec::new();
+    loop {
+        let mut info: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of_val(&info);
+        let read = unsafe { libc::read(fd.as_raw_fd(), (&raw mut info).cast(), size) };
+        if read != size as isize {
+            return found;
+        }
+        found.push(info.ssi_signo as i32);
+    }
+}
+
+/// Reads what is there without waiting. An empty answer means the other side is gone.
+pub fn read_available(fd: &impl AsRawFd, into: &mut Vec<u8>) -> io::Result<usize> {
+    let mut chunk = [0u8; 16384];
+    let mut total = 0;
+    loop {
+        let count = unsafe { libc::read(fd.as_raw_fd(), chunk.as_mut_ptr().cast(), chunk.len()) };
+        match count {
+            1.. => {
+                into.extend_from_slice(&chunk[..count as usize]);
+                total += count as usize;
+            }
+            0 => return Ok(total),
+            _ => {
+                let error = io::Error::last_os_error();
+                return match error.kind() {
+                    io::ErrorKind::Interrupted => continue,
+                    io::ErrorKind::WouldBlock if total > 0 => Ok(total),
+                    _ => Err(error),
+                };
+            }
+        }
+    }
+}
+
+pub fn set_nonblocking(fd: &impl AsRawFd) -> io::Result<()> {
+    unsafe {
+        let flags = check(libc::fcntl(fd.as_raw_fd(), libc::F_GETFL))?;
+        check(libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK)).map(drop)
+    }
+}
+
+/// Runs a helper program to its end, feeding it `input`. It is killed if it takes longer than `limit`.
+pub fn run(command: &mut Command, input: &[u8], limit: Duration) -> Result<Output> {
+    let name = command.get_program().to_string_lossy().into_owned();
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("cannot run {name}"))?;
+    // All input is small enough for the pipe, so none of this can block on a helper that hangs.
+    let sent = std::io::Write::write_all(&mut child.stdin.take().unwrap(), input);
+    let end = Instant::now() + limit;
+    while child.try_wait()?.is_none() {
+        if Instant::now() > end {
+            child.kill()?;
+            child.wait()?;
+            bail!("{name} did not finish");
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let output = child.wait_with_output()?;
+    if output.status.success() {
+        sent.with_context(|| format!("{name} did not read its input"))?;
+        return Ok(output);
+    }
+    bail!("{name} failed: {}", String::from_utf8_lossy(&output.stderr).trim())
+}

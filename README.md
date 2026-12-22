@@ -24,13 +24,22 @@ App Xray cho Android, viết mới hoàn toàn bằng Kotlin và Rust. App chạ
 
 ## Build
 
-Cần JDK 21, Android SDK 37, Go theo `go.mod` của Xray và NDK ghi trong `versions.env`.
+Cần JDK 21, Android SDK 37, Go theo `go.mod` của Xray, Rust theo `daemon/rust-toolchain.toml` và NDK ghi trong `versions.env`.
 
 ```sh
 xray/build.sh host          # Xray cho máy tính, dùng khi chạy test
 ./gradlew :core:test -PxrayBin="$PWD/xray/out/host/xray"
-xray/build.sh arm64-v8a     # Xray cho điện thoại
+xray/build.sh arm64-v8a     # Xray và daemon cho điện thoại
+daemon/build.sh arm64-v8a
 ./gradlew :app:assembleRelease
+```
+
+Test của daemon dựng một điện thoại giả bằng network namespace: có mạng di động, Wi-Fi, điểm phát sóng, luật định tuyến như của Android và một "Internet" riêng. Daemon và Xray chạy thật trong đó. Test này cần quyền root và `iptables`:
+
+```sh
+cd daemon
+cargo test --bins
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E" cargo test --test phone
 ```
 
 ## Giấy phép
