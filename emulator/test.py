@@ -9,6 +9,7 @@ gets an answer from there went through the proxy.
 
 import http.server
 import json
+import os
 import pathlib
 import re
 import shlex
@@ -27,6 +28,7 @@ HIDDEN = "http://hidden.example/"
 LINK = f"vless://{USER}@10.0.2.2:{PORT}?type=ws&path=%2Fway&encryption=none&security=none#Test%20server"
 
 PACKAGE, XRAY, RESULTS = (pathlib.Path(argument).resolve() for argument in sys.argv[1:4])
+ADB = pathlib.Path(os.environ["ANDROID_HOME"], "platform-tools", "adb")
 RESULTS.mkdir(parents=True, exist_ok=True)
 failed = []
 
@@ -34,7 +36,7 @@ failed = []
 # The phone
 
 def adb(*arguments, limit=60):
-    done = subprocess.run(["adb", *arguments], capture_output=True, timeout=limit)
+    done = subprocess.run([ADB, *arguments], capture_output=True, timeout=limit)
     return (done.stdout + done.stderr).decode(errors="replace").replace("\r\n", "\n")
 
 
@@ -95,7 +97,7 @@ def press(place):
 
 def picture(name):
     picture.count += 1
-    data = subprocess.run(["adb", "exec-out", "screencap", "-p"], capture_output=True, timeout=60).stdout
+    data = subprocess.run([ADB, "exec-out", "screencap", "-p"], capture_output=True, timeout=60).stdout
     (RESULTS / f"{picture.count:02}-{name}.png").write_bytes(data)
 
 

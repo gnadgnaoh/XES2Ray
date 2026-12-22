@@ -35,9 +35,9 @@ booted
 cd "$work"
 curl -fsSL --retry 3 -O "https://raw.githubusercontent.com/topjohnwu/Magisk/$magisk/scripts/avd_setup.sh"
 curl -fsSL --retry 3 -o magisk.apk "https://github.com/topjohnwu/Magisk/releases/download/$magisk/Magisk-$magisk.apk"
-sha256sum magisk.apk
 sha256sum --check <<'SUMS'
 b5735be0111720912f5d92f0f73661e72f88e7558eceb0b800eeb7a354078167  avd_setup.sh
+89cefac0a318afa39fb3880c45c87b036c05bc1ebf02a7a715b7f8d7c26ac6e7  magisk.apk
 SUMS
 # Programs have to be called what they are, without lib and .so.
 unzip -q magisk.apk 'assets/*.sh' 'lib/x86_64/*' lib/x86/libmagisk.so
