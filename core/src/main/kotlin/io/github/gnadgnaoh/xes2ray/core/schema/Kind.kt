@@ -100,8 +100,8 @@ sealed interface Kind {
         }
     }
 
-    /** HTTP headers, one "Name: value" per line. With [lists], every name maps to an array of values. */
-    class Headers(val lists: Boolean = false, val hostAllowed: Boolean = false) : Kind {
+    /** HTTP headers and the like, one "Name: value" per line. With [lists], every name maps to an array of values. */
+    class Headers(val lists: Boolean = false, val hostAllowed: Boolean = false, val check: Check = { null }) : Kind {
         override fun show(value: JsonElement) = (value as? JsonObject).orEmpty().entries.joinToString("\n") { (name, content) ->
             strings(content).joinToString("\n") { "$name: $it" }
         }
@@ -114,6 +114,7 @@ sealed interface Kind {
                 }
                 name to it.substringAfter(':').trim()
             }
+            pairs.firstNotNullOfOrNull { check(it.second) }?.let { return Parsed.Bad(it) }
             if (!hostAllowed && pairs.any { (name, _) -> name.equals("host", ignoreCase = true) }) {
                 return Parsed.Bad(Text("Put the host in its own field", "Hãy điền host vào ô Host riêng"))
             }

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Servers contain keys, so they only go to the cloud if nobody there can read them. -->
+<data-extraction-rules>
+    <cloud-backup disableIfNoEncryptionCapabilities="true">
+        <include
+            domain="file"
+            path="library.json" />
+    </cloud-backup>
+    <device-transfer>
+        <include
+            domain="file"
+            path="library.json" />
+    </device-transfer>
+</data-extraction-rules>

@@ -1,0 +1,323 @@
+package io.github.gnadgnaoh.xes2ray.ui
+
+import android.Manifest
+import android.os.Build
+import android.os.SystemClock
+import android.text.format.DateUtils
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
+import androidx.annotation.DrawableRes
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateIntAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CenterAlignedTopAppBar
+import androidx.compose.material3.CircularWavyProgressIndicator
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.gnadgnaoh.xes2ray.Model
+import io.github.gnadgnaoh.xes2ray.R
+import io.github.gnadgnaoh.xes2ray.core.check.Check
+import io.github.gnadgnaoh.xes2ray.core.daemon.Status
+import io.github.gnadgnaoh.xes2ray.core.daemon.Traffic
+import io.github.gnadgnaoh.xes2ray.core.model.Library
+import io.github.gnadgnaoh.xes2ray.core.model.Mode
+import io.github.gnadgnaoh.xes2ray.core.schema.summaryOf
+import io.github.gnadgnaoh.xes2ray.proxy.ProxyState
+import io.github.gnadgnaoh.xes2ray.proxy.Root
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.runningFold
+
+@Composable
+fun Home(model: Model, library: Library, go: (Place) -> Unit, showServers: () -> Unit) {
+    val state by model.proxy.state.collectAsStateWithLifecycle()
+    // Without it nobody hears when the proxy has failed. Android asks only until it got an answer.
+    val notifications = rememberLauncherForActivityResult(RequestPermission()) {}
+    fun switch(on: Boolean) {
+        val server = library.server ?: return showServers()
+        model.proxy.switch(on)
+        if (!on) return
+        if (server.id !in library.checks) model.checks.start(listOf(server.id))
+        if (Build.VERSION.SDK_INT >= 33) notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+    Scaffold(
+        topBar = {
+            CenterAlignedTopAppBar(
+                { Text("XES2Ray") },
+                actions = { IconButton({ go(Place.Log) }) { Icon(R.drawable.ic_log, t("Log", "Nhật ký")) } },
+                colors = barColors,
+            )
+        },
+        containerColor = pageColor,
+    ) { padding ->
+        Contents(padding) {
+            Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), Arrangement.spacedBy(20.dp), Alignment.CenterHorizontally) {
+                val on = state.wanted ?: if (state.status == null) library.on else state.isOn
+                PowerButton(state, on) { switch(!on) }
+                Headline(state, on, library.settings.mode)
+            }
+            Problems(model, state) { go(Place.Log) }
+            ServerCard(model, library, showServers)
+            TrafficCard(model, state)
+        }
+    }
+}
+
+@Composable
+private fun PowerButton(state: ProxyState, on: Boolean, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val (background, foreground) = when {
+        !on -> colors.surfaceContainerHighest to colors.onSurfaceVariant
+        state.status?.state == Status.State.Down -> colors.errorContainer to colors.onErrorContainer
+        state.status?.state == Status.State.Paused -> colors.secondaryContainer to colors.onSecondaryContainer
+        else -> colors.primary to colors.onPrimary
+    }
+    val container by animateColorAsState(background)
+    val content by animateColorAsState(foreground)
+    val corner by animateIntAsState(if (on) 34 else 50)
+    val touch = LocalHapticFeedback.current
+    val now = if (on) t("On", "Đang bật") else t("Off", "Đã tắt")
+    Box(contentAlignment = Alignment.Center) {
+        Surface(
+            {
+                touch.performHapticFeedback(if (on) HapticFeedbackType.ToggleOff else HapticFeedbackType.ToggleOn)
+                onClick()
+            },
+            Modifier.size(152.dp).semantics {
+                role = Role.Switch
+                contentDescription = "Proxy"
+                stateDescription = now
+            },
+            shape = RoundedCornerShape(corner), color = container, contentColor = content,
+        ) { Box(contentAlignment = Alignment.Center) { Icon(R.drawable.ic_power, modifier = Modifier.size(64.dp)) } }
+        AnimatedVisibility(state.wanted != null, enter = fadeIn(), exit = fadeOut()) { CircularWavyProgressIndicator(Modifier.size(192.dp)) }
+    }
+}
+
+@Composable
+private fun Headline(state: ProxyState, on: Boolean, mode: Mode) = Column(horizontalAlignment = Alignment.CenterHorizontally) {
+    val status = state.status
+    val title = when {
+        state.wanted != null && state.root == Root.Asking -> t("Waiting for root access…", "Đang chờ quyền root…")
+        state.wanted == true -> t("Switching on…", "Đang bật…")
+        state.wanted == false -> t("Switching off…", "Đang tắt…")
+        !on -> t("Off", "Đã tắt")
+        status?.state == Status.State.Paused -> t("Paused on this network", "Tạm nghỉ ở mạng này")
+        status?.state == Status.State.Down -> t("Not working", "Đang gặp sự cố")
+        else -> t("On", "Đang hoạt động")
+    }
+    Text(title, style = MaterialTheme.typography.headlineSmallEmphasized)
+    if (on && status != null) {
+        val network = when (status.kind) {
+            Status.Kind.Wifi -> "Wi-Fi"
+            Status.Kind.Mobile -> t("Mobile data", "Mạng di động")
+            Status.Kind.Wired -> t("Cable", "Mạng dây")
+            Status.Kind.Vpn -> "VPN"
+            null -> t("No network", "Không có mạng")
+        }
+        val now by ticks.collectAsStateWithLifecycle(SystemClock.elapsedRealtime())
+        val time = status.since?.let { DateUtils.formatElapsedTime((now - it).coerceAtLeast(0) / 1000) }
+        Text(
+            listOfNotNull(nameOf(mode), network, time).joinToString(" · "),
+            color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyLarge,
+        )
+    }
+}
+
+fun nameOf(mode: Mode): String = when (mode) {
+    Mode.Tproxy -> "TPROXY"
+    Mode.Bpf2socks -> "BPF2SOCKS"
+}
+
+private val ticks = flow {
+    while (true) {
+        emit(SystemClock.elapsedRealtime())
+        delay(1000)
+    }
+}
+
+@Composable
+private fun Problems(model: Model, state: ProxyState, showLog: () -> Unit) {
+    val problem = state.problem
+    val status = state.status
+    when {
+        state.wanted != null -> {}
+        state.root == Root.Missing || state.root == Root.Denied -> ProblemCard(
+            t("The app is not allowed to use root", "App chưa được cấp quyền root"),
+            if (state.root == Root.Denied) {
+                t("Allow XES2Ray in your root manager, then switch it on again.", "Hãy cho phép XES2Ray trong app quản lý root, rồi bật lại.")
+            } else {
+                t(
+                    "In KernelSU or APatch, open the manager and allow XES2Ray first. With Magisk it asks by itself.",
+                    "Với KernelSU hoặc APatch, hãy mở app quản lý và cấp quyền cho XES2Ray trước. Magisk thì sẽ tự hỏi.",
+                )
+            },
+            problem,
+            close = model.proxy::forget,
+        )
+        problem != null -> ProblemCard(
+            if (state.isOn) t("The change was not applied", "Thay đổi chưa được áp dụng") else t("It could not be switched on", "Không bật được"),
+            if (state.isOn) t("The proxy goes on as before.", "Proxy vẫn chạy như trước.") else null,
+            problem, showLog, model.proxy::forget,
+        )
+        status?.problem != null -> ProblemCard(
+            t("The proxy has stopped", "Proxy đã dừng"), t("It is tried again from time to time.", "App vẫn đang thử lại theo từng đợt."),
+            status.problem, showLog,
+        )
+    }
+    if (state.isOn && status?.withoutIpv6 != null) {
+        ProblemCard(
+            t("IPv6 is off", "IPv6 đang tắt"),
+            t("This phone cannot lead IPv6 through the proxy, so apps only get IPv4.", "Máy này không dẫn được IPv6 qua proxy, nên app chỉ dùng IPv4."),
+            status.withoutIpv6, serious = false,
+        )
+    }
+}
+
+/** [details] are in the words of the programs. */
+@Composable
+private fun ProblemCard(
+    title: String,
+    text: String?,
+    details: String?,
+    showLog: (() -> Unit)? = null,
+    close: (() -> Unit)? = null,
+    serious: Boolean = true,
+) {
+    val colors = MaterialTheme.colorScheme
+    Card(
+        shape = MaterialTheme.shapes.largeIncreased,
+        colors = if (serious) CardDefaults.cardColors(colors.errorContainer, colors.onErrorContainer) else CardDefaults.cardColors(cardColor),
+    ) {
+        Row(Modifier.padding(16.dp), Arrangement.spacedBy(16.dp)) {
+            Icon(if (serious) R.drawable.ic_error else R.drawable.ic_info)
+            Column(Modifier.weight(1f), Arrangement.spacedBy(4.dp)) {
+                Text(title, style = MaterialTheme.typography.titleMedium)
+                if (text != null) Text(text, style = MaterialTheme.typography.bodyMedium)
+                if (!details.isNullOrBlank()) Details(details)
+                if (showLog != null) FilledTonalButton(showLog, Modifier.padding(top = 8.dp)) { Text(t("Open the log", "Mở nhật ký")) }
+            }
+            if (close != null) IconButton(close, Modifier.size(24.dp)) { Icon(R.drawable.ic_close, t("Close", "Đóng")) }
+        }
+    }
+}
+
+@Composable
+private fun ServerCard(model: Model, library: Library, showServers: () -> Unit) {
+    val server = library.server
+    val running by model.checks.running.collectAsStateWithLifecycle()
+    if (server == null) {
+        Card(shape = MaterialTheme.shapes.largeIncreased, colors = CardDefaults.cardColors(cardColor)) {
+            Column(Modifier.fillMaxWidth().padding(24.dp), Arrangement.spacedBy(8.dp), Alignment.CenterHorizontally) {
+                Text(t("There is no server yet", "Chưa có máy chủ nào"), style = MaterialTheme.typography.titleMedium)
+                Text(
+                    t("Add a vless:// link, a QR code or a subscription.", "Hãy thêm link vless://, mã QR hoặc gói đăng ký."),
+                    textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium,
+                )
+                Button(showServers, Modifier.padding(top = 8.dp)) { Text(t("Add a server", "Thêm máy chủ")) }
+            }
+        }
+        return
+    }
+    val check = library.checks[server.id]
+    Group {
+        ListItem(
+            showServers,
+            leadingContent = { Icon(R.drawable.ic_servers) },
+            supportingContent = { Text(listOfNotNull(summaryOf(server.outbound), check?.country?.let { country(it) }).joinToString("\n")) },
+            trailingContent = { CheckButton(check, server.id in running) { model.checks.start(listOf(server.id)) } },
+            colors = entryColors,
+        ) { Text(server.name, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+        if (check?.problem != null) {
+            ListItem(
+                leadingContent = { Icon(R.drawable.ic_warning) },
+                supportingContent = check.details?.let { { Details(it) } },
+                colors = entryColors,
+            ) { Text(check.problem!!.here) }
+        }
+    }
+}
+
+/** Shows the result of the last [check]. A tap makes a new one. */
+@Composable
+fun CheckButton(check: Check?, running: Boolean, onClick: () -> Unit) = FilledTonalButton(onClick, enabled = !running) {
+    when {
+        running -> CircularWavyProgressIndicator(Modifier.size(24.dp))
+        check?.delay != null -> Text("${check.delay} ms")
+        check?.problem != null -> Text(t("Failed", "Lỗi"), color = MaterialTheme.colorScheme.error)
+        else -> Text(t("Test", "Thử"))
+    }
+}
+
+/** Bytes, and bytes per second. */
+private class Rates(val total: Traffic, val up: Long = 0, val down: Long = 0, val at: Long = SystemClock.elapsedRealtime())
+
+private fun rates(traffic: Flow<Traffic>): Flow<Rates?> = traffic.runningFold(null as Rates?) { last, now ->
+    if (last == null) return@runningFold Rates(now)
+    val time = (SystemClock.elapsedRealtime() - last.at).coerceAtLeast(1)
+    // After a crash it starts again from 0.
+    fun rate(before: Long, after: Long) = (after - before).coerceAtLeast(0) * 1000 / time
+    Rates(now, rate(last.total.up, now.up), rate(last.total.down, now.down))
+}
+
+@Composable
+private fun TrafficCard(model: Model, state: ProxyState) {
+    val rates by remember(state.isOn) { if (state.isOn) rates(model.proxy.traffic) else flowOf(null) }.collectAsStateWithLifecycle(null)
+    val now = rates ?: return
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Amount(R.drawable.ic_down, t("Download", "Tải xuống"), now.down, now.total.down, Modifier.weight(1f))
+        Amount(R.drawable.ic_up, t("Upload", "Tải lên"), now.up, now.total.up, Modifier.weight(1f))
+    }
+}
+
+@Composable
+private fun Amount(@DrawableRes icon: Int, name: String, rate: Long, total: Long, modifier: Modifier) =
+    Surface(modifier, MaterialTheme.shapes.largeIncreased, cardColor) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), Arrangement.spacedBy(2.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(icon, modifier = Modifier.size(20.dp))
+                Text(name, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelLarge)
+            }
+            Text("${bytes(rate)}/s", style = MaterialTheme.typography.titleLargeEmphasized)
+            Text(bytes(total), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+        }
+    }

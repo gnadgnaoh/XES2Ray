@@ -73,7 +73,7 @@ private fun outboundsIn(value: JsonElement): List<JsonObject> = when (value) {
     else -> emptyList()
 }
 
-private fun decodeBase64(text: String): String? {
+internal fun decodeBase64(text: String): String? {
     val compact = text.filterNot(Char::isWhitespace).trimEnd('=').replace('-', '+').replace('_', '/')
     return try {
         Base64.getDecoder().decode(compact).decodeToString()

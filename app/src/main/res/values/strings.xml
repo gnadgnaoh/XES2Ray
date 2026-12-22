@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Only what Android itself has to show. All other texts are next to where they are used. -->
+<resources>
+    <string name="app" translatable="false">XES2Ray</string>
+    <string name="add_server">Add to XES2Ray</string>
+</resources>

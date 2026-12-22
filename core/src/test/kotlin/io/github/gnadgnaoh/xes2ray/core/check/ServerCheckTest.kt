@@ -18,6 +18,7 @@ import java.net.StandardProtocolFamily
 import java.net.UnixDomainSocketAddress
 import java.nio.channels.Channels
 import java.nio.channels.SocketChannel
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.concurrent.schedule
 import kotlinx.serialization.json.JsonObject
 import org.junit.After
@@ -82,11 +83,11 @@ class ServerCheckTest {
         Server(id, id, VlessLink.read("vless://$user@127.0.0.1:$port?$query").outbound, via = via)
 
     private fun check(servers: List<Server>, tested: List<Server> = servers): Map<String, Check> {
-        val door = File(directory, "door").path
-        val check = ServerCheck { limit -> connect(door, limit) }
-        processes += Xray.program.run(XrayConfig(Settings(), servers, ipv6 = true).forChecks(tested, door), check::hear)
-        eventually { connect(door, 1000).close() }
-        return tested.parallelStream().map { it.id to check.of(it) }.toList().toMap()
+        val results = ConcurrentHashMap<String, Check>()
+        ServerChecks(Xray.program, ::connect).run(tested, XrayConfig(Settings(), servers, ipv6 = true), File(directory, "door")) { server, check ->
+            results[server.id] = check
+        }
+        return results
     }
 
     private fun connect(door: String, limit: Int): Line {
@@ -137,11 +138,14 @@ class ServerCheckTest {
                 server("user", ports[0], "type=tcp", user = "99999999-0000-4000-8000-000000000000"),
                 server("path", ports[1], "type=ws&path=%2Fwrong"),
                 server("tls", ports[0], "type=tcp&security=tls&sni=a.example.com"),
+                // With this one, Xray does not even start.
+                server("nonsense", ports[0], "type=tcp&encryption=nonsense"),
             ),
         )
         assertTrue(checks.values.all { it.delay == null })
         val problems = mapOf(
             "port" to "Nothing listens there", "name" to "was not found", "user" to "user ID", "path" to "error 404", "tls" to "connection breaks",
+            "nonsense" to "does not accept",
         )
         for ((name, words) in problems) {
             val problem = checks.getValue(name).problem?.en.orEmpty()

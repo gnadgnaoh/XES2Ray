@@ -12,6 +12,7 @@ object Checks {
     private val uuidForm = Regex("[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}")
     private val bandwidth = Regex("(\\d+(?:\\.\\d+)?)\\s*(b|bps|k|kb|kbps|m|mb|mbps|g|gb|gbps|t|tb|tbps)?", RegexOption.IGNORE_CASE)
     private val turnForm = Regex("(?:turn:(?://)?)?(\\[[^\\[\\]]+]|[^:/@?\\[\\]]+)(?::(\\d+))?(?:\\?transport=udp)?", RegexOption.IGNORE_CASE)
+    private val dnsForm = Regex("(?:udp|tcp|https|h2c)://(\\[[^\\[\\]/]+]|[^:/@?#\\[\\]]+)(?::(\\d+))?(?:/\\S*)?")
     private val minecraftForm = Regex("(?!minecraft:|\\.\\.:)[a-z0-9_.-]+:[a-z0-9/._-]+")
 
     val host: Check = {
@@ -81,6 +82,37 @@ object Checks {
             ends.size in 1..2 && ends.all { it in 1..65535 } && ends.first() <= ends.last()
         }
         if (good) null else Text("Write ports such as 443,20000-30000", "Ghi cổng dạng 443,20000-30000")
+    }
+
+    /** A name together with everything below it, or one of Xray's other notations. */
+    val domainRule: Check = check@{
+        val rest = it.substringAfter(':')
+        val good = when (it.substringBefore(':', "")) {
+            "" -> hostName.matches(it.removePrefix("*."))
+            "domain", "full" -> hostName.matches(rest)
+            "keyword" -> rest.isNotEmpty()
+            "regexp" -> rest.isNotEmpty() && runCatching { Regex(rest) }.isSuccess
+            "geosite" -> return@check noGeoFiles
+            else -> false
+        }
+        if (good) null else Text("$it is not a domain, nor domain:, full:, keyword: or regexp:", "$it không phải tên miền, cũng không phải domain:, full:, keyword: hay regexp:")
+    }
+
+    val addressRule: Check = {
+        when {
+            it.startsWith("geoip:") -> noGeoFiles
+            isIpRange(it) -> null
+            else -> Text("$it is not an IP address or range", "$it không phải địa chỉ hay dải IP")
+        }
+    }
+
+    val dnsServer: Check = {
+        val url = dnsForm.matchEntire(it)?.groupValues
+        if (isIp(it) || (url != null && host(url[1].removeSurrounding("[", "]")) == null && ports(url[2].ifEmpty { "53" }) == null)) {
+            null
+        } else {
+            Text("Must be like 1.1.1.1, tcp://1.1.1.1 or https://1.1.1.1/dns-query", "Phải có dạng 1.1.1.1, tcp://1.1.1.1 hoặc https://1.1.1.1/dns-query")
+        }
     }
 
     val webAddress: Check = {
@@ -165,6 +197,8 @@ object Checks {
             parts[1] in setOf("native", "xorpub", "random") && parts[2] in setOf("1rtt", "0rtt") &&
             parts.drop(3).filter { it.length >= 20 }.let { keys -> keys.isNotEmpty() && keys.all { decodedSize(it) in setOf(32, 1184) } }
     }
+
+    private val noGeoFiles = Text("The app has no geosite and geoip files yet", "App chưa có bộ dữ liệu geosite và geoip")
 
     private val badEncryption = Text(
         "Must be none, or the encryption string printed by xray vlessenc",

@@ -1,0 +1,159 @@
+package io.github.gnadgnaoh.xes2ray.proxy
+
+import io.github.gnadgnaoh.xes2ray.core.link.VlessLink
+import io.github.gnadgnaoh.xes2ray.core.model.Library
+import io.github.gnadgnaoh.xes2ray.data.Store
+import java.io.File
+import java.util.concurrent.Executors
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ProxyTest {
+    private val directory = kotlin.io.path.createTempDirectory("proxy").toFile()
+    private val main = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+    private val scope = CoroutineScope(SupervisorJob() + main)
+    private val store = Store(File(directory, "library.json"), scope)
+    private val daemon = FakeDaemon()
+    private val proxy = Proxy(store, scope, calm = 40, linger = 100, call = daemon::call)
+
+    @After
+    fun stop() {
+        scope.cancel()
+        main.close()
+        directory.deleteRecursively()
+    }
+
+    private fun test(action: suspend () -> Unit) = runBlocking {
+        withTimeout(10_000) {
+            store.loaded()
+            withContext(main) {
+                store.change { it.plus(listOf("a", "b").map { name -> VlessLink.read("vless://$ID@$name.example.com:443?security=tls#$name") }) }
+                action()
+            }
+        }
+    }
+
+    private suspend fun until(holds: (ProxyState) -> Boolean) = proxy.state.first(holds)
+
+    private suspend fun switchOn() {
+        proxy.enter()
+        proxy.switch(true)
+        until { it.isOn && it.wanted == null }
+    }
+
+    @Test
+    fun `nobody is asked for root before the user wants the proxy`() = test {
+        proxy.enter()
+        delay(100)
+        assertEquals(0, daemon.calls)
+        proxy.switch(true)
+        until { it.root == Root.Asking && it.wanted == true }
+        until { it.isOn && it.wanted == null }
+        assertEquals("a", proxy.state.value.status?.name)
+        assertTrue(store.loaded().rooted && store.loaded().on)
+        proxy.switch(false)
+        until { !it.isOn && it.wanted == null }
+        assertFalse(store.loaded().on)
+        assertEquals(listOf("start", "stop"), daemon.asked)
+    }
+
+    @Test
+    fun `changes reach the daemon once`() = test {
+        switchOn()
+        store.change { it.copy(selected = it.servers.last().id) }
+        until { it.status?.name == "b" }
+        // This says nothing about how it should work.
+        store.change { it.copy(checks = emptyMap(), servers = it.servers.map { server -> server.copy(note = "x") }) }
+        delay(150)
+        assertEquals(listOf("start", "start"), daemon.asked)
+        store.change { Library(rooted = true) }
+        until { !it.isOn }
+    }
+
+    @Test
+    fun `the last plan goes on if the daemon refuses another one`() = test {
+        switchOn()
+        daemon.refuses = "b"
+        store.change { it.copy(selected = it.servers.last().id) }
+        assertEquals("no b", until { it.problem != null }.problem)
+        assertEquals("a", proxy.state.value.status?.name)
+        delay(150)
+        assertEquals(listOf("start", "start"), daemon.asked)
+        store.change { it.copy(selected = it.servers.first().id) }
+        until { it.problem == null }
+        assertEquals(2, daemon.asked.size)
+    }
+
+    @Test
+    fun `it tells why there is no root`() = test {
+        daemon.failure = "none"
+        proxy.switch(true)
+        until { it.root == Root.Missing && it.wanted == null }
+        daemon.failure = "denied"
+        proxy.switch(true)
+        assertEquals("Permission denied", until { it.root == Root.Denied && it.wanted == null }.problem)
+        daemon.failure = "failure"
+        proxy.switch(true)
+        assertEquals("cannot start", until { it.root == Root.Granted && it.wanted == null }.problem)
+        assertFalse(store.loaded().rooted)
+        daemon.failure = null
+        proxy.switch(true)
+        assertNull(until { it.isOn && it.wanted == null }.problem)
+    }
+
+    @Test
+    fun `the conversation ends when nobody looks`() = test {
+        switchOn()
+        proxy.leave()
+        delay(30)
+        proxy.enter()
+        delay(150)
+        assertEquals(1, daemon.open)
+        proxy.leave()
+        while (daemon.open > 0) delay(10)
+        proxy.enter()
+        while (daemon.open == 0) delay(10)
+        assertEquals(listOf("start"), daemon.asked)
+        assertEquals(2, daemon.calls)
+    }
+
+    @Test
+    fun `it calls again if the daemon goes away`() = test {
+        switchOn()
+        delay(150)
+        daemon.hangUp()
+        while (daemon.calls < 2) delay(10)
+        until { it.isOn }
+        // But not without end.
+        daemon.hangUp()
+        delay(200)
+        assertEquals(2, daemon.calls)
+    }
+
+    @Test
+    fun `traffic and log are followed`() = test {
+        switchOn()
+        assertEquals(5L, proxy.traffic.first().down)
+        assertEquals(listOf("old\n", "new\n"), proxy.log.take(2).toList())
+        while (daemon.asked.count { it == "log" } < 2) delay(10)
+    }
+
+    private companion object {
+        const val ID = "00000000-0000-4000-8000-000000000001"
+    }
+}

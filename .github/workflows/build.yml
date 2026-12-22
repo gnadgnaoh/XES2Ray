@@ -139,6 +139,61 @@ jobs:
           path: daemon/out
           if-no-files-found: error
 
+  app:
+    name: App
+    needs: [xray, bpf2socks, daemon]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v6
+      - run: ./gradlew :app:testDebugUnitTest
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: app-test-report-${{ env.VERSION }}
+          path: |
+            app/build/screens
+            app/build/reports/tests/testDebugUnitTest
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: xray-*-${{ env.VERSION }}
+          path: xray/out
+      - run: for made in xray/out/*; do abi=${made#*/xray-}; mv "$made" "xray/out/${abi%-"$VERSION"}"; done
+      - uses: actions/download-artifact@v8
+        with:
+          name: bpf2socks-${{ env.VERSION }}
+          path: bpf2socks/out
+      - uses: actions/download-artifact@v8
+        with:
+          name: daemon-${{ env.VERSION }}
+          path: daemon/out
+      - name: Signing key
+        env:
+          KEY: ${{ secrets.SIGNING_KEY }}
+        if: env.KEY != ''
+        run: |
+          base64 -d <<< "$KEY" > "$RUNNER_TEMP/key.p12"
+          echo "SIGNING_KEY=$RUNNER_TEMP/key.p12" >> "$GITHUB_ENV"
+      - run: ./gradlew :app:lintRelease :app:assembleRelease
+        env:
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+      - name: Everything is in it
+        run: |
+          cd app/build/outputs/apk/release
+          test "$(unzip -l app-universal-release.apk | grep -c 'lib/.*/lib\(xray\|xes2rayd\|bpf2socks\)\.so')" = 12
+          for apk in *.apk; do "$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)/zipalign" -c -P 16 4 "$apk"; done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: apk-${{ env.VERSION }}
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+
   fields:
     name: Server editor is up to date
     runs-on: ubuntu-24.04

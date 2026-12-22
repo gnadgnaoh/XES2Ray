@@ -2,26 +2,17 @@ package io.github.gnadgnaoh.xes2ray.core.check
 
 import io.github.gnadgnaoh.xes2ray.core.config.XrayConfig
 import io.github.gnadgnaoh.xes2ray.core.model.Server
-import java.io.Closeable
 import java.io.IOException
-import java.io.InputStream
-import java.io.OutputStream
 import java.util.Base64
 import java.util.concurrent.Future
 import java.util.concurrent.FutureTask
 import kotlin.concurrent.thread
 
-/** A connection to Xray. */
-interface Line : Closeable {
-    val input: InputStream
-    val output: OutputStream
-}
-
 /**
  * Tries servers through an Xray that runs with [XrayConfig.forChecks]. [connect] gets the time in
  * milliseconds after which waiting for an answer has to end with an [IOException].
  */
-class ServerCheck(private val connect: (limit: Int) -> Line) {
+internal class ServerCheck(private val connect: (limit: Int) -> Line) {
     private val reasons = Reasons()
 
     /** Has to get what Xray prints. */

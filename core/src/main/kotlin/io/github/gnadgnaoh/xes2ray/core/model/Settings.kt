@@ -70,9 +70,9 @@ data class Rule(
     val to: Route,
     val name: String = "",
     val enabled: Boolean = true,
-    /** Xray domain rules: `domain:`, `full:`, `regexp:`, `keyword:`, `geosite:`. */
+    /** Names, each with everything below it, or Xray's `full:`, `keyword:` and `regexp:`. */
     val domains: List<String> = emptyList(),
-    /** Addresses, ranges or `geoip:`. */
+    /** Addresses and ranges. */
     val ips: List<String> = emptyList(),
     val ports: String = "",
     /** `tcp`, `udp`, or empty for both. */

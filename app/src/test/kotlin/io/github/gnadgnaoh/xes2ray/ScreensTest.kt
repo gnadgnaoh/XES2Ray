@@ -1,0 +1,259 @@
+package io.github.gnadgnaoh.xes2ray
+
+import android.Manifest
+import android.app.Application
+import android.content.ComponentName
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
+import android.os.Looper
+import android.os.SystemClock
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextReplacement
+import androidx.test.core.app.ApplicationProvider
+import com.github.takahirom.roborazzi.ExperimentalRoborazziApi
+import com.github.takahirom.roborazzi.captureScreenRoboImage
+import io.github.gnadgnaoh.xes2ray.core.Text
+import io.github.gnadgnaoh.xes2ray.core.check.Check
+import io.github.gnadgnaoh.xes2ray.core.check.XrayProgram
+import io.github.gnadgnaoh.xes2ray.core.daemon.Status
+import io.github.gnadgnaoh.xes2ray.core.daemon.Traffic
+import io.github.gnadgnaoh.xes2ray.core.link.VlessLink
+import io.github.gnadgnaoh.xes2ray.core.model.Library
+import io.github.gnadgnaoh.xes2ray.core.model.Route
+import io.github.gnadgnaoh.xes2ray.core.model.Rule
+import io.github.gnadgnaoh.xes2ray.core.model.Server
+import io.github.gnadgnaoh.xes2ray.core.model.Settings
+import io.github.gnadgnaoh.xes2ray.core.model.Subscription
+import io.github.gnadgnaoh.xes2ray.proxy.FakeDaemon
+import io.github.gnadgnaoh.xes2ray.ui.Screens
+import io.github.gnadgnaoh.xes2ray.ui.Theme
+import java.io.File
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+
+/** Draws the screens on this computer. The pictures are in `app/build/screens`. */
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [37], qualifiers = "vi-w411dp-h891dp-xhdpi", application = Application::class)
+class ScreensTest {
+    @get:org.junit.Rule val compose = createComposeRule()
+
+    private val directory = kotlin.io.path.createTempDirectory("screens").toFile()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val daemon = FakeDaemon()
+    private val model = Model(directory, directory, XrayProgram(File("/nothing")), scope) { daemon.call() }
+
+    @After
+    fun stop() {
+        scope.cancel()
+        directory.deleteRecursively()
+    }
+
+    private fun show(change: (Library) -> Library = { it }) {
+        compose.setContent { Theme { Screens(model) } }
+        until { model.store.library.value != null }
+        compose.runOnUiThread { model.store.change(change) }
+    }
+
+    private fun until(holds: () -> Boolean) = compose.waitUntil(5000) {
+        shadowOf(Looper.getMainLooper()).idle()
+        holds()
+    }
+
+    @OptIn(ExperimentalRoborazziApi::class)
+    private fun picture(name: String) {
+        compose.waitForIdle()
+        captureScreenRoboImage("build/screens/$name.png")
+    }
+
+    private fun Library.withServers(): Library {
+        val links = listOf(
+            "vless://$ID@a.example.com:443?type=xhttp&security=reality&pbk=x&sni=b.example.com&flow=xtls-rprx-vision#Singapore 1",
+            "vless://$ID@b.example.com:443?type=ws&security=tls#Hà Nội",
+        )
+        return plus(links.map(VlessLink::read)).let { it.copy(checks = mapOf(it.servers[0].id to Check(1, opening = 320, delay = 45, country = "SG", ipv6 = true))) }
+    }
+
+    @Test
+    fun `home without a server`() {
+        show()
+        picture("home-empty")
+    }
+
+    @Test
+    fun `home while it is on`() {
+        daemon.example = Status(Status.State.On, since = SystemClock.elapsedRealtime() - 4_523_000, device = "wlan0", kind = Status.Kind.Wifi)
+        daemon.traffic = Traffic(23_456_789, 345_678_901)
+        show { it.withServers() }
+        picture("home-off")
+        compose.runOnUiThread {
+            model.proxy.enter()
+            model.proxy.switch(true)
+        }
+        until { model.proxy.state.value.run { isOn && wanted == null } }
+        daemon.traffic = Traffic(23_556_789, 347_678_901)
+        compose.mainClock.advanceTimeBy(1500)
+        picture("home-on")
+    }
+
+    @Test
+    fun `list of servers`() {
+        show { library ->
+            val subscription = Subscription("s", "Example", "https://example.com/s", System.currentTimeMillis() - 7_300_000, 12_000_000_000, 100_000_000_000, 1798000000000)
+            val more = List(6) { VlessLink.read("vless://$ID@c$it.example.com:443?type=grpc&security=tls#Tokyo $it") }
+            library.withServers().plus(subscription, more).let {
+                val bad = Check(1, problem = Text("Nothing listens there", "Ở địa chỉ và cổng đó không có gì trả lời"))
+                it.copy(checks = it.checks + (it.servers[1].id to bad) + (it.servers[3].id to Check(1, opening = 900, delay = 412, country = "JP")))
+            }
+        }
+        compose.onNodeWithText("Máy chủ").performClick()
+        picture("servers")
+        compose.onNodeWithContentDescription("Thêm máy chủ").performClick()
+        picture("servers-add")
+    }
+
+    private fun edit(link: String): Server {
+        lateinit var server: Server
+        show { library -> library.plus(listOf(VlessLink.read(link))).also { server = it.servers.last() } }
+        compose.onNodeWithText("Máy chủ").performClick()
+        compose.onNodeWithContentDescription("Tùy chọn của ${server.name}").performClick()
+        compose.onNodeWithText("Sửa").performClick()
+        compose.waitForIdle()
+        return server
+    }
+
+    @Test
+    fun editor() {
+        edit("vless://$ID@a.example.com:443?type=xhttp&security=reality&pbk=x&sni=b.example.com&flow=xtls-rprx-vision#Singapore 1")
+        picture("editor")
+        compose.onNodeWithContentDescription("Sửa dạng JSON").performClick()
+        picture("editor-json")
+    }
+
+    private fun open(vararg names: String) {
+        for (name in names) {
+            val hidden = compose.onAllNodes(hasText(name) and hasAnyAncestor(hasScrollAction())).fetchSemanticsNodes().isNotEmpty()
+            compose.onNodeWithText(name).apply { if (hidden) performScrollTo() }.performClick()
+            compose.waitForIdle()
+        }
+    }
+
+    @Test
+    fun settings() {
+        show { it.withServers().copy(settings = Settings(hotspot = true, apps = setOf("a", "b"), rules = listOf(Rule(Route.Direct, domains = listOf("vn"))))) }
+        open("Cài đặt")
+        picture("settings")
+        open("Khi proxy bị lỗi")
+        picture("settings-choice")
+    }
+
+    @Test
+    fun apps() {
+        val phone = ApplicationProvider.getApplicationContext<Application>().packageManager
+        fun install(name: String, label: String, uid: Int, flags: Int = 0, icon: Boolean = true) {
+            val info = PackageInfo().apply {
+                packageName = name
+                requestedPermissions = arrayOf(Manifest.permission.INTERNET)
+                applicationInfo = ApplicationInfo().also {
+                    it.packageName = name
+                    it.nonLocalizedLabel = label
+                    it.uid = uid
+                    it.flags = flags
+                }
+            }
+            shadowOf(phone).installPackage(info)
+            if (!icon) return
+            val main = ComponentName(name, "$name.Main")
+            shadowOf(phone).addActivityIfNotPresent(main)
+            shadowOf(phone).addIntentFilterForActivity(main, IntentFilter(Intent.ACTION_MAIN).apply { addCategory(Intent.CATEGORY_LAUNCHER) })
+        }
+        install("com.example.bank", "Ngân hàng", 10101)
+        install("com.example.chat", "Ấm chat", 10102)
+        install("com.example.chat.plugin", "Phần thêm", 10102, icon = false)
+        install("com.example.maps", "Bản đồ", 10103, ApplicationInfo.FLAG_SYSTEM)
+        install("com.example.modem", "Modem", 1001, ApplicationInfo.FLAG_SYSTEM, icon = false)
+        show { it.copy(settings = Settings(apps = setOf("com.example.maps"))) }
+        open("Cài đặt", "Ứng dụng")
+        until { compose.onAllNodesWithText("Bản đồ").fetchSemanticsNodes().isNotEmpty() }
+        assertEquals(0, compose.onAllNodesWithText("Modem").fetchSemanticsNodes().size)
+        compose.onNodeWithText("Ấm chat").performClick()
+        picture("apps")
+        assertEquals(setOf("com.example.maps", "com.example.chat", "com.example.chat.plugin"), model.store.library.value!!.settings.apps)
+    }
+
+    @Test
+    fun rules() {
+        show { library ->
+            val rules = listOf(
+                Rule(Route.Direct, "Trang Việt Nam", domains = listOf("vn")), Rule(Route.Block, enabled = false, domains = listOf("ads.example.com", "keyword:tracker")),
+                Rule(Route.Proxy, ports = "443", network = "udp"),
+            )
+            library.copy(settings = Settings(rules = rules))
+        }
+        open("Cài đặt", "Quy tắc")
+        picture("rules")
+        open("cổng 443, UDP")
+        picture("rule")
+        compose.onNodeWithText("Cổng").performTextReplacement("443-80")
+        open("Lưu")
+        picture("rule-wrong")
+        assertEquals("443", model.store.library.value!!.settings.rules[2].ports)
+        compose.onNodeWithText("Cổng").performTextReplacement("8443")
+        open("Lưu")
+        assertEquals("8443", model.store.library.value!!.settings.rules[2].ports)
+    }
+
+    @Test
+    fun dns() {
+        show()
+        open("Cài đặt", "DNS")
+        picture("dns")
+    }
+
+    @Test
+    fun log() {
+        daemon.example = Status(Status.State.On, device = "wlan0", kind = Status.Kind.Wifi)
+        daemon.log = """
+            2026/12/22 14:01:02.123456 [Info] daemon: xes2rayd 0.1.0 with TPROXY on wlan0
+            2026/12/22 14:01:02.223456 [Warning] core: Xray 26.12.22 started
+            2026/12/22 14:03:40.000001 [Error] transport/internet: failed to dial to a.example.com:443 > connection refused
+        """.trimIndent() + "\n"
+        show { it.withServers() }
+        compose.runOnUiThread { model.proxy.enter(); model.proxy.switch(true) }
+        until { model.proxy.state.value.isOn }
+        compose.onNodeWithContentDescription("Nhật ký").performClick()
+        until { compose.onAllNodesWithText("refused", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        picture("log")
+    }
+
+    @Test
+    fun about() {
+        show()
+        open("Cài đặt", "Giới thiệu")
+        picture("about")
+    }
+
+    private companion object {
+        const val ID = "00000000-0000-4000-8000-000000000001"
+    }
+}

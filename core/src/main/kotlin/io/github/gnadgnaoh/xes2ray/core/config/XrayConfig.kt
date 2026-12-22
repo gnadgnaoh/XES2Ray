@@ -169,7 +169,7 @@ class XrayConfig(
     private fun namesForNetwork(servers: List<Server>): List<String> {
         val addresses = servers.flatMap { listOfNotNull(it.outbound.text("settings.address"), it.outbound.text("$DOWNLOAD.address")) }
         val full = (addresses.filterNot(Checks::isIp) + LOGIN_CHECKS).distinct().sorted().map { "full:$it" }
-        return full + settings.rules.filter { it.enabled && it.to == Route.Direct }.flatMap(Rule::domains)
+        return full + settings.rules.filter { it.enabled && it.to == Route.Direct }.flatMap(::domains)
     }
 
     private fun routing(server: Server): JsonObject {
@@ -201,7 +201,7 @@ class XrayConfig(
     private fun custom(rule: Rule): List<JsonObject> {
         fun to(target: String, network: String = rule.network) = rule(
             target,
-            "domain" to rule.domains.takeIf { it.isNotEmpty() },
+            "domain" to domains(rule).takeIf { it.isNotEmpty() },
             "ip" to rule.ips.takeIf { it.isNotEmpty() },
             "port" to rule.ports.takeIf { it.isNotEmpty() },
             "network" to network.takeIf { it.isNotEmpty() },
@@ -212,6 +212,9 @@ class XrayConfig(
             Route.Block -> listOf(to(BLOCK, "tcp"), to(BLOCK_UDP, "udp")).filter { rule.network in listOf("", it.text("network")) }
         }
     }
+
+    /** To Xray a name alone would mean all that contain it. */
+    private fun domains(rule: Rule) = rule.domains.map { if (':' in it) it else "domain:${it.removePrefix("*.")}" }
 
     /** Servers are behind a balancer, which can be told to use another one. */
     private fun rule(target: String, vararg conditions: Pair<String, Any?>) =

@@ -4,12 +4,16 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+/** The versions of what is not written here. */
+val upstream = providers.fileContents(rootProject.layout.projectDirectory.file("versions.env")).asText.get().lines()
+    .filter { '=' in it && !it.startsWith("#") }.associate { it.substringBefore('=') to it.substringAfter('=') }
+
 android {
     namespace = "io.github.gnadgnaoh.xes2ray"
     compileSdk {
         version = release(37) { minorApiLevel = 2 }
     }
-    ndkVersion = "30.0.16248370"
+    ndkVersion = upstream.getValue("NDK_VERSION")
 
     defaultConfig {
         applicationId = "io.github.gnadgnaoh.xes2ray"
@@ -17,14 +21,48 @@ android {
         targetSdk = 37
         versionCode = 1
         versionName = "0.1.0"
+        buildConfigField("String", "XRAY", "\"${upstream["XRAY_TAG"]}\"")
+        buildConfigField("String", "BPF2SOCKS", "\"${upstream["BPF2SOCKS_TAG"]}\"")
+    }
+
+    // The key is not in the repository. Without it, a release can only be tried out.
+    val key = providers.environmentVariable("SIGNING_KEY").orNull
+    val ours = key?.let {
+        signingConfigs.create("ours") {
+            storeFile = file(it)
+            storePassword = providers.environmentVariable("SIGNING_PASSWORD").get()
+            keyAlias = "xes2ray"
+            keyPassword = storePassword
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+            signingConfig = ours ?: signingConfigs.getByName("debug")
         }
+    }
+
+    splits.abi {
+        isEnable = true
+        reset()
+        include("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+        isUniversalApk = true
+    }
+
+    // Only needed by programs that look at their own classes.
+    packaging.resources.excludes += "/kotlin/**"
+
+    packaging.jniLibs {
+        // Programs can only be started if Android has unpacked them. They are stripped already.
+        useLegacyPackaging = true
+        keepDebugSymbols += "**/*.so"
+    }
+
+    androidResources {
+        localeFilters += listOf("en", "vi")
     }
 
     compileOptions {
@@ -33,8 +71,65 @@ android {
     }
 
     buildFeatures {
+        buildConfig = true
         compose = true
     }
+
+    lint {
+        warningsAsErrors = true
+        // Older versions of Android ignore what they do not know.
+        disable += listOf("UnusedAttribute", "ModifierParameter")
+        // Updates are a decision of their own.
+        disable += listOf("GradleDependency", "NewerVersionAvailable", "AndroidGradlePluginVersion", "OldTargetApi")
+    }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+        unitTests.isIncludeAndroidResources = true
+    }
+}
+
+kotlin {
+    compilerOptions {
+        allWarningsAsErrors = true
+        optIn.addAll("androidx.compose.material3.ExperimentalMaterial3Api", "androidx.compose.material3.ExperimentalMaterial3ExpressiveApi")
+    }
+}
+
+/** Collects what `native.sh` has built, under names that Android takes for libraries. */
+abstract class CollectPrograms @Inject constructor(private val files: FileSystemOperations) : DefaultTask() {
+    @get:InputFiles
+    abstract val programs: ConfigurableFileCollection
+
+    @get:OutputDirectory
+    abstract val output: DirectoryProperty
+
+    @TaskAction
+    fun collect() {
+        files.sync {
+            into(output)
+            for (program in programs) from(program) {
+                into(program.parentFile.name)
+                rename { "lib$it.so" }
+            }
+        }
+    }
+}
+
+val collectPrograms = tasks.register<CollectPrograms>("collectPrograms") {
+    programs.from(fileTree(rootDir) { include("xray/out/*/xray", "bpf2socks/out/*/bpf2socks", "daemon/out/*/xes2rayd") }.matching { exclude("*/out/host/*") })
+}
+
+androidComponents.onVariants { it.sources.jniLibs?.addGeneratedSourceDirectory(collectPrograms, CollectPrograms::output) }
+
+/** An Android for this computer, on which tests draw the screens. */
+val simulator = configurations.register("simulator") { isTransitive = false }
+
+tasks.withType<Test>().configureEach {
+    val android: FileCollection = files(simulator)
+    maxHeapSize = "2g"
+    systemProperties("robolectric.offline" to true, "roborazzi.test.record" to true)
+    jvmArgumentProviders += CommandLineArgumentProvider { listOf("-Drobolectric.dependency.dir=${android.singleFile.parent}") }
 }
 
 dependencies {
@@ -43,9 +138,19 @@ dependencies {
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.compose)
-    implementation(libs.androidx.lifecycle.viewmodel.compose)
+    implementation(libs.androidx.navigation3.runtime)
+    implementation(libs.androidx.navigation3.ui)
     implementation(libs.compose.foundation)
     implementation(libs.compose.material3)
     implementation(libs.compose.ui)
     implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.zxing.core)
+    testImplementation(platform(libs.compose.bom))
+    testImplementation(libs.compose.ui.test.junit4)
+    testImplementation(libs.junit)
+    testImplementation(libs.robolectric)
+    testImplementation(libs.roborazzi)
+    testImplementation(libs.roborazzi.compose)
+    debugImplementation(libs.compose.ui.test.manifest)
+    simulator(libs.robolectric.android)
 }
