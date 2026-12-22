@@ -1,0 +1,53 @@
+name: Stress
+
+# Repeats the phone simulator to find failures that are rare.
+on:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: Rounds on each machine
+        default: "10"
+
+permissions:
+  contents: read
+
+jobs:
+  daemon:
+    name: Daemon (${{ matrix.iptables }}, ${{ matrix.machine }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        iptables: [nft, legacy]
+        machine: [1, 2, 3, 4]
+    defaults:
+      run:
+        working-directory: daemon
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache/restore@v6
+        with:
+          path: xray/out/host
+          key: xray-host-${{ hashFiles('versions.env', 'native.sh', 'xray/build.sh') }}
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            daemon/target
+          key: daemon-${{ hashFiles('versions.env', 'daemon/Cargo.lock', 'daemon/rust-toolchain.toml') }}
+      - run: ../bpf2socks/build.sh host
+      - run: |
+          sudo update-alternatives --set iptables /usr/sbin/iptables-${{ matrix.iptables }}
+          sudo update-alternatives --set ip6tables /usr/sbin/ip6tables-${{ matrix.iptables }}
+      - name: Phone simulator
+        run: |
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E"
+          failed=0
+          for round in $(seq ${{ inputs.rounds }}); do
+              echo "::group::Round $round"
+              cargo test --test phone --locked || failed=$((failed + 1))
+              echo "::endgroup::"
+          done
+          echo "$failed of ${{ inputs.rounds }} rounds failed"
+          test $failed = 0

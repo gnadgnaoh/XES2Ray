@@ -26,9 +26,12 @@ use crate::{android, diag, tether};
 pub const XRAY: u64 = 1;
 pub const BRIDGE: u64 = 5;
 
-/// Several things change when the phone moves to another network. This long after the first one they
-/// are looked at together.
+/// Many things change when the phone moves to another network. They are looked at once nothing has
+/// happened for this long.
 const CALM: Duration = Duration::from_millis(80);
+
+/// Or once this much time has passed.
+const RESTLESS: Duration = Duration::from_millis(500);
 
 /// After it has worked for this long, earlier failures no longer count.
 const STABLE: Duration = Duration::from_secs(60);
@@ -143,7 +146,8 @@ pub struct Engine {
     fine: Option<Instant>,
     problem: Option<String>,
     retry: Option<Instant>,
-    look: Option<Instant>,
+    /// When to look at the network, and when to do so at the latest.
+    look: Option<(Instant, Instant)>,
     /// The mode in which connections have proven to arrive at Xray.
     tested: Option<Mode>,
     /// What went through processes that have ended.
@@ -493,7 +497,9 @@ impl Engine {
 
     /// Something about networks has changed.
     pub fn hear_network(&mut self) {
-        self.look.get_or_insert_with(|| Instant::now() + CALM);
+        let now = Instant::now();
+        let latest = self.look.map_or(now + RESTLESS, |(_, latest)| latest);
+        self.look = Some((latest.min(now + CALM), latest));
     }
 
     fn look_around(&mut self) -> Result<()> {
@@ -513,12 +519,13 @@ impl Engine {
         let old = std::mem::replace(&mut self.network, network);
         if old.interface != self.network.interface {
             self.log.say("Info", format!("the network is now {}", self.network.interface.as_deref().unwrap_or("none")));
-            // Connections to the server would stay on the old network until it is gone for good.
-            let left: Vec<_> =
-                old.addresses.into_iter().filter(|address| !self.network.addresses.contains(address)).collect();
-            if let Err(e) = diag::close(USER, &left) {
-                self.log.say("Info", format!("cannot close old connections: {e}"));
-            }
+        }
+        // Connections to the server would stay on the old network until it is gone for good. IPv4 and
+        // IPv6 do not always move at the same time, so the interface does not tell.
+        let mut left = old.addresses;
+        left.retain(|address| !self.network.addresses.contains(address));
+        if let Err(e) = diag::close(USER, &left) {
+            self.log.say("Info", format!("cannot close old connections: {e}"));
         }
         self.lead()
     }
@@ -540,13 +547,13 @@ impl Engine {
     /// When there is something to do again.
     pub fn deadline(&self) -> Option<Instant> {
         let grace = self.old_xray.as_ref().map(|(_, until)| *until);
-        self.look.into_iter().chain(self.retry).chain(grace).min()
+        self.look.map(|(at, _)| at).into_iter().chain(self.retry).chain(grace).min()
     }
 
     /// Does what is due.
     pub fn work(&mut self) {
         let due = |at: Option<Instant>| at.is_some_and(|at| at <= Instant::now());
-        if due(self.look)
+        if due(self.look.map(|(at, _)| at))
             && let Err(e) = self.look_around()
         {
             self.fail(format!("{e:#}"));

@@ -39,9 +39,11 @@ impl Kernel {
     /// Looks at the phone's connections.
     pub fn network(&mut self) -> io::Result<Network> {
         let mut rules = route::rules(&mut self.netlink, Family::V4)?;
+        let rules6 = route::rules(&mut self.netlink, Family::V6).unwrap_or_default();
         // When netd restarts it removes the rules of everyone.
-        self.stale |= self.current.is_some() && !rules.iter().any(Rule::is_ours);
-        rules.extend(route::rules(&mut self.netlink, Family::V6).unwrap_or_default());
+        let gone = |rules: &[Rule]| !rules.iter().any(Rule::is_ours);
+        self.stale |= self.current.is_some() && (gone(&rules) || self.without_ipv6.is_none() && gone(&rules6));
+        rules.extend(rules6);
         Network::look(&mut self.netlink, USER, &rules)
     }
 

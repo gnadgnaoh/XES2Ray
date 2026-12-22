@@ -7,6 +7,8 @@
 //! proxy server. A host there tells everyone from which address they came, so each connection shows
 //! whether it went through the proxy. Without IPv6 in the kernel only IPv4 is tested.
 //!
+//! With the name of a mode as argument only this one is tested.
+//!
 //! BPF programs apply to processes instead of network namespaces, so the phone also has a control
 //! group of its own, and everyone else is in another one.
 
@@ -16,7 +18,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, ExitCode, Output, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{LazyLock, OnceLock};
@@ -69,20 +71,16 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if std::env::var_os(MODE).is_none() {
-        let phones = MODES.map(|mode| (mode, thread::spawn(move || test_in_a_world_of_its_own(mode))));
-        let results = phones.map(|(mode, phone)| {
-            let output = phone.join().unwrap();
-            println!(
-                "== {mode} ==\n{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            output.status.success()
-        });
-        return if results.iter().all(|good| *good) { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+        let good = match std::env::args().nth(1) {
+            Some(mode) => in_a_world_of_its_own(&mode, |test| test.status().unwrap().success()),
+            None => all_at_once(),
+        };
+        return if good { ExitCode::SUCCESS } else { ExitCode::FAILURE };
     }
-    let mut test = Test::default();
+    // Without this the phone would outlive a test that gets cancelled.
+    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
     Phone::build();
+    let mut test = Test { daemon: Daemon::connect(), failed: Vec::new() };
     everything(&mut test);
     println!("\n{} on Linux {}", if test.failed.is_empty() { "all good" } else { "FAILED" }, kernel());
     for name in &test.failed {
@@ -91,48 +89,60 @@ fn main() -> ExitCode {
     if test.failed.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
-/// The test is PID 1 there, so that nothing can stay behind.
-fn test_in_a_world_of_its_own(mode: &str) -> Output {
+fn all_at_once() -> bool {
+    let test = |mode| in_a_world_of_its_own(mode, |test| test.output().unwrap());
+    let phones = MODES.map(|mode| (mode, thread::spawn(move || test(mode))));
+    let mut good = true;
+    for (mode, phone) in phones {
+        let output = phone.join().unwrap();
+        let (text, errors) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        println!("== {mode} ==\n{text}{errors}");
+        good &= output.status.success();
+    }
+    good
+}
+
+/// Prepares this test for a mode. It is PID 1 there, so that nothing can stay behind.
+fn in_a_world_of_its_own<T>(mode: &str, run: impl FnOnce(&mut Command) -> T) -> T {
     let groups = Groups::new(mode);
     let mut command = Command::new("unshare");
-    command.args(["--net", "--mount", "--pid", "--fork", "--kill-child", "--mount-proc"]);
+    command.args(["--net", "--mount", "--pid", "--fork", "--mount-proc"]);
     command.arg(std::env::current_exe().unwrap()).env(MODE, mode);
     command.envs(groups.iter().map(|groups| (Groups::VARIABLE, &groups.0)));
-    command.output().expect("unshare")
+    run(&mut command)
 }
 
 fn everything(test: &mut Test) {
     let untouched = traces();
-    let daemon = &mut Daemon::connect();
-    test.section("off", || {
+    test.section("off", |daemon| {
         vec![expect("a new daemon does nothing", daemon.status()["state"] == "off"), all_go(BROWSER, DIRECT)]
     });
-    let start = daemon.start(plan(A));
+    let start = test.daemon.start(plan(A));
     if let Some(why) = start.err().filter(|why| why.contains("this kernel cannot")) {
         println!("  skipped: {why}");
         let can_skip = std::env::var_os("CI").is_none();
-        test.section("not possible", || vec![expect("that is fine here", can_skip), all_go(BROWSER, DIRECT)]);
-        return test.section("off again", || off_again(daemon, &untouched));
+        test.section("not possible", |_| vec![expect("that is fine here", can_skip), all_go(BROWSER, DIRECT)]);
+        return test.section("off again", |daemon| off_again(daemon, &untouched));
     }
-    let _ = daemon.call("stop", Value::Null);
-    test.section("on", || on(daemon));
-    test.section("DNS", dns);
-    test.section("only some apps", || only_some_apps(daemon));
-    test.section("without QUIC and IPv6", || without_quic_and_ipv6(daemon));
-    test.section("hotspot", || hotspot(daemon));
-    test.section("another server", || another_server(daemon));
-    test.section("another config", || another_config(daemon));
-    test.section("a config that Xray refuses", || bad_config(daemon));
-    test.section("apps come and go", || apps_come_and_go(daemon));
-    test.section("another network", || another_network(daemon));
-    test.section("only on Wi-Fi", || only_on_wifi(daemon));
-    test.section("netd restarts", || netd_restarts(daemon));
-    test.section("Xray crashes", || xray_crashes(daemon));
+    let _ = test.daemon.call("stop", Value::Null);
+    test.section("on", on);
+    test.section("DNS", |_| dns());
+    test.section("only some apps", only_some_apps);
+    test.section("without QUIC and IPv6", without_quic_and_ipv6);
+    test.section("hotspot", hotspot);
+    test.section("another server", another_server);
+    test.section("another config", another_config);
+    test.section("a config that Xray refuses", bad_config);
+    test.section("apps come and go", apps_come_and_go);
+    test.section("another network", another_network);
+    test.section("only on Wi-Fi", only_on_wifi);
+    test.section("netd restarts", netd_restarts);
+    test.section("Xray crashes", xray_crashes);
     if bridge() {
-        test.section("bpf2socks crashes", || bridge_crashes(daemon));
+        test.section("bpf2socks crashes", bridge_crashes);
     }
-    test.section("the daemon crashes", || daemon_crashes(daemon));
-    test.section("off again", || off_again(daemon, &untouched));
+    test.section("the daemon crashes", daemon_crashes);
+    test.section("off again", |daemon| off_again(daemon, &untouched));
 }
 
 fn on(daemon: &mut Daemon) -> Vec<Check> {
@@ -1031,19 +1041,26 @@ fn all_go(app: App, way: &str) -> Check {
     (format!("user {}: {}, should be {way}", app.uid, found.join(", ")), ways.iter().all(|(_, found)| found == way))
 }
 
-#[derive(Default)]
 struct Test {
+    daemon: Daemon,
     failed: Vec<String>,
 }
 
 impl Test {
-    fn section(&mut self, name: &str, steps: impl FnOnce() -> Vec<Check>) {
+    fn section(&mut self, name: &str, steps: impl FnOnce(&mut Daemon) -> Vec<Check>) {
         println!("{name}");
-        for (text, holds) in steps() {
+        let before = self.failed.len();
+        for (text, holds) in steps(&mut self.daemon) {
             println!("  {} {text}", if holds { "ok  " } else { "FAIL" });
             if !holds {
                 self.failed.push(format!("{name}: {text}"));
             }
+        }
+        if self.failed.len() > before
+            && let Ok(log) = self.daemon.call("log", Value::Null)
+        {
+            let lines: Vec<_> = log.as_str().unwrap_or_default().lines().collect();
+            println!("  the daemon's log:\n    {}", lines[lines.len().saturating_sub(40)..].join("\n    "));
         }
     }
 }
