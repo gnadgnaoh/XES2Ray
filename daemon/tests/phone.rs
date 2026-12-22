@@ -164,6 +164,7 @@ fn on(daemon: &mut Daemon) -> Vec<Check> {
         goes("an app that insists on Wi-Fi", App { mark: EXPLICIT | WIFI, ..BROWSER }, HOST, DIRECT),
         goes("an app that insists on the default network", App { mark: EXPLICIT | MOBILE, ..BROWSER }, HOST, A),
         goes("the local network", BROWSER, NEIGHBOUR, DIRECT),
+        expect("connections to the server use BBR if there is one", uses_bbr() == offers_bbr()),
         arrives("push messages", BROWSER.asks(HOST, 5228, Type::STREAM), DIRECT),
         arrives("packets without a connection", BROWSER.sends(HOST, 4000), A),
         no_port("the port of Xray looks closed", || BROWSER.finds_port("127.0.0.1")),
@@ -175,6 +176,14 @@ fn on(daemon: &mut Daemon) -> Vec<Check> {
         checks.push(goes("the local network over IPv6", BROWSER, NEIGHBOUR6, DIRECT));
     }
     checks
+}
+
+fn uses_bbr() -> bool {
+    output(&format!("ss -tinH dst {SERVER}")).contains("bbr")
+}
+
+fn offers_bbr() -> bool {
+    fs::read_to_string("/proc/sys/net/ipv4/tcp_available_congestion_control").is_ok_and(|names| names.contains("bbr"))
 }
 
 fn no_port(name: &str, find: impl FnOnce() -> Option<u16>) -> Check {
@@ -649,6 +658,7 @@ impl Phone {
             run(&format!("ip -n {name} link set lo up"));
         }
         trust_addresses();
+        run("sysctl -qw net.ipv4.tcp_congestion_control=reno");
         run("ip link set lo up");
         run("ip link add rmnet0 type veth peer name mobile netns internet");
         run("ip link add wlan0 type veth peer name wifi netns internet");

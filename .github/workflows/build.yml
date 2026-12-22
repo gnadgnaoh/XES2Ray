@@ -96,6 +96,27 @@ jobs:
 
   daemon:
     name: Daemon
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            daemon/target
+          key: daemon-build-${{ hashFiles('versions.env', 'daemon/Cargo.lock', 'daemon/rust-toolchain.toml') }}
+      - run: . ./versions.env && yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null
+      - run: for abi in arm64-v8a armeabi-v7a x86_64 x86; do daemon/build.sh $abi; done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: daemon-${{ env.VERSION }}
+          path: daemon/out
+          if-no-files-found: error
+
+  daemon-tests:
+    name: Daemon tests
     needs: [xray, bpf2socks]
     runs-on: ubuntu-24.04
     defaults:
@@ -110,7 +131,7 @@ jobs:
           path: |
             ~/.cargo/registry
             daemon/target
-          key: daemon-${{ hashFiles('versions.env', 'daemon/Cargo.lock', 'daemon/rust-toolchain.toml') }}
+          key: daemon-tests-${{ hashFiles('daemon/Cargo.lock', 'daemon/rust-toolchain.toml') }}
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- --deny warnings
       - run: cargo test --bins --locked
@@ -126,18 +147,12 @@ jobs:
       - name: Phone simulator
         run: |
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E"
+          sudo modprobe tcp_bbr
           for kind in nft legacy; do
               sudo update-alternatives --set iptables "/usr/sbin/iptables-$kind"
               sudo update-alternatives --set ip6tables "/usr/sbin/ip6tables-$kind"
               cargo test --test phone --locked
           done
-      - run: . ../versions.env && yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null
-      - run: for abi in arm64-v8a armeabi-v7a x86_64 x86; do ./build.sh $abi; done
-      - uses: actions/upload-artifact@v7
-        with:
-          name: daemon-${{ env.VERSION }}
-          path: daemon/out
-          if-no-files-found: error
 
   app:
     name: App

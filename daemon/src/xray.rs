@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 
 use crate::bpf::{self, Question};
 use crate::firewall::FROM_PROXY;
+use crate::kernel::congestion_control;
 use crate::process::{self, GROUP, Process, Program, Rights, free_port, listeners};
 use crate::{diag, sys};
 
@@ -87,7 +88,7 @@ impl Xray {
             None => free_port(ipv6)?,
         };
         let mut complete = config.clone();
-        prepare(&mut complete, port, ipv6);
+        prepare(&mut complete, port, ipv6, congestion_control());
 
         // Without ambient capabilities only root can use transparent sockets.
         let user = if process::ambient_capabilities() { USER } else { 0 };
@@ -126,7 +127,7 @@ impl Xray {
     pub fn change_server(&mut self, program: &Program, config: &Value) -> Result<Vec<String>> {
         self.changes += 1;
         let mut complete = config.clone();
-        prepare(&mut complete, self.port, self.ipv6);
+        prepare(&mut complete, self.port, self.ipv6, congestion_control());
         // The same server can come back with other settings, so its tags have to be new ones.
         rename(&mut complete, &format!("~{}", self.changes));
         let new = tags(&complete);
@@ -220,15 +221,16 @@ impl AddAssign for Traffic {
 /// The working directory, seen from inside. Its real path leads through directories of root.
 const HERE: &str = "/proc/self/cwd";
 
-/// Fills in what only this side knows: where to listen, and the mark that keeps Xray's own packets
-/// out of the proxy.
-fn prepare(config: &mut Value, port: u16, ipv6: bool) {
-    fn mark(stream: &mut Value) {
-        let mark = &mut stream["sockopt"]["mark"];
-        if mark.is_null() {
-            *mark = FROM_PROXY.into();
+/// Fills in what only this side knows: where to listen, the mark that keeps Xray's own packets out of
+/// the proxy, and what the kernel has to offer for connections to the server.
+fn prepare(config: &mut Value, port: u16, ipv6: bool, congestion: Option<&str>) {
+    let choose = |stream: &mut Value, option: &str, value: Value| {
+        let chosen = &mut stream["sockopt"][option];
+        if chosen.is_null() {
+            *chosen = value;
         }
-    }
+    };
+    let mark = |stream: &mut Value| choose(stream, "mark", FROM_PROXY.into());
     if let Some(inbounds) = config["inbounds"].as_array_mut() {
         inbounds.retain(|inbound| ipv6 || inbound["listen"] != "::1");
         for inbound in inbounds {
@@ -246,8 +248,15 @@ fn prepare(config: &mut Value, port: u16, ipv6: bool) {
         }
     }
     for outbound in config["outbounds"].as_array_mut().into_iter().flatten() {
-        mark(&mut outbound["streamSettings"]);
-        outbound.pointer_mut(DOWNLOAD).map(mark);
+        let congestion = congestion.filter(|_| is_server(outbound));
+        let complete = |stream: &mut Value| {
+            mark(stream);
+            if let Some(name) = congestion {
+                choose(stream, "tcpCongestion", name.into());
+            }
+        };
+        complete(&mut outbound["streamSettings"]);
+        outbound.pointer_mut(DOWNLOAD).map(complete);
     }
 }
 
@@ -358,7 +367,7 @@ mod tests {
     #[test]
     fn sockets_get_the_mark_of_the_proxy() {
         let mut config = config("a");
-        prepare(&mut config, 12345, true);
+        prepare(&mut config, 12345, true, None);
         assert_eq!(config["inbounds"][0]["port"], 12345);
         assert_eq!(config["inbounds"][1]["port"], 12346);
         assert_eq!(config["inbounds"][2]["streamSettings"]["sockopt"]["mark"], FROM_PROXY);
@@ -375,9 +384,21 @@ mod tests {
     }
 
     #[test]
+    fn connections_to_the_server_use_what_the_kernel_offers() {
+        let mut config = config("a");
+        config["outbounds"][1]["streamSettings"]["sockopt"]["tcpCongestion"] = "cubic".into();
+        prepare(&mut config, 12345, true, Some("bbr"));
+        let stream = &config["outbounds"][0]["streamSettings"];
+        assert_eq!(stream["sockopt"]["tcpCongestion"], "bbr");
+        assert_eq!(stream["xhttpSettings"]["downloadSettings"]["sockopt"]["tcpCongestion"], "bbr");
+        assert_eq!(config["outbounds"][1]["streamSettings"]["sockopt"]["tcpCongestion"], "cubic");
+        assert!(config["outbounds"][2]["streamSettings"]["sockopt"]["tcpCongestion"].is_null());
+    }
+
+    #[test]
     fn a_kernel_without_ipv6_gets_no_listener_for_it() {
         let mut config = config("a");
-        prepare(&mut config, 12345, false);
+        prepare(&mut config, 12345, false, None);
         assert_eq!(config["inbounds"].as_array().unwrap().len(), 3);
     }
 
