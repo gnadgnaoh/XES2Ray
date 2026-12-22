@@ -1,8 +1,8 @@
 //! The Xray process and its control sockets.
 
 use std::fs::{self, Permissions};
-use std::io::{BufRead, BufReader, Write};
-use std::net::Ipv4Addr;
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::{IpAddr, Ipv4Addr};
 use std::ops::AddAssign;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::firewall::FROM_PROXY;
 use crate::process::{self, GROUP, Process, Program, Rights, free_port, listeners};
-use crate::sys;
+use crate::{diag, sys};
 
 /// User of the Xray process. Android keeps no firewall rules for it because it is below 10000, and
 /// does not count it as part of an app.
@@ -54,6 +54,7 @@ const BALANCER: &str = "proxy";
 
 pub struct Xray {
     pub process: Process,
+    user: u32,
     /// Working directory, the only place it can write to.
     directory: PathBuf,
     /// Where it takes connections, on loopback.
@@ -100,7 +101,7 @@ impl Xray {
         process.wait_until(|| entrances.iter().all(|&(table, port, before)| listeners(table, port) > before), log)?;
 
         let server = tags(&complete);
-        Ok(Self { process, directory, port, ipv6, config: config.clone(), server, changes: 0 })
+        Ok(Self { process, user, directory, port, ipv6, config: config.clone(), server, changes: 0 })
     }
 
     /// Whether `config` only differs in the server, so that it can be swapped in place.
@@ -136,6 +137,15 @@ impl Xray {
     /// Open ones stay.
     pub fn close_door(&self, program: &Program) -> Result<()> {
         self.api(program, "rmi", &[SOCKS], &[])
+    }
+
+    /// Closes connections that start from one of `addresses`.
+    pub fn close_connections(&self, addresses: &[IpAddr]) -> io::Result<()> {
+        if self.user == USER {
+            diag::close(USER, addresses)
+        } else {
+            Err(io::Error::other("other programs have the same user"))
+        }
     }
 
     fn api(&self, program: &Program, action: &str, arguments: &[&str], input: &[u8]) -> Result<()> {

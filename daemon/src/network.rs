@@ -92,9 +92,14 @@ impl Network {
     /// The network that user `uid` has. `rules` are the ones the kernel routes by.
     pub fn look(netlink: &mut Netlink, uid: u32, rules: &[Rule]) -> io::Result<Self> {
         let addresses = route::addresses(netlink)?;
-        let ways = [route::default_way(netlink, Family::V4, uid)?, route::default_way(netlink, Family::V6, uid)?];
+        let ways = [route::way_out(netlink, Family::V4, uid)?, route::way_out(netlink, Family::V6, uid)?];
+        let name = ways.into_iter().flatten().find_map(route::interface_name);
+        let id = name.as_ref().and_then(|name| {
+            let table = rules.iter().find_map(|rule| rule.table_of(name))?;
+            rules.iter().find_map(|rule| rule.network_id(table))
+        });
         // On networks without IPv4 it is translated by an interface of its own, named after the real one.
-        let interface = ways.iter().flatten().find_map(|way| route::interface_name(way.interface)).map(real_interface);
+        let interface = name.map(real_interface);
         let mut tethered: Vec<_> = rules.iter().filter_map(Rule::tethered).map(String::from).collect();
         tethered.sort();
         tethered.dedup();
@@ -102,13 +107,13 @@ impl Network {
         Ok(Self {
             kind: interface.as_deref().map(kind_of),
             interface,
-            id: ways.iter().flatten().find_map(|way| rules.iter().find_map(|rule| rule.network_id(way.table))),
+            id,
             tethered,
             connected: connected(&addresses),
             addresses: Family::BOTH
                 .into_iter()
-                .zip(&ways)
-                .filter_map(|(family, way)| Some((family, way.as_ref()?.interface)))
+                .zip(ways)
+                .filter_map(|(family, way)| Some((family, way?)))
                 .flat_map(|way| addresses.iter().filter(move |at| (Family::of(&at.address), at.interface) == way))
                 .map(|address| address.address)
                 .collect(),

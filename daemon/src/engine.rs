@@ -19,8 +19,8 @@ use crate::process::{Process, Program};
 use crate::route::Family;
 use crate::state::{self, State};
 use crate::sys::Poll;
-use crate::xray::{Traffic, USER, Xray};
-use crate::{android, diag, tether};
+use crate::xray::{Traffic, Xray};
+use crate::{android, tether};
 
 /// Numbers of the outputs of Xray and bpf2socks in [`Poll`].
 pub const XRAY: u64 = 1;
@@ -292,13 +292,13 @@ impl Engine {
 
     fn launch(&mut self, config: &Value) -> Result<Xray> {
         self.end_old_xray();
-        self.turn = !self.turn;
         let directory = state::path(if self.turn { "run-1" } else { "run-0" });
         // bpf2socks only knows one port.
         let port = self.bridge.as_ref().map(|bridge| bridge.task.socks);
         let log = &mut |printed: &[u8]| self.log.add(printed);
         let xray = Xray::start(&self.xray_program, config, directory, port, log)?;
         self.poll.add(&xray.process, XRAY)?;
+        self.turn = !self.turn;
         Ok(xray)
     }
 
@@ -524,8 +524,14 @@ impl Engine {
         // IPv6 do not always move at the same time, so the interface does not tell.
         let mut left = old.addresses;
         left.retain(|address| !self.network.addresses.contains(address));
-        if let Err(e) = diag::close(USER, &left) {
-            self.log.say("Info", format!("cannot close old connections: {e}"));
+        if !left.is_empty()
+            && let Some(xray) = &self.xray
+            && let Err(e) = xray.close_connections(&left)
+        {
+            // Not every kernel can do that, but a new process does not have any.
+            self.log.say("Info", format!("Xray starts again, as its old connections cannot be closed: {e}"));
+            self.end_xray();
+            return self.restart();
         }
         self.lead()
     }

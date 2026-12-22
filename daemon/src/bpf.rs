@@ -30,6 +30,11 @@ pub fn load(instructions: &[u64]) -> io::Result<OwnedFd> {
         log: [u64; 2],
         version: u64,
     }
+    // Before Linux 5.11 all that root has loaded counts together, and Android alone needs more than
+    // the usual limit.
+    let unlimited = libc::rlimit { rlim_cur: libc::RLIM_INFINITY, rlim_max: libc::RLIM_INFINITY };
+    unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &unlimited) };
+
     let attributes = Attributes {
         kind: BPF_PROG_TYPE_SCHED_CLS,
         count: instructions.len() as u32,

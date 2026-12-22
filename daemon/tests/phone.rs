@@ -19,14 +19,14 @@ use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitCode, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{LazyLock, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use socket2::{Domain, Socket, Type};
+use socket2::{Domain, Protocol, Socket, Type};
 
 /// Addresses the proxy server connects from, for the two servers a and b.
 const A: &str = "a";
@@ -127,12 +127,13 @@ fn everything(test: &mut Test) {
     let _ = test.daemon.call("stop", Value::Null);
     test.section("on", on);
     test.section("DNS", |_| dns());
+    test.section("apps close connections", apps_close_connections);
     test.section("only some apps", only_some_apps);
     test.section("without QUIC and IPv6", without_quic_and_ipv6);
     test.section("hotspot", hotspot);
     test.section("another server", another_server);
-    test.section("another config", another_config);
     test.section("a config that Xray refuses", bad_config);
+    test.section("another config", another_config);
     test.section("apps come and go", apps_come_and_go);
     test.section("another network", another_network);
     test.section("only on Wi-Fi", only_on_wifi);
@@ -196,7 +197,7 @@ fn dns() -> Vec<Check> {
         arrives("an app asks by itself", BROWSER.resolves("10.0.0.1"), PROXY_DNS),
         arrives("an excluded app asks by itself", BANK.resolves("10.0.0.1"), DIRECT),
         arrives("an app asks from a port", next.resolves("10.0.0.1"), PROXY_DNS),
-        arrives("the port is used for something else", next.asks(HOST, 4000, Type::DGRAM), A),
+        arrives("the port is used for something else", (soon(), next.asks(HOST, 4000, Type::DGRAM)).1, A),
         arrives(
             "the system asks on Wi-Fi",
             App { mark: EXPLICIT | PROTECTED | WIFI, ..netd }.resolves("10.1.0.1"),
@@ -206,6 +207,33 @@ fn dns() -> Vec<Check> {
     if has_ipv6() {
         checks.push(arrives("the system asks over IPv6", netd.resolves("2001:db8:a::1"), PROXY_DNS));
     }
+    checks
+}
+
+/// bpf2socks takes a moment to notice that an app has closed a port.
+fn soon() {
+    thread::sleep(Duration::from_millis(20));
+}
+
+/// The kernel speaks for apps that have closed their end. If that does not go to Xray, it tells the
+/// host the address of the phone, and Xray waits for it in vain.
+fn apps_close_connections(daemon: &mut Daemon) -> Vec<Check> {
+    let mut checks = vec![expect("earlier connections end", eventually(|| closing() == 0))];
+    let mut sniffer = Sniffer::new();
+    checks.push(all_go(BROWSER, A));
+    for host in [HOST, HOST6].into_iter().take(families().len()) {
+        let question = BROWSER.socket(SocketAddr::new(host.parse().unwrap(), 4000), Type::DGRAM);
+        checks.push(expect("nobody waits for the answer", question.unwrap().write_all(&QUESTION).is_ok()));
+    }
+    let line = Line::open(BROWSER, 80, Type::STREAM);
+    let result = daemon.start(with(plan(A), json!({ "quic": false })));
+    drop(line);
+    checks.extend([
+        expect(format!("the rules change in between: {result:?}"), result.is_ok()),
+        expect("back again", daemon.start(plan(A)).is_ok()),
+        expect("no connection is left half open", eventually(|| closing() == 0)),
+        expect(format!("nothing has gone straight to the host: {:?}", sniffer.strays()), sniffer.strays().is_empty()),
+    ]);
     checks
 }
 
@@ -416,8 +444,9 @@ fn netd_restarts(daemon: &mut Daemon) -> Vec<Check> {
 }
 
 fn xray_crashes(daemon: &mut Daemon) -> Vec<Check> {
-    // Now it has a clean record.
+    // Now it has a clean record, and the last change is over.
     daemon.start(plan(A)).unwrap();
+    eventually(|| processes("libxray.so").len() == 1);
     let log = daemon.call("log", json!({ "follow": true })).unwrap();
     let crash = |daemon: &mut Daemon| {
         let crashes = daemon.hears("signal: 9");
@@ -855,7 +884,7 @@ fn traces() -> BTreeSet<String> {
 struct App {
     uid: u32,
     mark: u32,
-    /// Where its connections come from, if that matters.
+    /// Where its UDP packets come from, if that matters.
     port: u16,
 }
 
@@ -887,9 +916,10 @@ impl App {
             if self.mark != 0 {
                 socket.set_mark(self.mark)?;
             }
-            if self.port != 0 {
+            if kind == Type::DGRAM {
                 let any = if to.is_ipv4() { IpAddr::from([0; 4]) } else { IpAddr::from([0; 16]) };
-                socket.bind(&SocketAddr::new(any, self.port).into())?;
+                let port = if self.port == 0 { fresh_port() } else { self.port };
+                socket.bind(&SocketAddr::new(any, port).into())?;
             }
             socket.set_read_timeout(Some(Duration::from_secs(3)))?;
             socket.connect_timeout(&to.into(), Duration::from_secs(3))?;
@@ -930,7 +960,7 @@ impl App {
     fn sends(self, host: &str, port: u16) -> String {
         let to = SocketAddr::new(host.parse().unwrap(), port);
         let ask = || -> io::Result<String> {
-            let socket = UdpSocket::bind("0.0.0.0:0")?;
+            let socket = UdpSocket::bind(("0.0.0.0", fresh_port()))?;
             socket.set_read_timeout(Some(Duration::from_secs(3)))?;
             socket.send_to(&QUESTION, to)?;
             let mut answer = [0; 8];
@@ -945,6 +975,13 @@ impl App {
         let host = host.parse().unwrap();
         (10_000..30_000).find(|&port| self.socket(SocketAddr::new(host, port), Type::STREAM).is_ok())
     }
+}
+
+/// A port that has not been used before. For two minutes Xray sends all UDP packets from one port the
+/// same way.
+fn fresh_port() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    1024 + NEXT.fetch_add(1, Ordering::Relaxed) % 8192
 }
 
 fn describe(e: io::Error) -> String {
@@ -978,6 +1015,43 @@ impl Line {
             Err(e) => e.to_string(),
         }
     }
+}
+
+/// Sees all packets on the internet.
+struct Sniffer(Socket, Vec<String>);
+
+impl Sniffer {
+    fn new() -> Self {
+        let all = Protocol::from(i32::from((libc::ETH_P_ALL as u16).to_be()));
+        let socket = inside("internet", || Socket::new(Domain::PACKET, Type::DGRAM, Some(all))).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        Self(socket, Vec::new())
+    }
+
+    /// Those that have reached the host, but do not come from the proxy server.
+    fn strays(&mut self) -> &[String] {
+        let mut packet = [0; 2000];
+        while self.0.read(&mut packet).is_ok() {
+            let (from, to, protocol) = if packet[0] >> 4 == 4 {
+                let address = |at: usize| IpAddr::from(*packet[at..].first_chunk::<4>().unwrap());
+                (address(12), address(16), packet[9])
+            } else {
+                let address = |at: usize| IpAddr::from(*packet[at..].first_chunk::<16>().unwrap());
+                (address(8), address(24), packet[6])
+            };
+            if [HOST, HOST6].contains(&to.to_string().as_str()) && name_of(from).trim() == DIRECT {
+                self.1.push(format!("{from} protocol {protocol}"));
+            }
+        }
+        &self.1
+    }
+}
+
+/// How many TCP connections are closed on one side only.
+fn closing() -> usize {
+    let lists = ["/proc/net/tcp", "/proc/net/tcp6"].map(|list| fs::read_to_string(list).unwrap_or_default());
+    let states = lists.iter().flat_map(|list| list.lines()).filter_map(|line| line.split_whitespace().nth(3));
+    states.filter(|state| ["04", "05", "08", "09", "0B"].contains(state)).count()
 }
 
 /// Opens one connection after the other during `action`. Returns which ways they went.

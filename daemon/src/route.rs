@@ -30,9 +30,9 @@ const FRA_PRIORITY: u16 = 6;
 const FRA_FWMARK: u16 = 10;
 const FRA_TABLE: u16 = 15;
 const FRA_FWMASK: u16 = 16;
+const FRA_OIFNAME: u16 = 17;
 const FRA_PROTOCOL: u16 = 21;
 const RTA_UID: u16 = 25;
-const RTM_F_LOOKUP_TABLE: u32 = 0x1000;
 
 /// Netlink groups that tell when rules or addresses change, for IPv4 and IPv6.
 pub const CHANGES: [u32; 4] = [8, 19, 5, 9];
@@ -144,6 +144,7 @@ pub struct Rule {
     mask: u32,
     table: u32,
     input: String,
+    output: String,
 }
 
 impl Rule {
@@ -156,6 +157,7 @@ impl Rule {
                 FRA_FWMASK => rule.mask = number(value),
                 FRA_TABLE => rule.table = number(value),
                 FRA_IIFNAME => rule.input = text(value),
+                FRA_OIFNAME => rule.output = text(value),
                 _ => {}
             }
         }
@@ -172,6 +174,11 @@ impl Rule {
         (!self.input.is_empty() && self.input != "lo" && self.mask == 0 && self.table > 255).then_some(&self.input)
     }
 
+    /// Routing table for packets that have to leave through `interface`. Each network has its own.
+    pub fn table_of(&self, interface: &str) -> Option<u32> {
+        (self.output == interface).then_some(self.table)
+    }
+
     /// Number that Android gave to the network with routing table `table`. Apps choose networks by it.
     pub fn network_id(&self, table: u32) -> Option<u32> {
         let chosen = self.mask & (NET_ID | EXPLICIT) == NET_ID | EXPLICIT && self.mark & EXPLICIT != 0;
@@ -184,20 +191,14 @@ pub fn rules(netlink: &mut Netlink, family: Family) -> io::Result<Vec<Rule>> {
     Ok(list.iter().map(Rule::of).collect())
 }
 
-/// Where the kernel sends packets of a process that has not chosen a network.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Way {
-    pub interface: u32,
-    pub table: u32,
-}
-
-/// The way to the internet for user `uid`. None without a connection.
-pub fn default_way(netlink: &mut Netlink, family: Family, uid: u32) -> io::Result<Option<Way>> {
+/// The interface through which user `uid` gets to the internet if it has not chosen a network. None
+/// without a connection.
+pub fn way_out(netlink: &mut Netlink, family: Family, uid: u32) -> io::Result<Option<u32>> {
     let (address, prefix): (&[u8], u8) = match family {
         Family::V4 => (&[1, 1, 1, 1], 32),
         Family::V6 => (&[0x26, 0x06, 0x47, 0, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11], 128),
     };
-    let request = Request::new(libc::RTM_GETROUTE, 0, &header(family, prefix, 0, 0, 0, 0, RTM_F_LOOKUP_TABLE))
+    let request = Request::new(libc::RTM_GETROUTE, 0, &header(family, prefix, 0, 0, 0, 0, 0))
         .attribute(libc::RTA_DST, address)
         .number(RTA_UID, uid);
     let answer = match netlink.ask(request) {
@@ -215,15 +216,9 @@ pub fn default_way(netlink: &mut Netlink, family: Family, uid: u32) -> io::Resul
         }
         Err(e) => return Err(e),
     };
-    let mut way = Way { interface: 0, table: 0 };
-    for (kind, value) in attributes(&answer.body, 12) {
-        match kind {
-            libc::RTA_OIF => way.interface = number(value),
-            libc::RTA_TABLE => way.table = number(value),
-            _ => {}
-        }
-    }
-    Ok((way.interface > LOOPBACK).then_some(way))
+    let interface =
+        attributes(&answer.body, 12).find(|(kind, _)| *kind == libc::RTA_OIF).map(|(_, value)| number(value));
+    Ok(interface.filter(|&interface| interface > LOOPBACK))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -277,7 +272,7 @@ mod tests {
     use super::*;
 
     fn rule(mark: u32, mask: u32, table: u32, input: &str) -> Rule {
-        Rule { priority: 21000, mark, mask, table, input: input.into() }
+        Rule { priority: 21000, mark, mask, table, input: input.into(), output: String::new() }
     }
 
     #[test]

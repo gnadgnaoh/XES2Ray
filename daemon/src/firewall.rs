@@ -34,6 +34,9 @@ const PROTECTED: u32 = 1 << 17;
 /// The bits of a connection's mark that hold the verdict. Android keeps its data below them.
 const VERDICT: u32 = 0xf << 20;
 
+/// The one that is only set if the verdict is to go past the proxy.
+const VERDICT_DIRECT: u32 = 1 << 20;
+
 /// Android's translator for networks without IPv4. What it sends has been judged as IPv4 already.
 const CLAT_USER: u32 = 1029;
 
@@ -216,18 +219,25 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
     let use_proxy = if port.is_some() { "XES_PROXY" } else { "XES_REFUSE" };
 
     let mut table = Table::new("mangle");
-    table.chain("XES_MARK", &[&format!("-j MARK --set-xmark {TO_PROXY:#x}/{TO_PROXY:#x}")]);
+    table.chain("XES_MARK", &[&format!("-j MARK --set-xmark {TO_PROXY:#x}/{:#x}", TO_PROXY | FROM_PROXY)]);
     table.chain("XES_UNMARK", &[&format!("-j MARK --set-xmark 0x0/{OUR_MARKS:#x}")]);
     table.chain("XES_REFUSE", &[&format!("-j MARK --set-xmark {REFUSED:#x}/{REFUSED:#x}")]);
     table.chain("XES_DIRECT", &[&format!("-j CONNMARK --set-xmark {direct:#x}/{VERDICT:#x}")]);
     table.chain("XES_PROXY", &[&format!("-j CONNMARK --set-xmark {proxied:#x}/{VERDICT:#x}"), "-j XES_MARK"]);
 
+    // On Android the kernel answers with the mark of what it answers to. So when Xray says goodbye to
+    // an app that is gone already, the answer has the mark of Xray. It is meant for Xray, and shows by
+    // the verdict of its connection. Connections that Xray has opened do not have one.
+    table.chain(
+        "XES_XRAY",
+        &["-o lo -j RETURN", &format!("-m connmark ! --mark 0x0/{VERDICT:#x} -g XES_MARK"), "-j RETURN"],
+    );
+
     // Traffic of the phone itself.
     table.chain(
         "XES_OUT",
         &[
-            &format!("-m mark --mark {FROM_PROXY:#x}/{FROM_PROXY:#x} -j RETURN"),
-            // The kernel answers with the mark of what it answers to.
+            &format!("-m mark --mark {FROM_PROXY:#x}/{FROM_PROXY:#x} -g XES_XRAY"),
             &format!("-m mark ! --mark 0x0/{OUR_MARKS:#x} -g XES_UNMARK"),
             "-o lo -j RETURN",
             &format!("-m connmark --mark {proxied:#x}/{VERDICT:#x} -g XES_MARK"),
@@ -253,9 +263,16 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
         table.rule("XES_OUT", format_args!("-m owner --uid-owner {first}-{last} -g {listed}"));
     }
     if !policy.only_users {
-        // Packets without an owner are the last ones of connections that were direct.
         table.rule("XES_OUT", format_args!("-m owner --socket-exists -g XES_APP"));
     }
+    // Without an owner it is one of the last packets of a connection, which goes where the others went.
+    table.rule(
+        "XES_OUT",
+        format_args!(
+            "-m owner ! --socket-exists -m connmark ! --mark 0x0/{VERDICT:#x} \
+             -m connmark --mark 0x0/{VERDICT_DIRECT:#x} -g XES_MARK"
+        ),
+    );
 
     // Traffic of an app that uses the proxy.
     table.chain("XES_APP", &[]);

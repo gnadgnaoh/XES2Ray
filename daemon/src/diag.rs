@@ -18,10 +18,9 @@ const REQUEST_ID: usize = 8;
 const ANSWER_ID: usize = 4;
 const ID: usize = 48;
 
-/// Closes connections of user `uid` that start from one of `addresses`. Returns how many there were.
-pub fn close(uid: u32, addresses: &[IpAddr]) -> io::Result<usize> {
+/// Closes connections of user `uid` that start from one of `addresses`.
+pub fn close(uid: u32, addresses: &[IpAddr]) -> io::Result<()> {
     let mut netlink = Netlink::open(libc::NETLINK_SOCK_DIAG)?;
-    let mut closed = 0;
     for family in Family::BOTH {
         if !addresses.iter().any(|address| Family::of(address) == family) {
             continue;
@@ -34,13 +33,12 @@ pub fn close(uid: u32, addresses: &[IpAddr]) -> io::Result<usize> {
             let mut body = request(family, u32::MAX);
             body[REQUEST_ID..].copy_from_slice(&socket.id);
             match netlink.change(Request::new(SOCK_DESTROY, 0, &body)) {
-                Ok(()) => closed += 1,
-                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
-                Err(e) => return Err(e),
+                Err(e) if e.raw_os_error() != Some(libc::ENOENT) => return Err(e),
+                _ => {}
             }
         }
     }
-    Ok(closed)
+    Ok(())
 }
 
 /// `struct inet_diag_req_v2`
