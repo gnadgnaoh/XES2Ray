@@ -21,8 +21,27 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
 
-/** Keeps the [Library] in a file. */
-class Store(private val file: File, scope: CoroutineScope, private val disk: CoroutineDispatcher = Dispatchers.IO) {
+/** Where the [Library] is, in the directory with the [files] of the app. */
+private fun home(files: File) = File(files, "library.json")
+
+/** What is stored right now. */
+fun readLibrary(files: File): Library {
+    val file = home(files)
+    return try {
+        AppJson.decodeFromString(file.readText())
+    } catch (_: FileNotFoundException) {
+        Library()
+    } catch (e: SerializationException) {
+        // Nobody knows how that can happen, but the servers may still be in there.
+        Log.e("XES2Ray", "cannot read ${file.name}", e)
+        file.copyTo(File(file.path + ".broken"), overwrite = true)
+        Library()
+    }
+}
+
+/** Keeps the [Library] in a file. There must only be one of these for each of them. */
+class Store(files: File, scope: CoroutineScope, private val disk: CoroutineDispatcher = Dispatchers.IO) {
+    private val file = home(files)
     private val current = MutableStateFlow<Library?>(null)
 
     /** Null until the file has been read. */
@@ -30,7 +49,7 @@ class Store(private val file: File, scope: CoroutineScope, private val disk: Cor
 
     init {
         scope.launch {
-            val stored = withContext(disk) { read() }
+            val stored = withContext(disk) { readLibrary(files) }
             current.value = stored
             // If changes come faster than they can be written, only the last one is.
             library.filterNotNull().drop(1).collect { withContext(disk) { write(it) } }
@@ -41,17 +60,6 @@ class Store(private val file: File, scope: CoroutineScope, private val disk: Cor
 
     /** Only after it has been [loaded]. */
     fun change(change: (Library) -> Library) = current.update { change(checkNotNull(it) { "nothing is loaded yet" }) }
-
-    private fun read(): Library = try {
-        AppJson.decodeFromString(file.readText())
-    } catch (_: FileNotFoundException) {
-        Library()
-    } catch (e: SerializationException) {
-        // Nobody knows how that can happen, but the servers may still be in there.
-        Log.e("XES2Ray", "cannot read ${file.name}", e)
-        file.copyTo(File(file.path + ".broken"), overwrite = true)
-        Library()
-    }
 
     private fun write(library: Library) {
         try {

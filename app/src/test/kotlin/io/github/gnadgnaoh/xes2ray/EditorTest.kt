@@ -51,7 +51,7 @@ class EditorTest {
 
     private val directory = kotlin.io.path.createTempDirectory("editor").toFile()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private val model = Model(directory, directory, XrayProgram(File("/nothing")), scope) { FakeDaemon().call() }
+    private val model = Model(directory, directory, XrayProgram(File("/nothing")), scope, vpn = { null }) { FakeDaemon().call() }
     private val server = Server("a", "A", AppJson.parseToJsonElement(START).jsonObject)
     private var closed = false
 

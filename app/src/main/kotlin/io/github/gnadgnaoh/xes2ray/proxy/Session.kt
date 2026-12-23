@@ -30,26 +30,33 @@ interface Partner : Closeable {
 class Refusal(reason: String) : IOException(reason)
 
 /** One conversation with the daemon. [heard] gets everything that is not an answer, on a thread of its own. */
-class Session(private val partner: Partner, private val heard: (Message) -> Unit, private val ended: (IOException) -> Unit) : Closeable {
+class Session(private val partner: Partner, private val heard: (Message) -> Unit) : Closeable {
     private val messages = Messages(partner.input, partner.output)
     private val writing = Mutex()
     private val answers = HashMap<Int, CompletableDeferred<JsonElement>>()
     private var calls = 0
-    private var end: IOException? = null
+    private val greeting = CompletableDeferred<Unit>()
+    private val end = CompletableDeferred<IOException>()
 
     init {
         thread(name = "daemon", isDaemon = true) { listen() }
     }
 
+    /** Waits for the first word of the daemon, or tells why there will not be one. */
+    suspend fun greet() = greeting.await()
+
+    /** Waits until one side ends the conversation, and returns why. */
+    suspend fun end(): IOException = end.await()
+
     /** Returns the answer. */
     suspend fun ask(method: String, params: JsonObject = EmptyObject): JsonElement {
         val answer = CompletableDeferred<JsonElement>()
         val id = synchronized(answers) {
-            end?.let { throw it }
             calls++
             answers[calls] = answer
             calls
         }
+        if (end.isCompleted) throw end.await()
         withContext(Dispatchers.IO) { writing.withLock { messages.send(id, method, params) } }
         return withTimeoutOrNull(LIMIT) { answer.await() } ?: throw IOException("the daemon does not answer")
     }
@@ -63,18 +70,20 @@ class Session(private val partner: Partner, private val heard: (Message) -> Unit
         } catch (e: IOException) {
             e
         }
-        synchronized(answers) {
-            end = reason
-            answers.values.forEach { it.completeExceptionally(reason) }
-        }
-        ended(reason)
+        end.complete(reason)
+        greeting.completeExceptionally(reason)
+        synchronized(answers) { answers.values.forEach { it.completeExceptionally(reason) } }
     }
 
     private fun take(message: Message) {
         when (message) {
             is Message.Answer -> answer(message.id)?.complete(message.result)
             is Message.Refusal -> answer(message.id)?.completeExceptionally(Refusal(message.reason))
-            else -> heard(message)
+            is Message.Failure -> throw Refusal(message.reason)
+            else -> {
+                heard(message)
+                greeting.complete(Unit)
+            }
         }
     }
 

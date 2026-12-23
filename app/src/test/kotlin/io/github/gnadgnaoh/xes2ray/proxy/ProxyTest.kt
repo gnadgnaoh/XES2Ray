@@ -2,8 +2,8 @@ package io.github.gnadgnaoh.xes2ray.proxy
 
 import io.github.gnadgnaoh.xes2ray.core.link.VlessLink
 import io.github.gnadgnaoh.xes2ray.core.model.Library
+import io.github.gnadgnaoh.xes2ray.core.model.Mode
 import io.github.gnadgnaoh.xes2ray.data.Store
-import java.io.File
 import java.util.concurrent.Executors
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -27,9 +27,10 @@ class ProxyTest {
     private val directory = kotlin.io.path.createTempDirectory("proxy").toFile()
     private val main = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
     private val scope = CoroutineScope(SupervisorJob() + main)
-    private val store = Store(File(directory, "library.json"), scope)
+    private val store = Store(directory, scope)
     private val daemon = FakeDaemon()
-    private val proxy = Proxy(store, scope, calm = 40, linger = 100, call = daemon::call)
+    private val vpn = FakeDaemon()
+    private val proxy = Proxy(store, scope, calm = 40, linger = 100) { mode, start -> if (mode.needsRoot) daemon.call() else vpn.find(start) }
 
     @After
     fun stop() {
@@ -151,6 +152,83 @@ class ProxyTest {
         assertEquals(5L, proxy.traffic.first().down)
         assertEquals(listOf("old\n", "new\n"), proxy.log.take(2).toList())
         while (daemon.asked.count { it == "log" } < 2) delay(10)
+    }
+
+    private fun useVpn() = store.change { it.copy(settings = it.settings.copy(mode = Mode.Vpn)) }
+
+    @Test
+    fun `a VPN needs no root`() = test {
+        useVpn()
+        proxy.enter()
+        assertFalse(until { it.status != null }.isOn)
+        assertEquals(0, vpn.calls)
+        proxy.switch(true)
+        until { it.isOn && it.wanted == null }
+        assertEquals(Root.Unknown, proxy.state.value.root)
+        assertTrue(store.loaded().on && !store.loaded().rooted)
+        assertEquals(0, daemon.calls)
+        assertEquals(listOf("start"), vpn.asked)
+        // Without its daemon there is no VPN any more.
+        vpn.end()
+        until { !it.isOn }
+        assertFalse(store.loaded().on)
+        proxy.switch(false)
+        delay(100)
+        assertNull(proxy.state.value.problem)
+        assertEquals(listOf("start"), vpn.asked)
+    }
+
+    @Test
+    fun `the daemon of a VPN may be about to end`() = test {
+        useVpn()
+        vpn.hurry = 1
+        proxy.switch(true)
+        until { it.isOn && it.wanted == null }
+        proxy.switch(false)
+        until { !it.isOn && it.wanted == null }
+        while (vpn.open > 0) delay(10)
+        vpn.hurry = 2
+        proxy.switch(true)
+        assertFalse(until { it.problem != null }.isOn)
+    }
+
+    @Test
+    fun `the proxy moves between root and VPN`() = test {
+        switchOn()
+        proxy.use(Mode.Bpf2socks)
+        while (daemon.asked.size < 2) delay(10)
+        proxy.use(Mode.Vpn)
+        while (vpn.asked.isEmpty()) delay(10)
+        until { it.isOn && it.wanted == null }
+        assertEquals(listOf("start", "start", "stop"), daemon.asked)
+        assertEquals(Mode.Vpn, store.loaded().settings.mode)
+        proxy.use(Mode.Tproxy)
+        while (daemon.asked.size < 4) delay(10)
+        until { it.isOn && it.wanted == null }
+        assertEquals(listOf("start", "stop"), vpn.asked)
+        proxy.switch(false)
+        until { !it.isOn && it.wanted == null }
+        // What was off stays off, unless the user asks for it.
+        proxy.use(Mode.Vpn)
+        while (store.loaded().settings.mode != Mode.Vpn) delay(10)
+        delay(100)
+        assertEquals(2, vpn.asked.size)
+        proxy.use(Mode.Tproxy)
+        proxy.use(Mode.Vpn, on = true)
+        while (vpn.asked.size < 3) delay(10)
+        until { it.isOn && it.wanted == null }
+    }
+
+    @Test
+    fun `the mode stays if the proxy cannot stop`() = test {
+        switchOn()
+        daemon.refusesToStop = true
+        proxy.use(Mode.Vpn)
+        assertEquals("not now", until { it.problem != null }.problem)
+        delay(100)
+        assertTrue(proxy.state.value.isOn)
+        assertEquals(Mode.Tproxy, store.loaded().settings.mode)
+        assertEquals(0, vpn.calls)
     }
 
     private companion object {

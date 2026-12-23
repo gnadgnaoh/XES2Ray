@@ -7,6 +7,7 @@ import io.github.gnadgnaoh.xes2ray.core.daemon.Plan
 import io.github.gnadgnaoh.xes2ray.core.daemon.Status
 import io.github.gnadgnaoh.xes2ray.core.daemon.Traffic
 import io.github.gnadgnaoh.xes2ray.core.json
+import io.github.gnadgnaoh.xes2ray.core.model.Mode
 import io.github.gnadgnaoh.xes2ray.data.Store
 import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
@@ -56,6 +57,9 @@ enum class Root {
     Missing,
 }
 
+/** There is no daemon, and nobody has asked to start one. */
+class Nobody : IOException("the proxy does not run")
+
 /** What the screens show about the proxy. */
 data class ProxyState(
     val root: Root = Root.Unknown,
@@ -80,12 +84,13 @@ class Proxy(
     private val calm: Long = 700,
     /** How long to keep the conversation when nobody looks any more. */
     private val linger: Long = 5_000,
-    private val call: () -> Partner,
+    /** Calls the daemon for this mode. If it does not have to start one, it may return null. */
+    private val call: (Mode, start: Boolean) -> Partner?,
 ) {
     private val current = MutableStateFlow(ProxyState())
     val state: StateFlow<ProxyState> = current.asStateFlow()
 
-    private var session: Deferred<Session>? = null
+    @Volatile private var session: Deferred<Session>? = null
     private var visitors = 0
     private var goodbye: Job? = null
 
@@ -112,28 +117,57 @@ class Proxy(
     fun enter() {
         visitors++
         goodbye?.cancel()
-        scope.launch { if (store.loaded().rooted) quietly { visit { session() } } }
+        scope.launch { look() }
+    }
+
+    /** Finds out how things are. Nobody is asked for root before the user wants the proxy. */
+    suspend fun look() {
+        val library = store.loaded()
+        if (library.rooted || !library.settings.mode.needsRoot) quietly { visit { session() } }
     }
 
     fun leave() {
         if (--visitors > 0) return
         goodbye = scope.launch {
             delay(linger)
-            quietly { session?.await()?.close() }
+            hangUp()
         }
     }
 
     fun switch(on: Boolean) {
+        scope.launch { turn(on) }
+    }
+
+    private suspend fun turn(on: Boolean) {
         current.update { it.copy(wanted = on, problem = null) }
-        scope.launch {
-            turns.withLock {
-                attempt {
-                    if (on) follow(Plan.of(store.loaded())) else ask("stop")
-                    // The answer comes before the news.
-                    withTimeoutOrNull(calm) { state.first { it.isOn == on } }
-                }
+        turns.withLock {
+            attempt {
+                follow(if (on) Plan.of(store.loaded()) else null)
+                // The answer comes before the news.
+                withTimeoutOrNull(calm) { state.first { it.isOn == on } }
             }
-            current.update { if (it.wanted == on) it.copy(wanted = null) else it }
+        }
+        current.update { if (it.wanted == on) it.copy(wanted = null) else it }
+    }
+
+    /**
+     * Changes the mode, and switches the proxy on if it was on before or if [on] says so. With root and
+     * without it there are different daemons, of which only one can be on.
+     */
+    fun use(mode: Mode, on: Boolean = false) {
+        scope.launch {
+            val before = store.loaded()
+            val moves = before.settings.mode.needsRoot != mode.needsRoot
+            val wasOn = if (state.value.status == null) before.on else state.value.isOn
+            if (moves) {
+                if (wasOn) turn(false)
+                // It says why it goes on.
+                if (state.value.isOn) return@launch
+                hangUp()
+                current.value = ProxyState()
+            }
+            store.change { it.copy(settings = it.settings.copy(mode = mode)) }
+            if (on || (moves && wasOn)) turn(true) else if (moves) look()
         }
     }
 
@@ -169,7 +203,10 @@ class Proxy(
     /** Has the daemon work as in [plan]. Without a server there is nothing to be on for. */
     private suspend fun follow(plan: Plan?) {
         try {
-            if (plan == null) ask("stop") else ask("start", AppJson.encodeToJsonElement(plan).jsonObject)
+            if (plan == null) ask("stop") else ask("start", AppJson.encodeToJsonElement(plan).jsonObject, start = true)
+        } catch (e: Nobody) {
+            // To be off nobody is needed.
+            if (plan != null) throw e
         } catch (e: Refusal) {
             refused = plan?.id
             throw e
@@ -190,7 +227,8 @@ class Proxy(
         // The state tells what there is to know.
     }
 
-    private suspend fun ask(method: String, params: JsonObject = EmptyObject): JsonElement = visit { session().ask(method, params) }
+    private suspend fun ask(method: String, params: JsonObject = EmptyObject, start: Boolean = false): JsonElement =
+        visit { session(start).ask(method, params) }
 
     private suspend fun <T> visit(action: suspend () -> T): T {
         visitors++
@@ -202,63 +240,85 @@ class Proxy(
         }
     }
 
-    private suspend fun session(): Session = (session ?: begin()).await()
+    private suspend fun session(start: Boolean = false): Session {
+        try {
+            return (session ?: begin(start)).await()
+        } catch (e: Nobody) {
+            if (!start) throw e
+        }
+        // Somebody has only looked whether there is a daemon, or it was about to end.
+        return begin(start = true).await()
+    }
+
+    /** Ends the conversation. What still comes from it does not count any more. */
+    private fun hangUp() {
+        val old = session ?: return
+        session = null
+        scope.launch { quietly { old.await().close() } }
+    }
 
     /** Begins a conversation. */
-    private fun begin(): Deferred<Session> {
+    private fun begin(start: Boolean): Deferred<Session> {
         val ready = CompletableDeferred<Session>()
         session = ready
         scope.launch {
             val began = System.nanoTime()
-            converse(ready)
+            converse(ready, store.loaded().settings.mode, start)
+            if (session !== ready) return@launch
             session = null
             // If the daemon has gone, somebody may still want to know how things are.
             if (System.nanoTime() - began < linger * 1_000_000) return@launch
             delay(calm)
-            if (visitors > 0 && session == null) begin()
+            if (visitors > 0 && session == null) begin(start = false)
         }
         return ready
     }
 
     /** Talks to the daemon until one side ends that. */
-    private suspend fun converse(ready: CompletableDeferred<Session>) {
-        current.update { if (it.root == Root.Granted) it else it.copy(root = Root.Asking) }
+    private suspend fun converse(ready: CompletableDeferred<Session>, mode: Mode, start: Boolean) {
+        if (mode.needsRoot) current.update { if (it.root == Root.Granted) it else it.copy(root = Root.Asking) }
         val partner = try {
-            withContext(Dispatchers.IO) { call() }
+            withContext(Dispatchers.IO) { call(mode, start) } ?: throw Nobody()
         } catch (e: IOException) {
-            return giveUp(ready, Root.Missing, e)
+            return giveUp(ready, mode, Root.Missing, e)
         }
-        val greeting = CompletableDeferred<IOException?>()
-        val end = CompletableDeferred<Unit>()
-        val session = Session(partner, heard = { greeting.complete(hear(it)) }, ended = { greeting.complete(it); end.complete(Unit) })
-        val failure = greeting.await()
-        if (failure == null) {
-            ready.complete(session)
-            end.await()
-        } else {
-            giveUp(ready, if (failure is Refusal) Root.Granted else Root.Denied, failure)
+        Session(partner) { if (session === ready) hear(it, mode) }.use {
+            try {
+                it.greet()
+            } catch (e: IOException) {
+                val why = if (mode.needsRoot || e is Refusal) e else Nobody()
+                return giveUp(ready, mode, if (e is Refusal) Root.Granted else Root.Denied, why)
+            }
+            ready.complete(it)
+            it.end()
         }
-        session.close()
+        // With root it may go on without us.
+        if (!mode.needsRoot && session === ready) isOff()
     }
 
-    private fun giveUp(ready: CompletableDeferred<Session>, root: Root, why: IOException) {
-        current.update { it.copy(root = root, problem = why.message) }
-        // Next time the user has to ask for it.
-        if (root != Root.Granted) store.change { it.copy(rooted = false) }
+    private fun giveUp(ready: CompletableDeferred<Session>, mode: Mode, root: Root, why: IOException) {
+        if (mode.needsRoot) {
+            current.update { it.copy(root = root, problem = why.message) }
+            // Next time the user has to ask for it.
+            if (root != Root.Granted) store.change { it.copy(rooted = false) }
+        } else {
+            isOff()
+            if (why !is Nobody) current.update { it.copy(problem = why.message) }
+        }
         ready.completeExceptionally(why)
     }
 
-    /** Returns what is wrong if there is no daemon. */
-    private fun hear(message: Message): IOException? {
+    /** The daemon of a VPN is gone, and with it the VPN. */
+    private fun isOff() = hear(Message.NewStatus(Status()), Mode.Vpn)
+
+    private fun hear(message: Message, mode: Mode) {
         when (message) {
             is Message.NewStatus -> {
-                current.update { it.copy(root = Root.Granted, status = message.status) }
-                store.change { it.copy(rooted = true, on = message.status.state != Status.State.Off) }
+                current.update { it.copy(root = if (mode.needsRoot) Root.Granted else it.root, status = message.status) }
+                store.change { it.copy(rooted = it.rooted || mode.needsRoot, on = message.status.state != Status.State.Off) }
             }
             is Message.NewLog -> lines.tryEmit(message.lines)
-            is Message.Failure -> return Refusal(message.reason)
             else -> {}
         }
-        return null
     }
 }

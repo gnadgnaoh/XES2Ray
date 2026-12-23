@@ -1,7 +1,5 @@
 package io.github.gnadgnaoh.xes2ray.proxy
 
-import android.net.LocalSocket
-import android.net.LocalSocketAddress
 import io.github.gnadgnaoh.xes2ray.core.Text
 import io.github.gnadgnaoh.xes2ray.core.check.Check
 import io.github.gnadgnaoh.xes2ray.core.check.Line
@@ -68,14 +66,8 @@ class Checks(
 }
 
 private fun connect(door: String, limit: Int): Line {
-    val socket = LocalSocket()
-    try {
-        socket.connect(LocalSocketAddress(door, LocalSocketAddress.Namespace.FILESYSTEM))
-        socket.soTimeout = limit
-    } catch (e: IOException) {
-        socket.close()
-        throw e
-    }
+    val socket = connectTo(door)
+    socket.soTimeout = limit
     return object : Line {
         override val input = socket.inputStream
         override val output = socket.outputStream

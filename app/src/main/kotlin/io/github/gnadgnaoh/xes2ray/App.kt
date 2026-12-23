@@ -2,11 +2,16 @@ package io.github.gnadgnaoh.xes2ray
 
 import android.app.Application
 import android.content.Context
+import android.content.Intent
+import android.os.SystemClock
 import io.github.gnadgnaoh.xes2ray.core.check.XrayProgram
+import io.github.gnadgnaoh.xes2ray.proxy.ChildProgram
+import io.github.gnadgnaoh.xes2ray.proxy.Listener
 import io.github.gnadgnaoh.xes2ray.proxy.Partner
-import io.github.gnadgnaoh.xes2ray.proxy.RootProgram
 import io.github.gnadgnaoh.xes2ray.system.ToggleTile
+import io.github.gnadgnaoh.xes2ray.vpn.ProxyVpn
 import java.io.File
+import java.io.IOException
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
@@ -14,21 +19,55 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 open class App : Application() {
-    lateinit var model: Model
-        private set
+    /** Everything behind the screens. The process of the VPN does without it. */
+    val model by lazy { Model(filesDir, cacheDir, XrayProgram(File(programs, "libxray.so")), MainScope(), ::vpn, ::daemon) }
 
     // Android only unpacks programs that look like libraries.
     private val programs get() = applicationInfo.nativeLibraryDir
 
     override fun onCreate() {
         super.onCreate()
-        model = Model(filesDir, cacheDir, XrayProgram(File(programs, "libxray.so")), MainScope(), ::daemon)
+        if (isForVpn()) return
         model.scope.launch {
             model.store.library.filterNotNull().map { it.on to it.server?.name }.distinctUntilChanged().collect { ToggleTile.update(this@App) }
         }
     }
 
-    protected open fun daemon(argument: String): Partner = RootProgram("exec '$programs/libxes2rayd.so' $argument")
+    /** Whether this is the process of [ProxyVpn]. */
+    private fun isForVpn() = File("/proc/self/cmdline").readText().substringBefore('\u0000').endsWith(":vpn")
+
+    protected open fun daemon(argument: String): Partner = ChildProgram(listOf("su", "-c", "exec '$programs/libxes2rayd.so' $argument"))
+
+    protected open fun vpn(start: Boolean): Partner? {
+        val door = File(ProxyVpn.homeIn(this), "ctl.sock").path
+        if (start) startVpn()
+        val end = SystemClock.elapsedRealtime() + PATIENCE
+        while (true) {
+            try {
+                return Listener(door)
+            } catch (e: IOException) {
+                if (!start) return null
+                // Usually it takes no more than a few tenths of a second.
+                if (SystemClock.elapsedRealtime() > end) throw IOException("the service with the VPN does not start", e)
+                Thread.sleep(20)
+            }
+        }
+    }
+
+    private fun startVpn() {
+        val intent = Intent(this, ProxyVpn::class.java).setAction(ProxyVpn.BY_SCREENS)
+        try {
+            startService(intent)
+        } catch (_: IllegalStateException) {
+            // Android thinks that nobody can see the app, so the service has to be seen.
+            startForegroundService(intent.putExtra(ProxyVpn.SEEN, true))
+        }
+    }
+
+    private companion object {
+        /** In milliseconds. */
+        const val PATIENCE = 10_000
+    }
 }
 
 val Context.model: Model get() = (applicationContext as App).model

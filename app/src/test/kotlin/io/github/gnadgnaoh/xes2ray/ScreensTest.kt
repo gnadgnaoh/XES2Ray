@@ -29,6 +29,7 @@ import io.github.gnadgnaoh.xes2ray.core.daemon.Status
 import io.github.gnadgnaoh.xes2ray.core.daemon.Traffic
 import io.github.gnadgnaoh.xes2ray.core.link.VlessLink
 import io.github.gnadgnaoh.xes2ray.core.model.Library
+import io.github.gnadgnaoh.xes2ray.core.model.Mode
 import io.github.gnadgnaoh.xes2ray.core.model.Route
 import io.github.gnadgnaoh.xes2ray.core.model.Rule
 import io.github.gnadgnaoh.xes2ray.core.model.Server
@@ -61,7 +62,7 @@ class ScreensTest {
     private val directory = kotlin.io.path.createTempDirectory("screens").toFile()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val daemon = FakeDaemon()
-    private val model = Model(directory, directory, XrayProgram(File("/nothing")), scope) { daemon.call() }
+    private val model = Model(directory, directory, XrayProgram(File("/nothing")), scope, vpn = { daemon.call() }) { daemon.call() }
 
     @After
     fun stop() {
@@ -114,6 +115,38 @@ class ScreensTest {
         daemon.traffic = Traffic(23_556_789, 347_678_901)
         compose.mainClock.advanceTimeBy(1500)
         picture("home-on")
+    }
+
+    @Test
+    fun `home tells why it is not on`() {
+        show { it.withServers() }
+        fun fail(reason: () -> Unit) {
+            compose.runOnUiThread {
+                reason()
+                model.proxy.switch(true)
+            }
+            until { model.proxy.state.value.run { wanted == null && problem != null } }
+        }
+        fail { daemon.failure = "none" }
+        picture("home-no-root")
+        fail {
+            daemon.failure = null
+            daemon.refuses = "Wrong"
+            model.store.change { Library().plus(listOf(VlessLink.read("vless://$ID@a.example.com:80#Wrong"))) }
+        }
+        picture("home-wrong-server")
+        open("Sửa máy chủ")
+        compose.onNodeWithText("vless://", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("a.example.com").assertExists()
+    }
+
+    @Test
+    fun `settings without root`() {
+        show { it.withServers().copy(settings = Settings(mode = Mode.Vpn, hotspot = true)) }
+        open("Cài đặt")
+        picture("settings-vpn")
+        open("Chế độ")
+        picture("settings-mode")
     }
 
     @Test

@@ -3,8 +3,11 @@ package io.github.gnadgnaoh.xes2ray.system
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.net.VpnService
 import android.util.Log
+import io.github.gnadgnaoh.xes2ray.Model
 import io.github.gnadgnaoh.xes2ray.model
+import io.github.gnadgnaoh.xes2ray.vpn.ProxyVpn
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -17,18 +20,28 @@ class StartReceiver : BroadcastReceiver() {
         val result = goAsync()
         model.scope.launch {
             val library = model.store.loaded()
-            if (library.rooted) {
-                // The daemon itself remembers whether there is something to do.
-                withContext(Dispatchers.IO) {
-                    try {
-                        model.daemon("boot").use { it.lastWords }
-                    } catch (e: IOException) {
-                        Log.w("XES2Ray", "no root", e)
-                    }
+            val goesOn = library.on && (library.settings.autostart || intent.action != Intent.ACTION_BOOT_COMPLETED)
+            when {
+                // The user may have taken back the permission.
+                !library.settings.mode.needsRoot && goesOn && VpnService.prepare(context) == null -> {
+                    context.startForegroundService(Intent(context, ProxyVpn::class.java))
                 }
-                if (intent.action == Intent.ACTION_BOOT_COMPLETED) model.store.change { it.copy(on = it.on && it.settings.autostart) }
+                !library.settings.mode.needsRoot -> model.proxy.look()
+                library.rooted -> {
+                    // The daemon itself remembers whether there is something to do.
+                    callDaemon(model)
+                    model.store.change { it.copy(on = goesOn) }
+                }
             }
             result.finish()
+        }
+    }
+
+    private suspend fun callDaemon(model: Model) = withContext(Dispatchers.IO) {
+        try {
+            model.daemon("boot").use { it.lastWords }
+        } catch (e: IOException) {
+            Log.w("XES2Ray", "no root", e)
         }
     }
 }

@@ -19,10 +19,16 @@ import kotlinx.serialization.json.jsonObject
 
 /** Follows every plan, in name only. */
 class FakeDaemon {
+    /** One for a VPN only runs after somebody has started it. */
+    @Volatile var runs = false
+
+    /** How many conversations it is going to end before it says anything. */
+    @Volatile var hurry = 0
     @Volatile var calls = 0
     @Volatile var open = 0
     @Volatile var failure: String? = null
     @Volatile var refuses: String? = null
+    @Volatile var refusesToStop = false
     val asked = CopyOnWriteArrayList<String>()
 
     /** What a plan does not tell. */
@@ -40,7 +46,19 @@ class FakeDaemon {
         return Conversation().also { line = it }
     }
 
+    fun find(start: Boolean): Partner? {
+        runs = runs || start
+        return if (runs) call() else null
+    }
+
     fun hangUp() = line!!.end()
+
+    /** With all it knew. */
+    fun end() {
+        runs = false
+        status = Status()
+        hangUp()
+    }
 
     private inner class Conversation : Partner {
         private val up = Pipe.open()
@@ -56,7 +74,7 @@ class FakeDaemon {
             thread(isDaemon = true) {
                 open++
                 try {
-                    if (failure == "failure") say(json("event" to "failure", "data" to "cannot start")) else if (failure == null) serve()
+                    if (failure == "failure") say(json("event" to "failure", "data" to "cannot start")) else if (failure == null && hurry-- <= 0) serve()
                 } catch (_: IOException) {
                     // The app has hung up.
                 }
@@ -72,7 +90,7 @@ class FakeDaemon {
                 asked += call.text("method")!!
                 val result = when (call.text("method")) {
                     "start" -> start(call.obj("params")!!)
-                    "stop" -> Status().also { status = it }.let { json("result" to json()) }
+                    "stop" -> stop()
                     "traffic" -> json("result" to AppJson.encodeToJsonElement(traffic)).also { asked -= "traffic" }
                     else -> json("result" to log)
                 }
@@ -86,6 +104,12 @@ class FakeDaemon {
             val name = plan.text("name")
             if (name == refuses) return json("error" to "no $name")
             status = example.copy(plan = plan.text("id"), name = name)
+            return json("result" to json())
+        }
+
+        private fun stop(): JsonObject {
+            if (refusesToStop) return json("error" to "not now")
+            status = Status()
             return json("result" to json())
         }
 

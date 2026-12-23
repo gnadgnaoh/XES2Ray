@@ -58,6 +58,7 @@ import io.github.gnadgnaoh.xes2ray.core.daemon.Status
 import io.github.gnadgnaoh.xes2ray.core.daemon.Traffic
 import io.github.gnadgnaoh.xes2ray.core.model.Library
 import io.github.gnadgnaoh.xes2ray.core.model.Mode
+import io.github.gnadgnaoh.xes2ray.core.schema.problemsOf
 import io.github.gnadgnaoh.xes2ray.core.schema.summaryOf
 import io.github.gnadgnaoh.xes2ray.proxy.ProxyState
 import io.github.gnadgnaoh.xes2ray.proxy.Root
@@ -70,14 +71,18 @@ import kotlinx.coroutines.flow.runningFold
 @Composable
 fun Home(model: Model, library: Library, go: (Place) -> Unit, showServers: () -> Unit) {
     val state by model.proxy.state.collectAsStateWithLifecycle()
+    val withVpn = rememberVpnPermission(model)
     // Without it nobody hears when the proxy has failed. Android asks only until it got an answer.
     val notifications = rememberLauncherForActivityResult(RequestPermission()) {}
     fun switch(on: Boolean) {
         val server = library.server ?: return showServers()
-        model.proxy.switch(on)
-        if (!on) return
-        if (server.id !in library.checks) model.checks.start(listOf(server.id))
-        if (Build.VERSION.SDK_INT >= 33) notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+        if (!on) return model.proxy.switch(false)
+        val start = {
+            model.proxy.switch(true)
+            if (server.id !in library.checks) model.checks.start(listOf(server.id))
+            if (Build.VERSION.SDK_INT >= 33) notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (library.settings.mode.needsRoot) start() else withVpn(start)
     }
     Scaffold(
         topBar = {
@@ -95,7 +100,7 @@ fun Home(model: Model, library: Library, go: (Place) -> Unit, showServers: () ->
                 PowerButton(state, on) { switch(!on) }
                 Headline(state, on, library.settings.mode)
             }
-            Problems(model, state) { go(Place.Log) }
+            Problems(model, library, state, go) { withVpn { model.proxy.use(Mode.Vpn, on = true) } }
             ServerCard(model, library, showServers)
             TrafficCard(model, state)
         }
@@ -177,9 +182,10 @@ private val ticks = flow {
 }
 
 @Composable
-private fun Problems(model: Model, state: ProxyState, showLog: () -> Unit) {
+private fun Problems(model: Model, library: Library, state: ProxyState, go: (Place) -> Unit, useVpn: () -> Unit) {
     val problem = state.problem
     val status = state.status
+    val showLog = t("Open the log", "Mở nhật ký") to { go(Place.Log) }
     when {
         state.wanted != null -> {}
         state.root == Root.Missing || state.root == Root.Denied -> ProblemCard(
@@ -193,13 +199,24 @@ private fun Problems(model: Model, state: ProxyState, showLog: () -> Unit) {
                 )
             },
             problem,
-            close = model.proxy::forget,
+            t("Go without root", "Dùng không cần root") to useVpn,
+            model.proxy::forget,
         )
-        problem != null -> ProblemCard(
-            if (state.isOn) t("The change was not applied", "Thay đổi chưa được áp dụng") else t("It could not be switched on", "Không bật được"),
-            if (state.isOn) t("The proxy goes on as before.", "Proxy vẫn chạy như trước.") else null,
-            problem, showLog, model.proxy::forget,
-        )
+        problem != null -> {
+            // Mostly it is the server that makes no sense, which Xray says in its own words.
+            val server = library.server
+            val mistake = remember(server) { server?.let { problemsOf(it.outbound).firstOrNull() } }
+            ProblemCard(
+                if (state.isOn) t("The change was not applied", "Thay đổi chưa được áp dụng") else t("It could not be switched on", "Không bật được"),
+                listOfNotNull(
+                    mistake?.what?.here?.let { "$it." },
+                    if (state.isOn) t("The proxy goes on as before.", "Proxy vẫn chạy như trước.") else null,
+                ).joinToString(" ").ifEmpty { null },
+                problem,
+                if (mistake == null) showLog else t("Edit the server", "Sửa máy chủ") to { go(Place.Editor(server!!.id)) },
+                model.proxy::forget,
+            )
+        }
         status?.problem != null -> ProblemCard(
             t("The proxy has stopped", "Proxy đã dừng"), t("It is tried again from time to time.", "App vẫn đang thử lại theo từng đợt."),
             status.problem, showLog,
@@ -220,7 +237,7 @@ private fun ProblemCard(
     title: String,
     text: String?,
     details: String?,
-    showLog: (() -> Unit)? = null,
+    button: Pair<String, () -> Unit>? = null,
     close: (() -> Unit)? = null,
     serious: Boolean = true,
 ) {
@@ -235,7 +252,7 @@ private fun ProblemCard(
                 Text(title, style = MaterialTheme.typography.titleMedium)
                 if (text != null) Text(text, style = MaterialTheme.typography.bodyMedium)
                 if (!details.isNullOrBlank()) Details(details)
-                if (showLog != null) FilledTonalButton(showLog, Modifier.padding(top = 8.dp)) { Text(t("Open the log", "Mở nhật ký")) }
+                if (button != null) FilledTonalButton(button.second, Modifier.padding(top = 8.dp)) { Text(button.first) }
             }
             if (close != null) IconButton(close, Modifier.size(24.dp)) { Icon(R.drawable.ic_close, t("Close", "Đóng")) }
         }

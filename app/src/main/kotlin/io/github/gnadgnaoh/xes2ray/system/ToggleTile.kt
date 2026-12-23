@@ -5,10 +5,12 @@ import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.net.VpnService
 import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import io.github.gnadgnaoh.xes2ray.MainActivity
+import io.github.gnadgnaoh.xes2ray.core.model.Library
 import io.github.gnadgnaoh.xes2ray.model
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.combine
@@ -34,9 +36,14 @@ class ToggleTile : TileService() {
 
     override fun onClick() {
         val library = model.store.library.value ?: return
+        val on = model.proxy.state.value.wanted ?: library.on
         // Only the app can explain what is missing.
-        if (library.server == null || !library.rooted) return open()
-        model.proxy.switch(!(model.proxy.state.value.wanted ?: library.on))
+        if (on || isReady(library)) model.proxy.switch(!on) else open()
+    }
+
+    private fun isReady(library: Library): Boolean {
+        if (library.server == null) return false
+        return if (library.settings.mode.needsRoot) library.rooted else VpnService.prepare(this) == null
     }
 
     private fun show(on: Boolean, busy: Boolean, server: String?) {

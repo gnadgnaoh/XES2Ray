@@ -8,6 +8,7 @@ import android.os.Looper
 import android.service.quicksettings.Tile
 import io.github.gnadgnaoh.xes2ray.core.link.VlessLink
 import io.github.gnadgnaoh.xes2ray.core.model.Library
+import io.github.gnadgnaoh.xes2ray.core.model.Mode
 import io.github.gnadgnaoh.xes2ray.core.model.Server
 import io.github.gnadgnaoh.xes2ray.core.model.Settings
 import io.github.gnadgnaoh.xes2ray.core.model.WhenDown
@@ -15,8 +16,10 @@ import io.github.gnadgnaoh.xes2ray.proxy.FakeDaemon
 import io.github.gnadgnaoh.xes2ray.proxy.Partner
 import io.github.gnadgnaoh.xes2ray.system.StartReceiver
 import io.github.gnadgnaoh.xes2ray.system.ToggleTile
+import io.github.gnadgnaoh.xes2ray.vpn.ProxyVpn
 import java.lang.reflect.Proxy
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -25,16 +28,20 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowVpnService
 import org.robolectric.util.ReflectionHelpers
 
 class TestApp : App() {
     val daemon = FakeDaemon()
+    val daemonForVpn = FakeDaemon()
     val arguments = mutableListOf<String>()
 
     override fun daemon(argument: String): Partner {
         synchronized(arguments) { arguments += argument }
         return daemon.call()
     }
+
+    override fun vpn(start: Boolean) = daemonForVpn.find(start)
 }
 
 /** What Android starts without the user opening the app. */
@@ -74,7 +81,6 @@ class SystemTest {
 
     @Test
     fun `the tile opens the app if something is missing`() {
-        change { Library(rooted = true) }
         val tile = Robolectric.setupService(ToggleTile::class.java)
         var opened: PendingIntent? = null
         val android = Class.forName("android.service.quicksettings.IQSService")
@@ -83,8 +89,20 @@ class SystemTest {
             null
         }
         ReflectionHelpers.setField(tile, "mService", system)
+        val vpn = Settings(mode = Mode.Vpn)
+        ShadowVpnService.setPrepareResult(Intent("ask"))
+        for (library in listOf(Library(rooted = true), Library(listOf(server), "a"), Library(listOf(server), "a", settings = vpn))) {
+            change { library }
+            tile.onClick()
+            assertEquals(MainActivity::class.java.name, shadowOf(opened).savedIntent.component!!.className)
+            opened = null
+        }
+        ShadowVpnService.setPrepareResult(null)
         tile.onClick()
-        assertEquals(MainActivity::class.java.name, shadowOf(opened).savedIntent.component!!.className)
+        until("on") { app.model.store.library.value?.on == true }
+        assertEquals(listOf("start"), app.daemonForVpn.asked)
+        assertEquals(0, app.daemon.calls)
+        assertNull(opened)
     }
 
     @Test
@@ -97,6 +115,26 @@ class SystemTest {
         app.sendBroadcast(Intent(app, StartReceiver::class.java).setAction(Intent.ACTION_BOOT_COMPLETED))
         until("off, as it does not start by itself") { app.model.store.library.value?.on == false }
         assertEquals(listOf("boot"), app.arguments)
+    }
+
+    @Test
+    fun `the VPN goes on after a restart`() {
+        val settings = Settings(mode = Mode.Vpn, autostart = true)
+        val restart = Intent(app, StartReceiver::class.java).setAction(Intent.ACTION_BOOT_COMPLETED)
+        change { Library(listOf(server), "a", settings = settings, on = true) }
+        ShadowVpnService.setPrepareResult(null)
+        app.sendBroadcast(restart)
+        until("the service has started") { shadowOf(app).nextStartedService?.component?.className == ProxyVpn::class.java.name }
+        // It does not without the setting, or if the user does not allow it any more.
+        change { it.copy(settings = settings.copy(autostart = false)) }
+        app.sendBroadcast(restart)
+        until("off") { app.model.store.library.value?.on == false }
+        change { it.copy(settings = settings, on = true) }
+        ShadowVpnService.setPrepareResult(Intent("ask"))
+        app.sendBroadcast(restart)
+        until("off again") { app.model.store.library.value?.on == false }
+        assertNull(shadowOf(app).nextStartedService)
+        assertEquals(emptyList<String>(), app.arguments)
     }
 
     @Test

@@ -1,5 +1,8 @@
 package io.github.gnadgnaoh.xes2ray.ui
 
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.provider.Settings.ACTION_VPN_SETTINGS
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -7,8 +10,10 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
 import io.github.gnadgnaoh.xes2ray.Model
 import io.github.gnadgnaoh.xes2ray.R
+import io.github.gnadgnaoh.xes2ray.core.config.XrayConfig
 import io.github.gnadgnaoh.xes2ray.core.model.AppFilter
 import io.github.gnadgnaoh.xes2ray.core.model.Auto
 import io.github.gnadgnaoh.xes2ray.core.model.Library
@@ -23,6 +28,7 @@ fun Model.set(change: Settings.() -> Settings) = store.change { it.copy(settings
 @Composable
 fun SettingsPage(model: Model, library: Library, go: (Place) -> Unit) {
     val settings = library.settings
+    val withVpn = rememberVpnPermission(model)
     val scroll = TopAppBarDefaults.pinnedScrollBehavior()
     Scaffold(
         Modifier.nestedScroll(scroll.nestedScrollConnection),
@@ -31,22 +37,30 @@ fun SettingsPage(model: Model, library: Library, go: (Place) -> Unit) {
     ) { padding ->
         Contents(padding) {
             Group(t("Proxy", "Proxy")) {
-                ChoiceEntry(t("Mode", "Chế độ"), R.drawable.ic_vpn, modes(), settings.mode) { model.set { copy(mode = it) } }
+                ChoiceEntry(t("Mode", "Chế độ"), R.drawable.ic_vpn, modes(), settings.mode) {
+                    // What is off need not bother anybody before it is switched on.
+                    if (it.needsRoot || !library.on) model.proxy.use(it) else withVpn { model.proxy.use(it) }
+                }
                 ChoiceEntry(t("Networks", "Mạng áp dụng"), R.drawable.ic_wifi, networks(), settings.networks) { model.set { copy(networks = it) } }
                 Entry(t("Apps", "Ứng dụng"), appsText(settings), R.drawable.ic_apps) { go(Place.Apps) }
                 SwitchEntry(
                     t("Shared connection", "Mạng chia sẻ"),
-                    t("Devices on the hotspot, USB or Bluetooth of this phone use the proxy, too", "Thiết bị dùng điểm phát sóng, USB hoặc Bluetooth của máy này cũng đi qua proxy"),
-                    R.drawable.ic_hotspot, settings.hotspot,
+                    if (settings.mode.needsRoot) {
+                        t("Devices on the hotspot, USB or Bluetooth of this phone use the proxy, too", "Thiết bị dùng điểm phát sóng, USB hoặc Bluetooth của máy này cũng đi qua proxy")
+                    } else {
+                        t("Android does not let them into a VPN. This needs a mode with root.", "Android không cho các thiết bị đó vào VPN. Cần một chế độ có root.")
+                    },
+                    R.drawable.ic_hotspot, settings.hotspot && settings.mode.needsRoot, settings.mode.needsRoot,
                 ) { model.set { copy(hotspot = it) } }
                 SwitchEntry(
                     t("Start with the phone", "Tự bật khi khởi động"), t("If it was on before", "Nếu trước đó đang bật"),
                     R.drawable.ic_power, settings.autostart,
                 ) { model.set { copy(autostart = it) } }
+                if (!settings.mode.needsRoot) AlwaysOn()
             }
             Group(t("Traffic", "Lưu lượng")) {
                 Entry(t("Rules", "Quy tắc"), rulesText(settings), R.drawable.ic_rules) { go(Place.Rules) }
-                Entry("DNS", settings.dns.remote.ifEmpty { listOf("1.1.1.1", "8.8.8.8") }.joinToString(), R.drawable.ic_web) { go(Place.Dns) }
+                Entry("DNS", settings.dns.remote.ifEmpty { XrayConfig.USUAL_DNS }.joinToString { it.removePrefix("tcp://") }, R.drawable.ic_web) { go(Place.Dns) }
                 ChoiceEntry(
                     t("QUIC in apps", "QUIC trong app"), R.drawable.ic_bolt,
                     listOf(
@@ -88,12 +102,29 @@ fun SettingsPage(model: Model, library: Library, go: (Place) -> Unit) {
 }
 
 @Composable
+private fun AlwaysOn() {
+    val context = LocalContext.current
+    Entry(
+        t("Always-on VPN", "VPN luôn bật"),
+        t("In the settings of Android. It can also block everything outside of the VPN.", "Nằm trong cài đặt của Android, có thể chặn mọi kết nối ngoài VPN."),
+        R.drawable.ic_settings,
+    ) {
+        try {
+            context.startActivity(Intent(ACTION_VPN_SETTINGS))
+        } catch (_: ActivityNotFoundException) {
+            // Nobody has seen such a phone yet.
+        }
+    }
+}
+
+@Composable
 private fun modes() = listOf(
     Choice(Mode.Tproxy, nameOf(Mode.Tproxy), t("Fits almost every phone. The kernel hands connections to Xray unchanged.", "Hợp với hầu hết điện thoại. Nhân Linux giao thẳng kết nối cho Xray.")),
     Choice(
         Mode.Bpf2socks, nameOf(Mode.Bpf2socks),
         t("Without firewall rules, through BPF. Needs Linux 5.2, or an older kernel with these parts added.", "Không dùng luật tường lửa mà dùng BPF. Cần nhân Linux 5.2 trở lên, hoặc nhân cũ đã được bổ sung."),
     ),
+    Choice(Mode.Vpn, nameOf(Mode.Vpn), t("The only one without root. Android shows a key while it is on.", "Chế độ duy nhất không cần root. Android hiện biểu tượng chìa khóa khi đang bật.")),
 )
 
 @Composable

@@ -25,11 +25,13 @@ class Model(
     cache: File,
     val xray: XrayProgram,
     val scope: CoroutineScope,
+    /** Calls the daemon of a VPN. If there is none, it is started or this returns null. */
+    private val vpn: (start: Boolean) -> Partner?,
     /** Runs xes2rayd as root with this argument. */
     val daemon: (String) -> Partner,
 ) {
-    val store = Store(File(files, "library.json"), scope)
-    val proxy = Proxy(store, scope) { daemon("ctl") }
+    val store = Store(files, scope)
+    val proxy = Proxy(store, scope) { mode, start -> if (mode.needsRoot) daemon("ctl") else vpn(start) }
     val checks = Checks(store, scope, xray, cache)
     val subscriptions = Subscriptions(store, scope, "XES2Ray/${BuildConfig.VERSION_NAME}", ::tell)
 
