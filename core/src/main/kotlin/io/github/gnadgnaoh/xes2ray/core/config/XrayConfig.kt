@@ -144,23 +144,26 @@ class XrayConfig(
 
     private fun entrances(): List<JsonObject> {
         val sniffing = json("enabled" to true, "destOverride" to listOf("http", "tls", "quic"))
-        fun transparent(tag: String, address: String, networks: String) = json(
+        fun handedOver(tag: String, address: String, networks: String, way: String = "tproxy") = json(
             "tag" to tag, "listen" to address, "port" to 1, "protocol" to "tunnel",
             "settings" to json("allowedNetwork" to networks, "followRedirect" to true),
-            "sniffing" to sniffing.takeIf { networks != "udp" },
-            "streamSettings" to json("sockopt" to json("tproxy" to "tproxy")),
+            "sniffing" to sniffing.takeIf { !tag.startsWith("dns") },
+            "streamSettings" to json("sockopt" to json("tproxy" to way)),
         )
+        fun transparent(version: String, address: String, networks: String = "tcp,udp") =
+            listOf(handedOver("tproxy$version", address, networks), handedOver("dns$version", address, "udp"))
         return when (settings.mode) {
-            Mode.Tproxy -> listOf("4" to "127.0.0.1", "6" to "::1").flatMap { (version, address) ->
-                listOf(transparent("tproxy$version", address, "tcp,udp"), transparent("dns$version", address, "udp"))
-            }
-            Mode.Bpf2socks -> listOf(
+            Mode.Tproxy -> transparent("4", "127.0.0.1") + transparent("6", "::1")
+            // Clients of the hotspot are sent to the address that the phone has there.
+            Mode.Redirect -> listOf(handedOver("redirect4", if (settings.hotspot) "0.0.0.0" else "127.0.0.1", "tcp", "redirect")) +
+                transparent("4", "127.0.0.1", "udp") + transparent("6", "::1")
+            Mode.Bpf2socks, Mode.Tun2socks -> listOf(
                 json(
                     "tag" to "socks", "listen" to "127.0.0.1", "port" to 1, "protocol" to "socks",
                     "settings" to json("auth" to "noauth", "udp" to true), "sniffing" to sniffing,
                 ),
             )
-            Mode.Vpn -> listOf(
+            Mode.Tun, Mode.Vpn -> listOf(
                 json("tag" to "tun", "protocol" to "tun", "settings" to json("name" to "tun0", "MTU" to MTU), "sniffing" to sniffing),
             )
         }
@@ -220,8 +223,8 @@ class XrayConfig(
             // usual. A connection with a name is one the user has set up.
             add(rule(PROXY, "port" to 853, "domain" to listOf("regexp:.")))
             add(rule(BLOCK, "port" to 853))
-            // With TPROXY the firewall refuses it, so that this does not depend on the server.
-            if (settings.mode != Mode.Tproxy && !allowsQuic(server)) add(rule(BLOCK_UDP, "network" to "udp", "port" to 443))
+            // In the other modes the firewall refuses it, so that this does not depend on the server.
+            if (settings.mode in listOf(Mode.Bpf2socks, Mode.Vpn) && !allowsQuic(server)) add(rule(BLOCK_UDP, "network" to "udp", "port" to 443))
             if (settings.pushDirect) add(rule(DIRECT, "network" to "tcp", "port" to PUSH_PORTS))
             for (rule in settings.rules) if (rule.enabled) addAll(custom(rule))
             add(rule(PROXY, "network" to "tcp,udp"))

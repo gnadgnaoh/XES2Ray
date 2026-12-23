@@ -9,6 +9,15 @@ enum class Mode {
     /** Root: the kernel hands connections to Xray unchanged. */
     @SerialName("tproxy") Tproxy,
 
+    /** Root: the same, but TCP gets another destination on its way. */
+    @SerialName("redirect") Redirect,
+
+    /** Root: connections leave through a network device from which Xray reads the packets. */
+    @SerialName("tun") Tun,
+
+    /** Root: the same with hev-socks5-tunnel, which passes connections on to Xray. */
+    @SerialName("tun2socks") Tun2socks,
+
     /** Root: BPF programs lead connections to bpf2socks, which passes them on to Xray. */
     @SerialName("bpf2socks") Bpf2socks,
 
@@ -97,6 +106,8 @@ data class Dns(
 data class Settings(
     val mode: Mode = Mode.Tproxy,
     val networks: Networks = Networks.All,
+    /** Names of Wi-Fi networks that do without the proxy. */
+    val directWifi: Set<String> = emptySet(),
     val appFilter: AppFilter = AppFilter.Exclude,
     val apps: Set<String> = emptySet(),
     val hotspot: Boolean = false,

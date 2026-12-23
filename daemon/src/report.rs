@@ -1,9 +1,11 @@
 //! What somebody needs to find out why something does not work on this phone: how things are at the
 //! moment, and everything that was written down. The daemon need not run for this.
 
-use std::io::{self, Write};
+use std::collections::VecDeque;
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,7 +18,7 @@ const QUESTIONS: [&str; 4] = [
     "date -u; uname -a; uptime; id; cat /proc/self/attr/current; echo; getenforce",
     r"getprop | grep -E '\[(ro\.product\.(brand|model|device)|ro\.build\.(fingerprint|display\.id|version\..*)|ro\.board\.platform|init\.svc\.netd|sys\.boot\.reason|persist\.device_config\..*(dns|connectivity|tether).*)\]'",
     "ip -s address; ip rule; ip -6 rule; ip route show table all; ip -6 route show table all",
-    "ps -A -o USER,PID,PPID,S,RSS,ETIME,TIME,ARGS | grep -E '^USER|^root|^8642|x(es2)?ray|bpf2socks'",
+    "ps -A -o USER,PID,PPID,S,RSS,ETIME,TIME,ARGS | grep -E '^USER|^root|^8642|x(es2)?ray|bpf2socks|hev'",
 ];
 
 /// Only root gets answers to these.
@@ -46,11 +48,38 @@ const FOR_ROOT: [&str; 22] = [
     "cat /data/system/packages.list | cut -d ' ' -f 1,2",
 ];
 
-/// What Android and its apps have written, first the part that is about networks.
-const LOGCAT: [&str; 2] = [
-    "logcat -d -v threadtime -v UTC -b main,system,crash,events | grep -iE 'xes2ray|xray|netd|resolv|dns|networkmonitor|networkstack|connectivity|vpn|tether|iptables|bpf|magisk|kernelsu|apatch|am_kill|am_proc|androidruntime|fatal|lmkd|dctracker|datanetwork|ipclient' | tail -n 12000",
-    "logcat -d -v threadtime -v UTC -t 4000",
+/// What Android and its apps have written lately.
+const LATEST: &str = "logcat -d -v threadtime -v UTC -t 4000";
+
+/// The same since the phone has started, or since there is no more room for it.
+const LOGCAT: &str = "logcat -d -v threadtime -v UTC -b main,system,crash,events";
+
+/// What matters in there.
+const TOPICS: [&str; 22] = [
+    "xes2ray",
+    "xray",
+    "netd",
+    "resolv",
+    "dns",
+    "networkmonitor",
+    "networkstack",
+    "connectivity",
+    "vpn",
+    "tether",
+    "iptables",
+    "bpf",
+    "magisk",
+    "kernelsu",
+    "apatch",
+    "am_kill",
+    "am_proc",
+    "androidruntime",
+    "fatal",
+    "dctracker",
+    "datanetwork",
+    "ipclient",
 ];
+const MOST: usize = 12_000;
 
 const PATIENCE: Duration = Duration::from_secs(15);
 
@@ -58,11 +87,53 @@ const PATIENCE: Duration = Duration::from_secs(15);
 pub fn write(places: impl Iterator<Item = String>) -> Result<()> {
     let is_root = unsafe { libc::geteuid() } == 0;
     let (more, home) = if is_root { (&FOR_ROOT[..], Some(state::DIRECTORY.to_owned())) } else { (&[][..], None) };
-    for question in QUESTIONS.iter().chain(more).chain(&LOGCAT) {
+    for question in QUESTIONS.iter().chain(more) {
         ask(question)?;
     }
+    ask_for_topics()?;
+    ask(LATEST)?;
     for place in home.into_iter().chain(places) {
         ask(&format!("cd '{place}' && ls -l && cat log.old.txt log.txt"))?;
+    }
+    Ok(())
+}
+
+/// All programs of a question are in one group, which can be stopped as a whole.
+fn shell(question: &str) -> Command {
+    let mut shell = Command::new("sh");
+    shell.args(["-c", &format!("({question}) 2>&1")]).stdin(Stdio::null()).process_group(0);
+    shell
+}
+
+/// The `grep` of some phones takes too long for the whole log.
+fn ask_for_topics() -> Result<()> {
+    let mut output = io::stdout();
+    writeln!(output, "\n===== {LOGCAT}, only lines about {}", TOPICS.join(", "))?;
+    let mut shell = shell(LOGCAT).stdout(Stdio::piped()).spawn()?;
+    let group = shell.id() as i32;
+    let (done, end) = mpsc::channel::<()>();
+    let watch = thread::spawn(move || {
+        if end.recv_timeout(PATIENCE) == Err(RecvTimeoutError::Timeout) {
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+        }
+    });
+    let mut found = VecDeque::new();
+    for line in BufReader::new(shell.stdout.take().unwrap()).split(b'\n') {
+        let line = line?;
+        let text = String::from_utf8_lossy(&line).to_ascii_lowercase();
+        if TOPICS.iter().any(|topic| text.contains(topic)) {
+            found.push_back(line);
+            if found.len() > MOST {
+                found.pop_front();
+            }
+        }
+    }
+    drop(done);
+    watch.join().unwrap();
+    shell.wait()?;
+    for line in found {
+        output.write_all(&line)?;
+        output.write_all(b"\n")?;
     }
     Ok(())
 }
@@ -72,9 +143,7 @@ fn ask(question: &str) -> Result<()> {
     writeln!(output, "\n===== {question}")?;
     output.flush()?;
     let started = Instant::now();
-    // All programs of a question are in one group, which can be stopped as a whole.
-    let mut shell =
-        Command::new("sh").args(["-c", &format!("({question}) 2>&1")]).stdin(Stdio::null()).process_group(0).spawn()?;
+    let mut shell = shell(question).spawn()?;
     while shell.try_wait()?.is_none() {
         if started.elapsed() > PATIENCE {
             unsafe { libc::kill(-(shell.id() as i32), libc::SIGKILL) };

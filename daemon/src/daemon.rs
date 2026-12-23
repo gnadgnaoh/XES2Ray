@@ -125,7 +125,7 @@ fn serve(
 ) -> Result<()> {
     let signals = sys::signal_fd(&[libc::SIGTERM, libc::SIGINT, libc::SIGHUP])?;
     poll.add(&signals, SIGNALS)?;
-    info!("xes2rayd {} starts. {}", env!("CARGO_PKG_VERSION"), android::describe());
+    info!("xes2rayd {} starts. {}", option_env!("XES_VERSION").unwrap_or("of nobody"), android::describe());
     let mut engine = Engine::new(poll.clone(), &programs()?, way, state)?;
     let mut server = Server::new(poll.clone(), Path::new("ctl.sock"))?;
     match owner {

@@ -73,17 +73,44 @@ const MOBILE: u32 = 100;
 const WIFI: u32 = 101;
 
 /// How connections get from the apps to Xray. There is a phone for each.
-const MODES: [&str; 3] = ["tproxy", "bpf2socks", "vpn"];
+const MODES: [&str; 6] = ["tproxy", "redirect", "tun", "tun2socks", "bpf2socks", "vpn"];
 const MODE: &str = "PHONE_MODE";
 
+/// Names of the only sections that shall run, with commas in between.
+const PARTS: &str = "PHONE_PARTS";
+
+fn mode() -> &'static str {
+    static NAME: LazyLock<String> = LazyLock::new(|| std::env::var(MODE).unwrap());
+    &NAME
+}
+
 fn bridge() -> bool {
-    static BRIDGE: LazyLock<bool> = LazyLock::new(|| std::env::var(MODE).is_ok_and(|mode| mode == "bpf2socks"));
-    *BRIDGE
+    mode() == "bpf2socks"
 }
 
 fn in_vpn() -> bool {
-    static VPN: LazyLock<bool> = LazyLock::new(|| std::env::var(MODE).is_ok_and(|mode| mode == "vpn"));
-    *VPN
+    mode() == "vpn"
+}
+
+/// Whether packets go through a device of the daemon.
+fn has_device() -> bool {
+    mode().starts_with("tun")
+}
+
+/// Programs between the kernel and Xray, and the one that this phone needs.
+const HELPERS: [&str; 2] = ["bpf2socks", "hev"];
+
+fn helper() -> Option<&'static str> {
+    match mode() {
+        "bpf2socks" => Some(HELPERS[0]),
+        "tun2socks" => Some(HELPERS[1]),
+        _ => None,
+    }
+}
+
+/// Whether there is as much of them as there has to be, if `wanted` is the one that is needed.
+fn helpers_are(wanted: Option<&str>) -> bool {
+    HELPERS.iter().all(|&name| processes(name).len() == usize::from(wanted == Some(name)))
 }
 
 fn main() -> ExitCode {
@@ -115,13 +142,16 @@ fn main() -> ExitCode {
 
 fn all_at_once() -> bool {
     let test = |mode| in_a_world_of_its_own(mode, |test| test.output().unwrap());
-    let phones = MODES.map(|mode| (mode, thread::spawn(move || test(mode))));
     let mut good = true;
-    for (mode, phone) in phones {
-        let output = phone.join().unwrap();
-        let (text, errors) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-        println!("== {mode} ==\n{text}{errors}");
-        good &= output.status.success();
+    // More of them would only wait for each other.
+    for modes in MODES.chunks(3) {
+        let phones: Vec<_> = modes.iter().map(|&mode| (mode, thread::spawn(move || test(mode)))).collect();
+        for (mode, phone) in phones {
+            let output = phone.join().unwrap();
+            let (text, errors) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            println!("== {mode} ==\n{text}{errors}");
+            good &= output.status.success();
+        }
     }
     good
 }
@@ -175,8 +205,11 @@ fn everything(test: &mut Test) {
     test.section("another network", another_network);
     test.section("only on Wi-Fi", only_on_wifi);
     test.section("Xray crashes", xray_crashes);
-    if bridge() {
-        test.section("bpf2socks crashes", bridge_crashes);
+    if let Some(name) = helper() {
+        test.section(&format!("{name} crashes"), |daemon| helper_crashes(daemon, name));
+    }
+    if !in_vpn() {
+        test.section("other modes", other_modes);
     }
     test.section("the daemon crashes", daemon_crashes);
     if in_vpn() {
@@ -443,7 +476,15 @@ fn soon() {
 /// The kernel speaks for apps that have closed their end. If that does not go to Xray, it tells the
 /// host the address of the phone, and Xray waits for it in vain.
 fn apps_close_connections(daemon: &mut Daemon) -> Vec<Check> {
-    let mut checks = vec![expect("earlier connections end", eventually(|| closing() == 0))];
+    let all_end = |name| {
+        // Behind a device nobody says goodbye to a connection that was closing when Xray was replaced.
+        // The kernel forgets it after a minute.
+        let left =
+            || closing().into_iter().filter(|line| !(has_device() && line.ends_with(" 05 0"))).collect::<Vec<_>>();
+        let end = eventually(|| left().is_empty());
+        expect(format!("{name}: {:?}", left()), end)
+    };
+    let mut checks = vec![all_end("earlier connections end")];
     let mut sniffer = Sniffer::new();
     checks.push(all_go(BROWSER, A));
     for host in [HOST, HOST6].into_iter().take(families().len()) {
@@ -456,7 +497,7 @@ fn apps_close_connections(daemon: &mut Daemon) -> Vec<Check> {
     checks.extend([
         expect(format!("the rules change in between: {result:?}"), result.is_ok()),
         expect("back again", daemon.start(plan(A)).is_ok()),
-        expect("no connection is left half open", eventually(|| closing() == 0)),
+        all_end("no connection is left half open"),
         expect(format!("nothing has gone straight to the host: {:?}", sniffer.strays()), sniffer.strays().is_empty()),
     ]);
     checks
@@ -501,6 +542,17 @@ fn without_quic_and_ipv6(daemon: &mut Daemon) -> Vec<Check> {
     checks
 }
 
+/// The plan for a phone that shares its connection.
+fn shared(name: &str) -> Value {
+    let mut plan = with(plan(name), json!({ "hotspot": true }));
+    for inbound in plan["config"]["inbounds"].as_array_mut().unwrap() {
+        if inbound["tag"] == "redirect4" {
+            inbound["listen"] = "0.0.0.0".into();
+        }
+    }
+    plan
+}
+
 fn hotspot(daemon: &mut Daemon) -> Vec<Check> {
     // The place for Android's shortcut. Kernels before 4.5 do not have it.
     let place = "qdisc replace dev wlan1 clsact".split(' ');
@@ -512,7 +564,7 @@ fn hotspot(daemon: &mut Daemon) -> Vec<Check> {
     };
     let mut checks = vec![laptop(DIRECT)];
 
-    let result = daemon.start(with(plan(A), json!({ "hotspot": true })));
+    let result = daemon.start(shared(A));
     checks.extend([
         expect(format!("it changes: {result:?}"), result.is_ok()),
         laptop(A),
@@ -527,7 +579,7 @@ fn hotspot(daemon: &mut Daemon) -> Vec<Check> {
         all_go(BROWSER, A),
     ]);
 
-    let result = daemon.start(with(plan(CAREFUL), json!({ "hotspot": true })));
+    let result = daemon.start(shared(CAREFUL));
     checks.extend([
         expect(format!("it changes: {result:?}"), result.is_ok()),
         arrives("QUIC", inside("laptop", || SYSTEM.asks(HOST, 443, Type::DGRAM)), no_quic()),
@@ -610,8 +662,8 @@ fn another_config(daemon: &mut Daemon) -> Vec<Check> {
     });
     let mut checks =
         vec![expect(format!("it changes in {took:?} with a new process"), processes("libxray.so") != before)];
-    // Two processes cannot have the same VPN.
-    if !in_vpn() {
+    // Two processes cannot read from the same device.
+    if !in_vpn() && mode() != "tun" {
         checks.extend([
             expect(
                 format!("connections opened during the change: {ways:?}"),
@@ -704,14 +756,24 @@ fn another_network(daemon: &mut Daemon) -> Vec<Check> {
                 tester(WIFI).asks(HOST, 80, Type::STREAM),
                 if bridge() { A } else { DIRECT },
             ),
-            // If it is refused, Android soon tries again.
-            arrives("Android's test of the network", test.join().unwrap(), if bridge() { REFUSED } else { A }),
+            android_test(&test.join().unwrap()),
         ]);
     }
     move_to(daemon, "rmnet0");
     daemon.wait_for(|daemon| daemon.status()["interface"] == "rmnet0");
     checks.push(all_go(BROWSER, A));
     checks
+}
+
+/// If it is refused, Android soon tries again. A connection can only get a new destination as long as the
+/// kernel has not seen anything of it.
+fn android_test(way: &str) -> Check {
+    let ways: &[&str] = match mode() {
+        "redirect" => &[A, REFUSED],
+        _ if bridge() => &[REFUSED],
+        _ => &[A],
+    };
+    (format!("Android's test of the network: {way}, should be one of {ways:?}"), ways.contains(&way))
 }
 
 fn only_on_wifi(daemon: &mut Daemon) -> Vec<Check> {
@@ -731,11 +793,6 @@ fn only_on_wifi(daemon: &mut Daemon) -> Vec<Check> {
 }
 
 fn netd_restarts(daemon: &mut Daemon) -> Vec<Check> {
-    for tool in ["iptables", "ip6tables"].into_iter().take(families().len()) {
-        for chain in ["-t mangle -F OUTPUT", "-t mangle -F INPUT", "-t mangle -F FORWARD", "-F INPUT", "-F FORWARD"] {
-            run(&format!("{tool} -w {chain}"));
-        }
-    }
     netd_starts();
     default_network("rmnet0");
     let rules = || output("iptables-save -t mangle").matches("-j XES_OUT").count();
@@ -789,18 +846,37 @@ fn xray_crashes(daemon: &mut Daemon) -> Vec<Check> {
     checks
 }
 
-fn bridge_crashes(daemon: &mut Daemon) -> Vec<Check> {
+fn helper_crashes(daemon: &mut Daemon, name: &str) -> Vec<Check> {
     daemon.start(plan(A)).unwrap();
-    let before = processes("bpf2socks");
-    // Without a chance to clean up, its programs go on leading everyone to a port that is closed.
+    let before = processes(name);
+    // Without a chance to clean up, the programs of bpf2socks go on leading everyone to a port that is closed.
     run(&format!("kill -9 {}", before[0]));
-    let status = daemon.wait_for(|_| !processes("bpf2socks").is_empty());
+    let status = daemon.wait_for(|_| !processes(name).is_empty() && processes(name) != before);
     vec![
         expect(format!("a new one takes over: {status}"), status["state"] == "on"),
-        expect("there is only one", processes("bpf2socks").len() == 1),
+        expect("there is only one", processes(name).len() == 1),
         all_go(BROWSER, A),
         all_go(BANK, DIRECT),
     ]
+}
+
+/// The user tries out what works best.
+fn other_modes(daemon: &mut Daemon) -> Vec<Check> {
+    let mut checks = Vec::new();
+    for other in MODES.into_iter().filter(|&other| other != "vpn").cycle().take(7).chain([mode()]) {
+        let result = daemon.start(plan_for(other, A));
+        if result.as_ref().is_err_and(|why| why.contains("this kernel cannot")) {
+            continue;
+        }
+        checks.extend([
+            expect(format!("{other}: {result:?}"), result.is_ok()),
+            all_go(BROWSER, A),
+            all_go(BANK, DIRECT),
+            arrives("the system asks", BROWSER.looks_up(&fresh_name(), ADDRESS, "10.0.0.1"), A),
+        ]);
+    }
+    checks.push(expect("only what is needed goes on", eventually(|| helpers_are(helper()))));
+    checks
 }
 
 /// The argument of the process that does the work.
@@ -820,7 +896,7 @@ fn daemon_crashes(daemon: &mut Daemon) -> Vec<Check> {
         expect("there is a new one", processes(worker())[0] != old),
         expect(format!("it goes on: {}", daemon.status()), daemon.status()["state"] == "on"),
         expect("the old Xray is gone", processes("libxray.so").len() == 1),
-        expect("bpf2socks, too", processes("bpf2socks").len() == usize::from(bridge())),
+        expect("so are its helpers", helpers_are(helper())),
         all_go(BROWSER, A),
     ]
 }
@@ -918,7 +994,7 @@ fn off_again(daemon: &mut Daemon, untouched: &BTreeSet<String>) -> Vec<Check> {
         expect("connections through the proxy end", line.ask() != A),
         expect(format!("nothing is left behind: {left:?}"), left.is_empty()),
         expect("Xray is gone", processes("libxray.so").is_empty()),
-        expect("bpf2socks as well", processes("bpf2socks").is_empty()),
+        expect("its helpers as well", helpers_are(None)),
         expect("the daemon stays while the app is open", !processes(worker()).is_empty()),
     ];
     daemon.close_screens();
@@ -928,12 +1004,17 @@ fn off_again(daemon: &mut Daemon, untouched: &BTreeSet<String>) -> Vec<Check> {
 
 /// What the app asks for. These plans are written by its own tests.
 fn plan(name: &str) -> Value {
-    let plans = if bridge() {
-        include_str!("../plans/bpf2socks.json")
-    } else if in_vpn() {
-        include_str!("../plans/vpn.json")
-    } else {
-        include_str!("../plans/tproxy.json")
+    plan_for(mode(), name)
+}
+
+fn plan_for(mode: &str, name: &str) -> Value {
+    let plans = match mode {
+        "tproxy" => include_str!("../plans/tproxy.json"),
+        "redirect" => include_str!("../plans/redirect.json"),
+        "tun" => include_str!("../plans/tun.json"),
+        "tun2socks" => include_str!("../plans/tun2socks.json"),
+        "bpf2socks" => include_str!("../plans/bpf2socks.json"),
+        _ => include_str!("../plans/vpn.json"),
     };
     serde_json::from_str::<Value>(plans).unwrap()[name].take()
 }
@@ -1007,6 +1088,9 @@ struct Test {
 
 impl Test {
     fn section(&mut self, name: &str, steps: impl FnOnce(&mut Daemon) -> Vec<Check>) {
+        if std::env::var(PARTS).is_ok_and(|parts| !parts.split(',').any(|part| part == name)) {
+            return;
+        }
         println!("{name}");
         let before = self.failed.len();
         for (text, holds) in steps(&mut self.daemon) {

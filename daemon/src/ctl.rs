@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
+use crate::android;
 use crate::daemon::READY;
 use crate::server::{frame, take_message};
 use crate::state::{self, State};
@@ -54,14 +55,47 @@ pub fn boot() -> Result<()> {
     if State::load().resumes() { connect().map(drop) } else { Ok(()) }
 }
 
+/// Switches the proxy on without the app, the way it was the last time.
+pub fn start() -> Result<()> {
+    let plan = State::load().plan.context("nothing is set up yet, so the app has to do it the first time")?;
+    ask("start", json!(plan))
+}
+
 /// Switches the proxy off without the app.
 pub fn stop() -> Result<()> {
+    ask("stop", Value::Null)
+}
+
+/// For a single button, like the one that managers of modules have.
+pub fn toggle() -> Result<()> {
+    let is_on = State::load().is_on();
+    if is_on {
+        stop()?
+    } else {
+        start()?
+    }
+    println!("XES2Ray: {}", if is_on { "off" } else { "on" });
+    Ok(())
+}
+
+/// Has the daemon do something. The app does not know about it by itself.
+fn ask(method: &str, params: Value) -> Result<()> {
+    let result = request(method, params);
+    android::wake_app();
+    result
+}
+
+fn request(method: &str, params: Value) -> Result<()> {
     let mut socket = connect()?;
-    socket.write_all(&frame(&json!({ "id": 0, "method": "stop" })))?;
+    socket.write_all(&frame(&json!({ "id": 0, "method": method, "params": params })))?;
     let mut input = Vec::new();
     loop {
         while let Some(message) = take_message(&mut input)? {
-            if serde_json::from_slice::<Value>(&message)?.get("id").is_some() {
+            let message: Value = serde_json::from_slice(&message)?;
+            if let Some(problem) = message["error"].as_str() {
+                bail!("{problem}");
+            }
+            if message.get("id").is_some() {
                 return Ok(());
             }
         }

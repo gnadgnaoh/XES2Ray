@@ -24,7 +24,10 @@ mod server;
 mod state;
 mod sys;
 mod tether;
+mod tun;
+mod tunnel;
 mod vpn;
+mod wifi;
 mod xray;
 
 use std::process::ExitCode;
@@ -34,12 +37,14 @@ fn main() -> ExitCode {
     let result = match std::env::args().nth(1).as_deref() {
         Some("ctl") => ctl::relay(),
         Some("boot") => ctl::boot(),
+        Some("start") => ctl::start(),
         Some("stop") => ctl::stop(),
+        Some("toggle") => ctl::toggle(),
         Some("run") => daemon::guard(),
         Some("work") => daemon::work(std::env::args().nth(2)),
         Some("vpn") => daemon::vpn(),
         Some("report") => report::write(std::env::args().skip(2)),
-        _ => Err(anyhow::anyhow!("usage: xes2rayd ctl | boot | stop | vpn | report")),
+        _ => Err(anyhow::anyhow!("usage: xes2rayd ctl | boot | start | stop | toggle | vpn | report")),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -9,6 +9,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -17,6 +22,10 @@ import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import io.github.gnadgnaoh.xes2ray.BuildConfig
 import io.github.gnadgnaoh.xes2ray.R
+import io.github.gnadgnaoh.xes2ray.data.isNewerThan
+import io.github.gnadgnaoh.xes2ray.data.newestVersion
+import java.io.IOException
+import kotlinx.coroutines.launch
 
 /** Something this app is made of. */
 private class Part(val name: String, val licence: String, val address: String)
@@ -24,6 +33,7 @@ private class Part(val name: String, val licence: String, val address: String)
 private val parts = listOf(
     Part("Xray-core ${BuildConfig.XRAY}", "MPL-2.0", "https://github.com/XTLS/Xray-core"),
     Part("bpf2socks ${BuildConfig.BPF2SOCKS}", "GPL-3.0", "https://github.com/Asterisk4Magisk/bpf2socks"),
+    Part("hev-socks5-tunnel ${BuildConfig.HEV}", "MIT", "https://github.com/heiher/hev-socks5-tunnel"),
     Part("Jetpack Compose, AndroidX", "Apache-2.0", "https://developer.android.com/jetpack/androidx"),
     Part("Kotlin", "Apache-2.0", "https://kotlinlang.org"),
     Part("ZXing", "Apache-2.0", "https://github.com/zxing/zxing"),
@@ -46,11 +56,36 @@ fun About(back: () -> Unit) {
                 )
             }
             Group {
+                NewVersion { open(context, "$PROJECT/releases") }
                 Entry(t("Source code", "Mã nguồn"), PROJECT.removePrefix("https://"), R.drawable.ic_code) { open(context, PROJECT) }
                 Entry(t("Report a problem", "Báo lỗi"), t("On GitHub, best with the log", "Trên GitHub, nên kèm nhật ký"), R.drawable.ic_error) { open(context, "$PROJECT/issues") }
             }
             Group(t("Made with", "Thành phần sử dụng")) {
                 for (part in parts) Entry(part.name, part.licence) { open(context, part.address) }
+            }
+        }
+    }
+}
+
+/** Only looks for one when the user wants to know. */
+@Composable
+private fun NewVersion(show: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    val nothing = t("Looks on GitHub", "Tìm trên GitHub")
+    var found by rememberSaveable { mutableStateOf<String?>(null) }
+    var text by rememberSaveable { mutableStateOf(nothing) }
+    val none = t("This is the newest one", "Đang dùng bản mới nhất")
+    val some = t("There is %s. Tap to get it.", "Đã có bản %s, chạm để tải.")
+    val problem = t("GitHub does not answer", "Không kết nối được GitHub")
+    Entry(t("New version", "Bản mới"), text, R.drawable.ic_refresh) {
+        if (found != null) return@Entry show()
+        scope.launch {
+            text = "…"
+            text = try {
+                found = newestVersion("XES2Ray/${BuildConfig.VERSION_NAME}")?.takeIf { it.isNewerThan(BuildConfig.VERSION_NAME) }
+                found?.let { some.format(it) } ?: none
+            } catch (_: IOException) {
+                problem
             }
         }
     }

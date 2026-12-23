@@ -6,6 +6,7 @@
 use std::fmt::Write;
 use std::mem::discriminant;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -16,6 +17,7 @@ use crate::network::{Kind, Network};
 use crate::process::GROUP;
 use crate::route::{EXPLICIT, Family, NET_ID, TO_PROXY};
 use crate::sys;
+use crate::tun::DEVICE;
 use crate::xray::{HIDDEN_ADDRESS, dns_port};
 
 /// Mark of every packet Xray sends. Its sockets carry it until the very last packet, also after
@@ -24,6 +26,9 @@ pub const FROM_PROXY: u32 = 1 << 22;
 
 /// Mark of packets that are turned away so that apps try something else at once.
 const REFUSED: u32 = 1 << 23;
+
+/// Mark of packets that come in from our own device.
+const FROM_DEVICE: u32 = 1 << 24;
 
 /// What a packet can only have from us.
 const OUR_MARKS: u32 = TO_PROXY | REFUSED;
@@ -44,8 +49,17 @@ const VERDICT_DIRECT: u32 = 1 << 20;
 /// Android's translator for networks without IPv4. What it sends has been judged as IPv4 already.
 const CLAT_USER: u32 = 1029;
 
+/// Where questions to DNS servers seem to come from when they leave through our device, in place of the
+/// phone. Nobody has this address.
+///
+/// Whoever reads from the device sends everything from one port where the first packet has gone, so an app
+/// that gets the port of an earlier question would only talk to the DNS server.
+const ASKER: &str = "192.0.0.8";
+
 /// Prefix of all our chains.
 const OURS: &str = "XES_";
+
+const NAT: &str = "nat";
 
 /// How connections get to Xray.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -53,6 +67,10 @@ pub enum Entrance {
     /// The kernel hands them over at this port, and DNS at the one that belongs to it. Not every kernel
     /// can do that for IPv6.
     Tproxy { port: u16, ipv6: bool },
+    /// The same, but TCP over IPv4 gets this port as its new destination.
+    Redirect { port: u16, ipv6: bool },
+    /// They leave through a device of our own. Who reads from it leads them to Xray.
+    Device { ipv6: bool },
     /// bpf2socks takes them at this port before there is a packet. What still gets here has slipped
     /// through and is refused.
     Bridge { port: u16 },
@@ -77,12 +95,29 @@ pub struct Policy {
 }
 
 impl Policy {
-    /// The port for TPROXY.
+    /// The port at which the kernel hands them over.
     fn port(&self, family: Family) -> Option<u16> {
         match self.entrance {
-            Entrance::Tproxy { port, ipv6 } if ipv6 || family == Family::V4 => Some(port),
+            Entrance::Tproxy { port, ipv6 } | Entrance::Redirect { port, ipv6 } if ipv6 || family == Family::V4 => {
+                Some(port)
+            }
             _ => None,
         }
+    }
+
+    /// Whether TCP gets a new destination. Few kernels can do that for IPv6, but there is TPROXY.
+    fn redirects(&self, family: Family) -> bool {
+        family == Family::V4 && matches!(self.entrance, Entrance::Redirect { .. })
+    }
+
+    pub fn uses_device(&self) -> bool {
+        matches!(self.entrance, Entrance::Device { .. })
+    }
+
+    /// Whether marked packets get to Xray.
+    fn leads(&self, family: Family) -> bool {
+        let device = matches!(self.entrance, Entrance::Device { ipv6 } if ipv6 || family == Family::V4);
+        device || self.port(family).is_some()
     }
 
     pub fn uses_bridge(&self) -> bool {
@@ -101,13 +136,34 @@ impl Policy {
     }
 }
 
+/// Whether iptables can ask the kernel about more than the state of a connection. Not all kernels of
+/// Android can do that, and most of the rules do not need it.
+static KNOWS_CONNECTIONS: AtomicBool = AtomicBool::new(true);
+
 /// Makes the kernel follow `policy`. None removes every trace.
 pub fn apply(family: Family, policy: Option<(&Policy, &Network, u8)>) -> Result<()> {
-    let wanted = match policy {
+    let result = replace(family, policy);
+    if result.is_ok() || policy.is_none() || !KNOWS_CONNECTIONS.swap(false, Ordering::Relaxed) {
+        return result;
+    }
+    replace(family, policy).or_else(|_| {
+        KNOWS_CONNECTIONS.store(true, Ordering::Relaxed);
+        result
+    })
+}
+
+fn replace(family: Family, policy: Option<(&Policy, &Network, u8)>) -> Result<()> {
+    let mut wanted = match policy {
         Some((policy, network, generation)) => tables(family, policy, network, generation),
         None => vec![Table::new("mangle"), Table::new("filter")],
     };
     let mut current = save(family)?;
+    // Not every kernel has this table for IPv6, so it is only touched when it matters.
+    if !wanted.iter().any(|table| table.name == NAT)
+        && section(&current, NAT).any(|line| line.starts_with(&format!(":{OURS}")))
+    {
+        wanted.push(Table::new(NAT));
+    }
     for _ in 0..10 {
         let script = script(&current, &wanted);
         debug!("{family:?} {script}");
@@ -148,28 +204,32 @@ fn tool(family: Family, action: &str) -> Command {
 struct Table {
     name: &'static str,
     chains: Vec<&'static str>,
-    rules: String,
+    text: String,
 }
 
 impl Table {
     fn new(name: &'static str) -> Self {
-        Self { name, chains: Vec::new(), rules: String::new() }
+        Self { name, chains: Vec::new(), text: String::new() }
     }
 
     fn chain(&mut self, name: &'static str, rules: &[&str]) {
         self.chains.push(name);
+        self.rules(name, rules);
+    }
+
+    fn rules(&mut self, chain: &str, rules: &[&str]) {
         for rule in rules {
-            writeln!(self.rules, "-A {name} {rule}").unwrap();
+            self.rule(chain, format_args!("{rule}"));
         }
     }
 
     fn rule(&mut self, chain: &str, rule: std::fmt::Arguments) {
-        writeln!(self.rules, "-A {chain} {rule}").unwrap();
+        writeln!(self.text, "-A {chain} {rule}").unwrap();
     }
 
     /// Ahead of everything that is in a built-in chain already.
     fn enter(&mut self, chain: &str, rule: std::fmt::Arguments) {
-        writeln!(self.rules, "-I {chain} {rule}").unwrap();
+        writeln!(self.text, "-I {chain} {rule}").unwrap();
     }
 }
 
@@ -200,7 +260,7 @@ fn script(current: &str, wanted: &[Table]) -> String {
         for chain in &old {
             writeln!(script, "-X {chain}").unwrap();
         }
-        script += &table.rules;
+        script += &table.text;
         script += "COMMIT\n";
     }
     script
@@ -213,7 +273,29 @@ fn section<'a>(saved: &'a str, table: &str) -> impl Iterator<Item = &'a str> {
 }
 
 fn tables(family: Family, policy: &Policy, network: &Network, generation: u8) -> Vec<Table> {
-    vec![mangle(family, policy, network, generation), filter(family, policy, network)]
+    let mut tables = vec![mangle(family, policy, network, generation), filter(family, policy, network)];
+    tables.extend(nat(family, policy, network));
+    tables
+}
+
+/// Gives connections other addresses. The kernel remembers the ones that they had before. Few kernels can
+/// do that for IPv6.
+fn nat(family: Family, policy: &Policy, network: &Network) -> Option<Table> {
+    let mut table = Table::new(NAT);
+    if family == Family::V4 && policy.uses_device() {
+        table.chain("XES_ASKER", &[&format!("-j SNAT --to-source {ASKER}")]);
+        table.enter("POSTROUTING", format_args!("-o {DEVICE} -p udp --dport 53 -j XES_ASKER"));
+    } else if policy.redirects(family) {
+        table.chain("XES_REDIRECT", &[&format!("-p tcp -j REDIRECT --to-ports {}", policy.port(family)?)]);
+        let marked = format!("-p tcp -m mark --mark {TO_PROXY:#x}/{TO_PROXY:#x} -j XES_REDIRECT");
+        table.enter("OUTPUT", format_args!("{marked}"));
+        for interface in network.tethered.iter().filter(|_| policy.hotspot) {
+            table.enter("PREROUTING", format_args!("-i {interface} {marked}"));
+        }
+    } else {
+        return None;
+    }
+    Some(table)
 }
 
 fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) -> Table {
@@ -222,23 +304,40 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
     let number = u32::from(generation % 7) * 2 + 1;
     let (direct, proxied) = (number << 20, (number + 1) << 20);
     let port = policy.port(family);
-    let use_proxy = if port.is_some() { "XES_PROXY" } else { "XES_REFUSE" };
+    let use_proxy = if policy.leads(family) { "XES_PROXY" } else { "XES_REFUSE" };
     let rest = if policy.only_dns(family) { "XES_REFUSE" } else { use_proxy };
+    let device = if policy.uses_device() { DEVICE } else { "lo" };
 
     let mut table = Table::new("mangle");
     table.chain("XES_MARK", &[&format!("-j MARK --set-xmark {TO_PROXY:#x}/{:#x}", TO_PROXY | FROM_PROXY)]);
-    table.chain("XES_UNMARK", &[&format!("-j MARK --set-xmark 0x0/{OUR_MARKS:#x}")]);
+    // The kernel answers with the mark of what it answers to. Here it speaks for Xray.
+    let unmark = format!("-j MARK --set-xmark {FROM_PROXY:#x}/{:#x}", OUR_MARKS | FROM_PROXY);
+    table.chain("XES_UNMARK", &[&unmark]);
     table.chain("XES_REFUSE", &[&format!("-j MARK --set-xmark {REFUSED:#x}/{REFUSED:#x}")]);
     table.chain("XES_DIRECT", &[&format!("-j CONNMARK --set-xmark {direct:#x}/{VERDICT:#x}")]);
     table.chain("XES_PROXY", &[&format!("-j CONNMARK --set-xmark {proxied:#x}/{VERDICT:#x}"), "-j XES_MARK"]);
 
-    // On Android the kernel answers with the mark of what it answers to. So when Xray says goodbye to
-    // an app that is gone already, the answer has the mark of Xray. It is meant for Xray, and shows by
-    // the verdict of its connection. Connections that Xray has opened do not have one.
+    // When Xray says goodbye to an app that is gone already, the kernel answers with the mark of Xray, but
+    // from no socket of it. That is meant for Xray, and shows by the verdict of its connection, as those
+    // that Xray has opened do not have one. If the kernel has forgotten the connection by then, it either
+    // takes the goodbye for the start of a new one, or does not know what to make of it.
     table.chain(
         "XES_XRAY",
-        &["-o lo -j RETURN", &format!("-m connmark ! --mark 0x0/{VERDICT:#x} -g XES_MARK"), "-j RETURN"],
+        &[
+            "-o lo -j RETURN",
+            &format!("-m owner --gid-owner {GROUP} -j RETURN"),
+            &format!("-m connmark ! --mark 0x0/{VERDICT:#x} -g XES_MARK"),
+        ],
     );
+    for interface in &network.tethered {
+        table.rule("XES_XRAY", format_args!("-o {interface} -j RETURN"));
+    }
+    if KNOWS_CONNECTIONS.load(Ordering::Relaxed) {
+        table.rules(
+            "XES_XRAY",
+            &["-m conntrack --ctdir REPLY -g XES_MARK", "-m conntrack --ctstate INVALID -g XES_MARK"],
+        );
+    }
 
     // Traffic of the phone itself.
     table.chain(
@@ -247,6 +346,21 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
             &format!("-m mark --mark {FROM_PROXY:#x}/{FROM_PROXY:#x} -g XES_XRAY"),
             &format!("-m mark ! --mark 0x0/{OUR_MARKS:#x} -g XES_UNMARK"),
             "-o lo -j RETURN",
+        ],
+    );
+    if policy.uses_device() {
+        // What the kernel answers itself goes back to where the question came from.
+        table.rule("XES_OUT", format_args!("-m mark --mark {FROM_DEVICE:#x}/{FROM_DEVICE:#x} -g XES_MARK"));
+        table.chain("XES_DEVICE", &[&format!("-j MARK --set-xmark {FROM_DEVICE:#x}/{FROM_DEVICE:#x}")]);
+        table.enter("PREROUTING", format_args!("-i {DEVICE} -j XES_DEVICE"));
+    }
+    if policy.redirects(family) {
+        // The kernel knows where these go.
+        table.rule("XES_OUT", format_args!("-p tcp -m conntrack --ctstate DNAT -j RETURN"));
+    }
+    table.rules(
+        "XES_OUT",
+        &[
             &format!("-m connmark --mark {proxied:#x}/{VERDICT:#x} -g XES_MARK"),
             &format!("-m connmark --mark {direct:#x}/{VERDICT:#x} -j RETURN"),
             &format!("-m owner --gid-owner {GROUP} -g XES_DIRECT"),
@@ -314,18 +428,24 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
     for protocol in ["tcp", "udp"] {
         table.rule("XES_APP", format_args!("-p {protocol} -g {rest}"));
     }
+    // The kernel tells the other end of a proxied connection that nobody is there any more.
+    table.rule(
+        "XES_APP",
+        format_args!("-m connmark ! --mark 0x0/{VERDICT:#x} -m connmark --mark 0x0/{VERDICT_DIRECT:#x} -g XES_MARK"),
+    );
 
     // Marked packets, back in through loopback. TPROXY also finds the sockets of connections that
     // are already open, so they need no rule of their own.
     table.chain("XES_IN", &[]);
     if let Some(port) = port {
         let address = loopback(family);
-        for (packets, port) in [("tcp", port), ("udp --dport 53", dns_port(port)), ("udp", port)] {
+        let ways = [("tcp", port), ("udp --dport 53", dns_port(port)), ("udp", port)];
+        for (packets, port) in ways.into_iter().skip(policy.redirects(family).into()) {
             let target = format!("TPROXY --on-ip {address} --on-port {port} --tproxy-mark {TO_PROXY:#x}/{TO_PROXY:#x}");
             table.rule("XES_IN", format_args!("-p {packets} -j {target}"));
         }
     }
-    table.chain("XES_GUARD", &["! -o lo -j DROP"]);
+    table.chain("XES_GUARD", &[&format!("! -o {device} -j DROP")]);
     table.enter("OUTPUT", format_args!("-j XES_OUT"));
     table.enter("PREROUTING", format_args!("-i lo -m mark --mark {TO_PROXY:#x}/{TO_PROXY:#x} -j XES_IN"));
     // Without this, marked packets would leave the phone when the routing rule is missing, or from
@@ -338,12 +458,28 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
             // The programs of bpf2socks have seen these already.
             table.rule("XES_TETHER", format_args!("-d {} -j RETURN", tokens(family)));
         }
-        let use_proxy = if port.is_some() { "XES_IN" } else { "XES_REFUSE" };
-        for protocol in ["udp", "tcp"] {
-            table.rule("XES_TETHER", format_args!("-p {protocol} --dport 53 -g {use_proxy}"));
+        let use_proxy = |protocol| match policy.entrance {
+            _ if !policy.leads(family) => "XES_REFUSE",
+            Entrance::Device { .. } => "XES_MARK",
+            _ if protocol == "tcp" && policy.redirects(family) => "XES_MARK",
+            _ => "XES_IN",
+        };
+        // What goes to an address of the phone cannot leave through a device. Then Android's DNS server
+        // for the hotspot answers, and asks through the proxy.
+        let dns_first = !policy.uses_device();
+        let dns = |table: &mut Table| {
+            for protocol in ["udp", "tcp"] {
+                table.rule("XES_TETHER", format_args!("-p {protocol} --dport 53 -g {}", use_proxy(protocol)));
+            }
+        };
+        if dns_first {
+            dns(&mut table);
         }
         for range in network.local(family) {
             table.rule("XES_TETHER", format_args!("-d {range} -j RETURN"));
+        }
+        if !dns_first {
+            dns(&mut table);
         }
         for port in IPSEC {
             table.rule("XES_TETHER", format_args!("-p udp --dport {port} -j RETURN"));
@@ -351,8 +487,8 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
         if !policy.quic {
             table.rule("XES_TETHER", format_args!("-p udp --dport 443 -g XES_REFUSE"));
         }
-        let rest = if policy.only_dns(family) { "XES_REFUSE" } else { use_proxy };
         for protocol in ["tcp", "udp"] {
+            let rest = if policy.only_dns(family) { "XES_REFUSE" } else { use_proxy(protocol) };
             table.rule("XES_TETHER", format_args!("-p {protocol} -g {rest}"));
         }
         for interface in &network.tethered {
@@ -379,6 +515,14 @@ fn filter(family: Family, policy: &Policy, network: &Network) -> Table {
     table.enter("OUTPUT", format_args!("{refused}"));
     if policy.hotspot && !network.tethered.is_empty() {
         table.enter("FORWARD", format_args!("{refused}"));
+        if policy.uses_device() {
+            // Android only lets clients of the hotspot through to networks that it knows.
+            table.chain("XES_ACCEPT", &["-j ACCEPT"]);
+            for interface in &network.tethered {
+                table.enter("FORWARD", format_args!("-i {interface} -o {DEVICE} -j XES_ACCEPT"));
+                table.enter("FORWARD", format_args!("-i {DEVICE} -o {interface} -j XES_ACCEPT"));
+            }
+        }
     }
     // To everyone but those they are meant for, our ports look closed.
     for protocol in ["tcp", "udp"] {
@@ -392,6 +536,18 @@ fn filter(family: Family, policy: &Policy, network: &Network) -> Table {
             table.enter("OUTPUT", format_args!("-o lo {others}"));
             table.enter("INPUT", format_args!("! -i lo {others}"));
         }
+    }
+    if policy.redirects(family)
+        && let Some(port) = policy.port(family)
+    {
+        // For clients of the hotspot Xray listens at every address.
+        let ours = format!("-p tcp --dport {port}");
+        table.enter("OUTPUT", format_args!("-o lo {ours} -j XES_REJECT"));
+        table.enter("INPUT", format_args!("! -i lo {ours} -m conntrack ! --ctstate DNAT -j XES_REJECT"));
+        // Only the first packet of a connection can get a new destination. What was on its way before that
+        // would go nowhere, so apps have to start over.
+        let late = format!("-p tcp -m mark --mark {TO_PROXY:#x}/{TO_PROXY:#x} -m conntrack ! --ctstate DNAT");
+        table.enter("INPUT", format_args!("{late} -j XES_REJECT"));
     }
     if family == Family::V4 {
         // Later packets of a connection may have no owner any more.

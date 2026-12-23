@@ -121,6 +121,7 @@ private fun ListMenu(model: Model, library: Library) = Menu(t("Options", "Tùy c
             before.copy(servers = before.servers.sortedBy { before.checks[it.id]?.delay ?: Int.MAX_VALUE })
         }
     }
+    if (library.servers.size > 1) Item(R.drawable.ic_speed, t("Use the fastest one", "Dùng máy nhanh nhất")) { model.useFastest() }
     val failing = library.servers.filter { library.checks[it.id]?.problem != null }
     if (failing.isNotEmpty()) {
         Item(R.drawable.ic_delete, t("Delete the failing ones (${failing.size})", "Xóa máy chủ lỗi (${failing.size})")) {

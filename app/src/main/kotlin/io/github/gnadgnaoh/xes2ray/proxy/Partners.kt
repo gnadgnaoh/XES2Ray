@@ -65,3 +65,9 @@ fun connectTo(path: String): LocalSocket {
     }
     return socket
 }
+
+/** Waits until it has done its work. Returns what went wrong. */
+fun Partner.finish(): String {
+    input.reader().forEachLine {}
+    return lastWords
+}

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::netlink::Netlink;
 use crate::route::{self, Address, Family, Rule};
+use crate::wifi;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -79,6 +80,9 @@ pub struct Network {
     /// Interface that leads to the internet.
     pub interface: Option<String>,
     pub kind: Option<Kind>,
+    /// What the Wi-Fi is called, if it is one. Without root only apps that may know where the phone is get
+    /// to know that.
+    pub wifi: Option<String>,
     /// Android's number for this network.
     pub id: Option<u32>,
     /// Interfaces whose clients share the connection: hotspot, USB, Bluetooth.
@@ -111,9 +115,11 @@ impl Network {
         let mut tethered: Vec<_> = rules.iter().filter_map(Rule::tethered).map(String::from).collect();
         tethered.sort();
         tethered.dedup();
+        let kind = interface.as_deref().map(kind_of);
 
         Ok(Self {
-            kind: interface.as_deref().map(kind_of),
+            kind,
+            wifi: interface.as_deref().filter(|_| kind == Some(Kind::Wifi)).and_then(wifi::name),
             interface,
             id,
             tethered,

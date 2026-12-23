@@ -6,8 +6,10 @@ import io.github.gnadgnaoh.xes2ray.core.daemon.Plan
 import io.github.gnadgnaoh.xes2ray.core.link.readServers
 import io.github.gnadgnaoh.xes2ray.core.link.webAddress
 import io.github.gnadgnaoh.xes2ray.core.model.Library
+import io.github.gnadgnaoh.xes2ray.core.model.Mode
 import io.github.gnadgnaoh.xes2ray.core.model.Server
 import io.github.gnadgnaoh.xes2ray.core.model.newId
+import io.github.gnadgnaoh.xes2ray.core.model.withBackup
 import io.github.gnadgnaoh.xes2ray.data.News
 import io.github.gnadgnaoh.xes2ray.data.Store
 import io.github.gnadgnaoh.xes2ray.data.Subscriptions
@@ -20,6 +22,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 /** Everything behind the screens. [files] and [cache] are directories of the app. */
 class Model(
@@ -75,6 +79,34 @@ class Model(
         val copy = server.copy(id = newId(), subscription = null)
         val at = it.servers.indexOfFirst { each -> each.id == server.id }
         it.copy(servers = it.servers.take(at + 1) + copy + it.servers.drop(at + 1))
+    }
+
+    /** Tries all servers, and goes on with the one that answers first. */
+    fun useFastest() {
+        scope.launch {
+            val ids = store.loaded().servers.map { it.id }
+            checks.start(ids)
+            checks.running.first { running -> ids.none { it in running } }
+            store.change { library ->
+                val answers = library.servers.mapNotNull { server -> library.checks[server.id]?.delay?.let { it to server } }
+                val best = answers.minByOrNull { it.first }?.second
+                tell(News(if (best == null) Text("No server answers", "Không máy chủ nào trả lời") else Text("Using ${best.name}", "Đang dùng ${best.name}")))
+                if (best == null) library else library.copy(selected = best.id)
+            }
+        }
+    }
+
+    /** Brings back what the user has set up, from the [text] of a backup. */
+    fun restore(text: String) {
+        val before = store.library.value ?: return
+        val after = before.withBackup(text) ?: return tell(News(Text("This is no backup of XES2Ray", "Đây không phải tệp sao lưu của XES2Ray")))
+        fun Library.withMode(mode: Mode) = copy(settings = settings.copy(mode = mode))
+        store.change { after.withMode(it.settings.mode).copy(on = it.on, rooted = it.rooted) }
+        // Another daemon may have to take over.
+        if (after.settings.mode != before.settings.mode) proxy.use(after.settings.mode)
+        val count = after.servers.size
+        val undo = { store.change { before.withMode(it.settings.mode).copy(on = it.on, rooted = it.rooted) } }
+        tell(News(Text("Restored $count servers and the settings", "Đã khôi phục $count máy chủ và cài đặt"), undo = undo))
     }
 
     fun delete(ids: Set<String>) = undoable(Text("Deleted", "Đã xóa")) { it.minus(ids) }

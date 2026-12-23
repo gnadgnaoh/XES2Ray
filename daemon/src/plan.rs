@@ -14,10 +14,23 @@ pub enum Mode {
     /// The firewall hands them over as they are.
     #[default]
     Tproxy,
+    /// The same, but TCP over IPv4 gets another destination on its way.
+    Redirect,
+    /// They leave through a device from which Xray reads their packets.
+    Tun,
+    /// Another program does that for Xray.
+    Tun2socks,
     /// BPF programs give them another destination.
     Bpf2socks,
     /// The app opens a VPN that ends in Xray.
     Vpn,
+}
+
+impl Mode {
+    /// Whether packets go through a device of our own.
+    pub fn uses_device(self) -> bool {
+        matches!(self, Self::Tun | Self::Tun2socks)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -54,6 +67,9 @@ pub struct Plan {
     pub mode: Mode,
     #[serde(default)]
     pub networks: Networks,
+    /// Names of Wi-Fi networks that do without the proxy.
+    #[serde(default)]
+    pub direct_wifi: Vec<String>,
     /// Package names, and whether they are the only apps that use the proxy or the only ones that do not.
     #[serde(default)]
     pub apps: Vec<String>,

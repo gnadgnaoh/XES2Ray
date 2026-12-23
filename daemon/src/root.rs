@@ -1,7 +1,8 @@
-//! Leads the traffic of the phone into Xray with the rights of root: by the firewall alone, or by
-//! bpf2socks with the firewall's help.
+//! Leads the traffic of the phone into Xray with the rights of root: by the firewall alone, through a
+//! device of our own, or by bpf2socks with the firewall's help.
 
 use std::net::SocketAddr;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -20,10 +21,12 @@ use crate::process::{Program, hear};
 use crate::route::Family;
 use crate::state::State;
 use crate::sys::Poll;
-use crate::xray::Xray;
+use crate::tun::Device;
+use crate::tunnel::Tunnel;
+use crate::xray::{Inlet, Xray};
 use crate::{android, tether};
 
-/// Number of the output of bpf2socks in [`Poll`], and of what there is to say about private DNS.
+/// Number of the output of bpf2socks or hev in [`Poll`], and of what there is to say about private DNS.
 pub const BRIDGE: u64 = 5;
 pub const PRIVATE_DNS: u64 = 6;
 
@@ -41,6 +44,9 @@ pub struct Root {
     program: Program,
     kernel: Kernel,
     bridge: Option<Bridge>,
+    hev: Program,
+    tunnel: Option<Tunnel>,
+    device: Option<Device>,
     /// Answers the questions of Xray.
     names: Option<Names>,
     /// User IDs of the apps in the plan.
@@ -54,13 +60,16 @@ pub struct Root {
 }
 
 impl Root {
-    /// `programs` is the directory with bpf2socks.
+    /// `programs` is the directory with bpf2socks and hev.
     pub fn new(poll: Rc<Poll>, programs: &Path) -> Result<Self> {
         Ok(Self {
             poll,
             program: Program::open(programs, "bpf2socks")?,
             kernel: Kernel::open()?,
             bridge: None,
+            hev: Program::open(programs, "hev")?,
+            tunnel: None,
+            device: None,
             names: None,
             users: Vec::new(),
             tested: None,
@@ -89,9 +98,23 @@ impl Root {
         self.kernel.without_ipv6.as_deref()
     }
 
-    /// The port that a new Xray has to use. Bpf2socks only knows one.
-    pub fn port(&self) -> Option<u16> {
-        self.bridge.as_ref().map(|bridge| bridge.task.socks)
+    /// How connections get into a new Xray.
+    pub fn inlet(&mut self, mode: Mode) -> Result<Inlet<'_>> {
+        if mode == Mode::Tun {
+            // Both would read from the device.
+            self.tunnel = None;
+            return Ok(Inlet::Device(self.device()?));
+        }
+        // Bpf2socks and hev only know one port.
+        let bridge = self.bridge.as_ref().map(|bridge| bridge.task.socks);
+        Ok(Inlet::Ports(bridge.or(self.tunnel.as_ref().map(|tunnel| tunnel.socks))))
+    }
+
+    fn device(&mut self) -> Result<BorrowedFd<'_>> {
+        if self.device.is_none() {
+            self.device = Some(Device::open()?);
+        }
+        Ok(self.device.as_ref().unwrap().as_fd())
     }
 
     /// Who tells Xray about names that it has to know before the proxy works.
@@ -117,7 +140,7 @@ impl Root {
             None => self.asks = None,
         }
         self.count_apps(plan);
-        kernel::tune(&mut state.settings);
+        kernel::tune(&mut state.settings, plan.mode.uses_device());
         set_hardware_offload(!plan.hotspot, state);
     }
 
@@ -138,7 +161,7 @@ impl Root {
         self.test(now)
     }
 
-    /// Makes bpf2socks and the rules fit the situation.
+    /// Makes the programs that Xray needs and the rules fit the situation.
     pub fn follow(&mut self, now: &Situation) -> Result<()> {
         let task = self.task(now);
         let needed = task.is_some();
@@ -148,14 +171,29 @@ impl Root {
             let bridge = Bridge::start(&self.program, task)?;
             self.poll.add(&bridge, BRIDGE)?;
             self.bridge = Some(bridge);
+            self.tested = None;
         }
         if let Some(bridge) = &mut self.bridge {
             bridge.follow(now.network)?;
+        }
+        let socks = now.plan.filter(|plan| plan.mode == Mode::Tun2socks).and(now.xray).map(|xray| xray.port);
+        if let Some(port) = socks.filter(|&port| self.tunnel.as_ref().is_none_or(|tunnel| tunnel.socks != port)) {
+            self.tunnel = None;
+            self.device()?;
+            let tunnel = Tunnel::start(&self.hev, self.device.as_ref().unwrap().as_fd(), port)?;
+            self.poll.add(&tunnel, BRIDGE)?;
+            self.tunnel = Some(tunnel);
         }
         let policy = self.policy(now);
         self.kernel.follow(policy.as_ref().map(|policy| (policy, now.network)))?;
         if !needed {
             self.end_bridge();
+        }
+        if socks.is_none() {
+            self.tunnel = None;
+        }
+        if now.plan.is_some_and(|plan| !plan.mode.uses_device()) {
+            self.device = None;
         }
         self.renew_names(if now.plan.is_some() && now.xray.is_some() { now.network.id } else { None })
     }
@@ -207,11 +245,15 @@ impl Root {
     /// The rules that fit the situation.
     fn policy(&self, now: &Situation) -> Option<Policy> {
         let plan = now.plan?;
-        let entrance = match (plan.mode, now.xray, &self.bridge) {
-            (Mode::Tproxy, Some(xray), _) => {
-                Entrance::Tproxy { port: xray.port, ipv6: xray.ipv6 && self.kernel.without_ipv6.is_none() }
+        let ipv6 = now.xray.is_some_and(|xray| xray.ipv6) && self.kernel.without_ipv6.is_none();
+        let entrance = match (plan.mode, now.xray) {
+            (Mode::Tproxy, Some(xray)) => Entrance::Tproxy { port: xray.port, ipv6 },
+            (Mode::Redirect, Some(xray)) => Entrance::Redirect { port: xray.port, ipv6 },
+            (Mode::Tun, Some(xray)) if xray.has_device => Entrance::Device { ipv6 },
+            (Mode::Tun2socks, Some(_)) if self.tunnel.is_some() => Entrance::Device { ipv6 },
+            (Mode::Bpf2socks, Some(_)) => {
+                self.bridge.as_ref().map_or(Entrance::Closed, |bridge| Entrance::Bridge { port: bridge.port })
             }
-            (Mode::Bpf2socks, Some(_), Some(bridge)) => Entrance::Bridge { port: bridge.port },
             _ => Entrance::Closed,
         };
         (entrance != Entrance::Closed || plan.strict).then(|| Policy {
@@ -241,7 +283,11 @@ impl Root {
         for (name, probe) in [("TCP", probe::tcp as fn(Family, u32) -> Verdict), ("UDP", probe::udp)] {
             match test(name, probe, Family::V4) {
                 Verdict::Works => {}
-                Verdict::Broken(why) => bail!("the kernel does not hand over {name} connections: {why}"),
+                Verdict::Broken(why) => {
+                    // The next one may have more luck. Some kernels forget the programs of the first.
+                    self.bridge = None;
+                    bail!("the kernel does not hand over {name} connections: {why}");
+                }
                 Verdict::Unknown => works = false,
             }
             if policy.ipv6
@@ -258,10 +304,15 @@ impl Root {
         self.follow(now)
     }
 
-    /// Bpf2socks has printed something, or it is gone. Then this returns how it ended.
+    /// Bpf2socks or hev has printed something, or it is gone. Then this returns how it ended.
     pub fn hear(&mut self) -> Option<String> {
-        let end = hear(&mut self.bridge.as_mut()?.process)?;
-        self.bridge = None;
+        if let Some(bridge) = &mut self.bridge {
+            let end = hear(&mut bridge.process)?;
+            self.bridge = None;
+            return Some(end);
+        }
+        let end = hear(&mut self.tunnel.as_mut()?.process)?;
+        self.tunnel = None;
         Some(end)
     }
 
@@ -275,6 +326,8 @@ impl Root {
             }
         }
         self.end_bridge();
+        self.tunnel = None;
+        self.device = None;
         self.names = None;
         let _ = self.renew_names(None);
         kernel::restore(&mut state.settings);

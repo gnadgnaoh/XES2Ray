@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -15,10 +15,10 @@ use std::{io, thread};
 use serde_json::{Value, json};
 use socket2::{Domain, Socket, Type};
 
-use crate::app::encoded;
+use crate::app::{App, encoded};
 use crate::daemon::xray;
 use crate::netd::{self, DNS_OVER_TLS};
-use crate::{A, B, DIRECT, EXPLICIT, HOST, HOST6, MOBILE, PACKAGES, SHIELDED, WIFI};
+use crate::{A, B, DIRECT, EXPLICIT, HOST, HOST6, MOBILE, PACKAGES, PROTECTED, SHIELDED, WIFI, has_device};
 
 /// Where the plans expect the proxy server. One of them only knows its name.
 pub const SERVER: &str = "10.77.0.1";
@@ -168,11 +168,15 @@ impl Phone {
         run6("ip -n laptop route add default via 2001:db8:43::1");
         // As on Android.
         run("sysctl -qw net.ipv4.ip_forward=1 net.ipv4.tcp_fwmark_accept=1 net.ipv4.fwmark_reflect=1");
-        run("sysctl -qw net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0");
+        // Some that are not from Google also mind where packets come from.
+        let filter = if has_device() { 2 } else { 0 };
+        run(&format!("sysctl -qw net.ipv4.conf.all.rp_filter={filter} net.ipv4.conf.default.rp_filter=0"));
         run6("sysctl -qw net.ipv6.conf.all.forwarding=1 net.ipv6.fwmark_reflect=1");
+        vendor_starts();
         netd_starts();
         default_network("rmnet0");
         netd::serve();
+        serve_hotspot();
 
         inside("internet", || {
             for host in [HOST, HOST6, "10.0.0.1", "2001:db8:a::1", "10.1.0.1"].into_iter().chain(DNS_SERVERS) {
@@ -210,6 +214,27 @@ impl Phone {
             SERVERS.set(servers).unwrap();
         });
     }
+}
+
+/// Android's DNS server for devices in the hotspot asks the one of the network.
+fn serve_hotspot() {
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+    // As the real one does. Otherwise nobody could answer in its place.
+    socket.set_reuse_address(true).unwrap();
+    socket.bind(&SocketAddr::from(([192, 168, 43, 1], 53)).into()).unwrap();
+    let socket = UdpSocket::from(socket);
+    let android = App { mark: EXPLICIT | PROTECTED | MOBILE, ..App::of(1052) };
+    thread::spawn(move || {
+        let mut packet = [0; 2000];
+        while let Ok((length, from)) = socket.recv_from(&mut packet) {
+            let mut network = android.socket("10.0.0.1:53".parse().unwrap(), Type::DGRAM).unwrap();
+            if network.write_all(&packet[..length]).is_ok()
+                && let Ok(length) = network.read(&mut packet)
+            {
+                let _ = socket.send_to(&packet[..length], from);
+            }
+        }
+    });
 }
 
 /// Those that Xray asks if the user has not chosen others.
@@ -286,7 +311,26 @@ pub fn name_of(address: IpAddr) -> String {
 pub const NETWORKS: [(&str, u32, u32, &str, &str); 2] =
     [("rmnet0", MOBILE, 1005, "10.0.0", "2001:db8:a:"), ("wlan0", WIFI, 1006, "10.1.0", "2001:db8:b:")];
 
-/// The rules of Android 12 and newer, as far as they matter here.
+/// What makers of phones do with marks. All of this has been seen on real ones.
+fn vendor_starts() {
+    let rules = [
+        // HyperOS, for games.
+        "OUTPUT -j MARK --and-mark 0x9fffffff",
+        // Qualcomm, for a modem that shares the connection of Wi-Fi.
+        "PREROUTING -i wlan0 -j CONNMARK --restore-mark --nfmask 0xffffffff --ctmask 0xffffffff",
+        "PREROUTING -i wlan0 -j CONNMARK --save-mark --nfmask 0xffffffff --ctmask 0xffffffff",
+        // The same for mobile data.
+        "POSTROUTING -o rmnet0 -j MARK --set-xmark 0x0/0xffffffff",
+    ];
+    for tool in ["iptables", "ip6tables"].into_iter().take(families().len()) {
+        for rule in rules {
+            run(&format!("{tool} -w -t mangle -A {rule}"));
+        }
+    }
+}
+
+/// The rules of Android 12 and newer, as far as they matter here. At first there is nothing else in the
+/// chains to which it adds them.
 pub fn netd_starts() {
     for &family in families() {
         let local = if family == "-4" { "192.168.43.0/24" } else { "2001:db8:43::/64" };
@@ -309,6 +353,32 @@ pub fn netd_starts() {
             run(&format!("ip {family} route replace {net} dev {interface} table {table}"));
             run(&format!("ip {family} route replace default via {gate} dev {interface} table {table}"));
         }
+        let tool = if family == "-4" { "iptables" } else { "ip6tables" };
+        for chain in ["-t mangle -F OUTPUT", "-t mangle -F INPUT", "-t mangle -F FORWARD", "-F INPUT", "-F FORWARD"] {
+            run(&format!("{tool} -w {chain}"));
+        }
+        for chain in ["OUTPUT", "INPUT"] {
+            let save = "CONNMARK --save-mark --nfmask 0xfffff --ctmask 0xfffff";
+            run(&format!("{tool} -w -t mangle -A {chain} -m connmark --mark 0x0/0xfffff -j {save}"));
+        }
+        for (interface, id, ..) in NETWORKS {
+            let mark = EXPLICIT | PROTECTED | id;
+            run(&format!("{tool} -w -t mangle -A INPUT -i {interface} -j MARK --set-xmark {mark:#x}/0x7fefffff"));
+        }
+        if family == "-4" {
+            for chain in ["PREROUTING", "POSTROUTING"] {
+                run(&format!("{tool} -w -t nat -F {chain}"));
+            }
+            for (interface, ..) in NETWORKS {
+                run(&format!("{tool} -w -t nat -A POSTROUTING -o {interface} -j MASQUERADE"));
+            }
+        }
+        // Clients of the hotspot only get to networks that Android knows.
+        for (interface, ..) in NETWORKS {
+            run(&format!("{tool} -w -A FORWARD -i wlan1 -o {interface} -j ACCEPT"));
+            run(&format!("{tool} -w -A FORWARD -i {interface} -o wlan1 -j ACCEPT"));
+        }
+        run(&format!("{tool} -w -A FORWARD -j DROP"));
         run(&format!("ip {family} route replace {local} dev wlan1 table 97"));
         run(&format!("ip {family} rule add pref 20000 fwmark 0x0/0x10000 lookup 97"));
         run(&format!("ip {family} rule add pref 32000 unreachable"));
@@ -356,9 +426,13 @@ pub fn traces() -> BTreeSet<String> {
         // Counters change all the time.
         .map(|line| line.split('[').next().unwrap().trim().to_owned())
         .collect();
-    for setting in ["tcp_mtu_probing", "tcp_slow_start_after_idle", "conf/wlan1/route_localnet"] {
+    let settings = ["tcp_mtu_probing", "tcp_slow_start_after_idle", "conf/wlan1/route_localnet", "conf/all/rp_filter"];
+    for setting in settings {
         let value = fs::read_to_string(format!("/proc/sys/net/ipv4/{setting}")).unwrap_or_default();
         lines.insert(format!("{setting} {}", value.trim()));
+    }
+    if Path::new("/sys/class/net/xes0").exists() {
+        lines.insert("the device".into());
     }
     for entry in fs::read_dir("/data/settings").into_iter().flatten().flatten() {
         let value = fs::read_to_string(entry.path()).unwrap_or_default();

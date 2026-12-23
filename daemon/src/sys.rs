@@ -1,7 +1,9 @@
 //! Thin wrappers around the system calls that the standard library lacks.
 
+use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -180,6 +182,18 @@ pub fn kernel_version() -> Vec<u32> {
 /// What a system call has written into a field of fixed size.
 fn text(field: &[libc::c_char]) -> String {
     field.iter().take_while(|&&letter| letter != 0).map(|&letter| letter as u8 as char).collect()
+}
+
+/// The number of a network interface, or None if it is not there.
+pub fn index_of(interface: &str) -> io::Result<Option<u32>> {
+    let name = CString::new(interface)?;
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    Ok((index != 0).then_some(index))
+}
+
+/// Lets a new process have `descriptor`, too, by the same number.
+pub fn pass_on(command: &mut Command, descriptor: impl AsRawFd + Send + Sync + 'static) {
+    unsafe { command.pre_exec(move || check(libc::fcntl(descriptor.as_raw_fd(), libc::F_SETFD, 0)).map(drop)) };
 }
 
 /// Name of the network device that `tunnel` belongs to.

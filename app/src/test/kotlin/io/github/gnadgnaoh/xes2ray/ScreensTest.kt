@@ -30,6 +30,7 @@ import io.github.gnadgnaoh.xes2ray.core.check.XrayProgram
 import io.github.gnadgnaoh.xes2ray.core.daemon.Status
 import io.github.gnadgnaoh.xes2ray.core.daemon.Traffic
 import io.github.gnadgnaoh.xes2ray.core.link.VlessLink
+import io.github.gnadgnaoh.xes2ray.core.model.Auto
 import io.github.gnadgnaoh.xes2ray.core.model.Library
 import io.github.gnadgnaoh.xes2ray.core.model.LogLevel
 import io.github.gnadgnaoh.xes2ray.core.model.Mode
@@ -38,6 +39,8 @@ import io.github.gnadgnaoh.xes2ray.core.model.Rule
 import io.github.gnadgnaoh.xes2ray.core.model.Server
 import io.github.gnadgnaoh.xes2ray.core.model.Settings
 import io.github.gnadgnaoh.xes2ray.core.model.Subscription
+import io.github.gnadgnaoh.xes2ray.core.model.toBackup
+import io.github.gnadgnaoh.xes2ray.data.isNewerThan
 import io.github.gnadgnaoh.xes2ray.proxy.FakeDaemon
 import io.github.gnadgnaoh.xes2ray.ui.Screens
 import io.github.gnadgnaoh.xes2ray.ui.Theme
@@ -48,6 +51,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -216,6 +220,40 @@ class ScreensTest {
         picture("settings")
         open("Khi proxy bị lỗi")
         picture("settings-choice")
+    }
+
+    @Test
+    fun `some networks do without the proxy`() {
+        daemon.example = Status(Status.State.On, device = "wlan0", kind = Status.Kind.Wifi, wifi = "Nhà")
+        show { it.withServers().copy(settings = Settings(directWifi = setOf("Quán cà phê"))) }
+        compose.runOnUiThread { model.proxy.enter(); model.proxy.switch(true) }
+        until { model.proxy.state.value.run { isOn && wanted == null } }
+        open("Cài đặt", "Wi-Fi không dùng proxy", "Thêm Nhà")
+        picture("settings-wifi")
+        open("Lưu")
+        assertEquals(setOf("Quán cà phê", "Nhà"), model.store.library.value!!.settings.directWifi)
+    }
+
+    @Test
+    fun `a backup brings everything back`() {
+        show { it.withServers().copy(settings = Settings(quic = Auto.Off, mode = Mode.Redirect)) }
+        val before = model.store.library.value!!
+        compose.runOnUiThread {
+            model.store.change { Library(settings = Settings(mode = Mode.Tproxy), rooted = true) }
+            model.restore("{}")
+            assertEquals(0, model.store.library.value!!.servers.size)
+            model.restore(before.toBackup())
+        }
+        until { model.store.library.value!!.settings.mode == Mode.Redirect }
+        assertEquals(before.copy(checks = emptyMap(), rooted = true), model.store.library.value)
+    }
+
+    @Test
+    fun `versions are compared by their numbers`() {
+        assertTrue("1.10.0".isNewerThan("1.9.9"))
+        assertTrue("1.0.1".isNewerThan("1.0"))
+        assertFalse("1.0".isNewerThan("1.0.0"))
+        assertFalse("0.9".isNewerThan("1.0-beta"))
     }
 
     @Test

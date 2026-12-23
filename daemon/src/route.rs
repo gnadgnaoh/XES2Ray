@@ -7,6 +7,8 @@ use std::net::IpAddr;
 use crate::bridge::tokens;
 use crate::netlink::{Message, Netlink, Request, attributes, number, u32_at};
 use crate::network::Range;
+use crate::sys;
+use crate::tun::DEVICE;
 
 /// Mark of packets on their way to the proxy. Android keeps its own data in the lower 21 bits.
 pub const TO_PROXY: u32 = 1 << 21;
@@ -76,8 +78,11 @@ fn proxy_rule(kind: u16, flags: i32, family: Family) -> Request {
 }
 
 /// Everything counts as an address of the phone, so marked packets come back in through loopback.
-fn proxy_route(kind: u16, flags: i32, family: Family) -> Request {
-    local_route(kind, flags, family, 0, TABLE)
+/// The way to Xray: back into the phone, or out through a device.
+fn proxy_route(kind: u16, flags: i32, family: Family, device: Option<u32>) -> Request {
+    let Some(device) = device else { return local_route(kind, flags, family, 0, TABLE) };
+    let header = header(family, 0, TABLE, PROTOCOL, libc::RT_SCOPE_LINK, libc::RTN_UNICAST, 0);
+    Request::new(kind, flags, &header).number(libc::RTA_TABLE, TABLE).number(libc::RTA_OIF, device)
 }
 
 /// The addresses that bpf2socks makes up for IPv6. Those for IPv4 are on loopback anyway.
@@ -109,8 +114,8 @@ pub fn add_tokens(netlink: &mut Netlink) -> io::Result<()> {
 }
 
 /// Sends marked packets to loopback, where TPROXY picks them up.
-pub fn add(netlink: &mut Netlink, family: Family) -> io::Result<()> {
-    create(netlink, proxy_route(libc::RTM_NEWROUTE, CREATE, family))?;
+pub fn add(netlink: &mut Netlink, family: Family, device: Option<u32>) -> io::Result<()> {
+    create(netlink, proxy_route(libc::RTM_NEWROUTE, CREATE, family, device))?;
     create(netlink, proxy_rule(libc::RTM_NEWRULE, CREATE, family))?;
     // Old kernels ignore what they do not know instead of refusing it.
     if rules(netlink, family)?.iter().any(Rule::is_ours) {
@@ -124,17 +129,28 @@ pub fn remove(netlink: &mut Netlink, family: Family) -> io::Result<()> {
     while rules(netlink, family)?.iter().any(Rule::is_ours) {
         netlink.change(proxy_rule(libc::RTM_DELRULE, 0, family))?;
     }
-    let mut routes = vec![proxy_route(libc::RTM_DELROUTE, 0, family)];
+    remove_ways(netlink, family)?;
     if family == Family::V6 {
-        routes.push(token_route(libc::RTM_DELROUTE, 0));
-    }
-    for route in routes {
-        match netlink.change(route) {
-            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
-            result => result?,
-        }
+        remove_route(netlink, token_route(libc::RTM_DELROUTE, 0))?;
     }
     Ok(())
+}
+
+/// Empties the table that [`add`] fills. It only has room for one way.
+pub fn remove_ways(netlink: &mut Netlink, family: Family) -> io::Result<()> {
+    remove_route(netlink, proxy_route(libc::RTM_DELROUTE, 0, family, None))?;
+    // The one through a device goes away with it.
+    if let Some(device) = sys::index_of(DEVICE)? {
+        remove_route(netlink, proxy_route(libc::RTM_DELROUTE, 0, family, Some(device)))?;
+    }
+    Ok(())
+}
+
+fn remove_route(netlink: &mut Netlink, route: Request) -> io::Result<()> {
+    match netlink.change(route) {
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+        result => result,
+    }
 }
 
 #[derive(Debug, Default, PartialEq)]

@@ -36,7 +36,7 @@ jobs:
             ~/.cargo/registry
             daemon/target
           key: daemon-${{ hashFiles('versions.env', 'daemon/Cargo.lock', 'daemon/rust-toolchain.toml') }}
-      - run: ../bpf2socks/build.sh host
+      - run: ../bpf2socks/build.sh host && ../hev/build.sh host
       - run: |
           sudo update-alternatives --set iptables /usr/sbin/iptables-${{ matrix.iptables }}
           sudo update-alternatives --set ip6tables /usr/sbin/ip6tables-${{ matrix.iptables }}

@@ -8,12 +8,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use log::{debug, error, info, warn};
 use serde::Serialize;
-use serde_json::Value;
 
 use crate::android;
 use crate::journal;
 use crate::network::{Kind, Network};
-use crate::plan::Plan;
+use crate::plan::{Mode, Plan};
 use crate::process::{Program, hear};
 use crate::root::{Root, Situation};
 use crate::state::{self, State};
@@ -52,6 +51,7 @@ pub struct Status<'a> {
     since: Option<u64>,
     interface: Option<&'a str>,
     kind: Option<Kind>,
+    wifi: Option<&'a str>,
     tethered: &'a [String],
     /// Why there is no proxy right now.
     problem: Option<&'a str>,
@@ -85,7 +85,8 @@ impl Way {
     /// Whether `plan` is for this network. The rules of root are there before the phone has a network, so
     /// that nothing slips through. A VPN waits until it is clear that it can stay.
     fn is_for(&self, network: &Network, plan: &Plan) -> bool {
-        plan.networks.include(network.kind).unwrap_or(matches!(self, Self::Root(_)))
+        let is_direct = network.wifi.as_ref().is_some_and(|name| plan.direct_wifi.contains(name));
+        !is_direct && plan.networks.include(network.kind).unwrap_or(matches!(self, Self::Root(_)))
     }
 }
 
@@ -177,7 +178,7 @@ impl Engine {
         }
         if self.needs_xray(&plan) {
             self.open_way(&plan)?;
-            self.use_config(&plan.config)?;
+            self.use_config(&plan)?;
         }
         self.failures = 0;
         self.retry = None;
@@ -259,8 +260,9 @@ impl Engine {
         Ok(())
     }
 
-    /// Makes Xray work with `config`.
-    fn use_config(&mut self, config: &Value) -> Result<()> {
+    /// Makes Xray work with the config in `plan`.
+    fn use_config(&mut self, plan: &Plan) -> Result<()> {
+        let config = &plan.config;
         if self.xray.as_ref().is_some_and(|xray| xray.is(config)) {
             return Ok(());
         }
@@ -274,10 +276,14 @@ impl Engine {
                 Err(e) => warn!("cannot change the server in place: {e:#}"),
             }
         }
-        let new = self.launch(config)?;
+        let new = self.launch(plan)?;
         if let Some(old) = self.xray.replace(new) {
             self.poll.remove(&old.process)?;
-            self.replaced(Old::Process(old));
+            if old.has_device {
+                self.end(old);
+            } else {
+                self.replaced(Old::Process(old));
+            }
         }
         Ok(())
     }
@@ -287,18 +293,18 @@ impl Engine {
         self.old = Some((old, until));
     }
 
-    fn launch(&mut self, config: &Value) -> Result<Xray> {
+    fn launch(&mut self, plan: &Plan) -> Result<Xray> {
         self.end_old();
-        if matches!(self.way, Way::Vpn(_)) {
-            // Two of them would share the packets of the VPN.
+        if matches!(self.way, Way::Vpn(_)) || plan.mode == Mode::Tun {
+            // Two of them would share the packets of the device.
             self.end_xray();
         }
-        let (inlet, resolvers) = match &mut self.way {
-            Way::Root(root) => (Inlet::Ports(root.port()), vec![root.resolver()?]),
-            Way::Vpn(vpn) => (Inlet::Tunnel(vpn.device().context("there is no VPN")?), self.network.resolvers()),
+        let (resolvers, inlet) = match &mut self.way {
+            Way::Root(root) => (vec![root.resolver()?], root.inlet(plan.mode)?),
+            Way::Vpn(vpn) => (self.network.resolvers(), Inlet::Vpn(vpn.device().context("there is no VPN")?)),
         };
         let directory = PathBuf::from(if self.turn { "run-1" } else { "run-0" });
-        let xray = Xray::start(&self.program, config, directory, inlet, resolvers)?;
+        let xray = Xray::start(&self.program, &plan.config, directory, inlet, resolvers)?;
         self.poll.add(&xray.process, XRAY)?;
         self.turn = !self.turn;
         Ok(xray)
@@ -340,7 +346,7 @@ impl Engine {
         }
     }
 
-    /// The same for bpf2socks.
+    /// The same for the program between the kernel and Xray.
     pub fn hear_bridge(&mut self) {
         if let Way::Root(root) = &mut self.way
             && let Some(end) = root.hear()
@@ -397,7 +403,7 @@ impl Engine {
         let Some(plan) = self.state.plan.clone() else { return Ok(()) };
         if self.xray.is_none() && self.needs_xray(&plan) {
             self.open_way(&plan)?;
-            self.xray = Some(self.launch(&plan.config)?);
+            self.xray = Some(self.launch(&plan)?);
         }
         self.lead()
     }
@@ -543,6 +549,7 @@ impl Engine {
             since: self.since,
             interface: self.network.interface.as_deref(),
             kind: self.network.kind,
+            wifi: self.network.wifi.as_deref(),
             tethered: &self.network.tethered,
             problem: self.problem.as_deref(),
             without_ipv6: if let Way::Root(root) = &self.way { root.without_ipv6() } else { None },

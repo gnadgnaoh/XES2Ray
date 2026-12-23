@@ -50,7 +50,12 @@ impl State {
     /// Whether to go on without being asked: after a crash, or after a restart of the phone if the
     /// user wants that.
     pub fn resumes(&self) -> bool {
-        self.on && self.plan.as_ref().is_some_and(|plan| plan.autostart || self.boot == boot())
+        self.is_on() || self.on && self.plan.as_ref().is_some_and(|plan| plan.autostart)
+    }
+
+    /// Whether it has been switched on since the phone was.
+    pub fn is_on(&self) -> bool {
+        self.on && self.plan.is_some() && self.boot == boot()
     }
 
     pub fn save(&mut self) -> Result<()> {

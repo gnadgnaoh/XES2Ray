@@ -27,6 +27,8 @@ data class Plan(
     val config: JsonObject,
     val mode: Mode,
     val networks: Networks,
+    /** Names of Wi-Fi networks that do without the proxy. */
+    val directWifi: List<String> = emptyList(),
     /** Package names, and whether they are the only apps that use the proxy or the only ones that do not. */
     val apps: List<String>,
     val onlyApps: Boolean,
@@ -57,6 +59,7 @@ data class Plan(
                 config = config.of(server).let { if (privateDns) withoutNames(it) else it },
                 mode = settings.mode,
                 networks = settings.networks,
+                directWifi = settings.directWifi.sorted(),
                 apps = settings.apps.sorted(),
                 onlyApps = settings.appFilter == AppFilter.Include,
                 hotspot = settings.hotspot,

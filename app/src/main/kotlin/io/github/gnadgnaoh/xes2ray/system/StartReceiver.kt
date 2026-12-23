@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.VpnService
 import io.github.gnadgnaoh.xes2ray.Model
 import io.github.gnadgnaoh.xes2ray.model
+import io.github.gnadgnaoh.xes2ray.proxy.finish
 import io.github.gnadgnaoh.xes2ray.vpn.ProxyVpn
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
@@ -39,7 +40,7 @@ class StartReceiver : BroadcastReceiver() {
 
     private suspend fun callDaemon(model: Model) = withContext(Dispatchers.IO) {
         try {
-            model.daemon("boot").use { it.lastWords }
+            model.daemon("boot").use { it.finish() }
         } catch (e: IOException) {
             note("no root", e)
         }

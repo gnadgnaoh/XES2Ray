@@ -1,7 +1,6 @@
 //! Android forwards the packets of hotspot clients on shortcuts that pass by the firewall. These
 //! have to stay closed while the clients use the proxy.
 
-use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -10,7 +9,7 @@ use log::debug;
 
 use crate::bpf::{self, Question};
 use crate::netlink::{Netlink, Request, put};
-use crate::{android, bridge};
+use crate::{android, bridge, sys};
 
 /// `TC_H_CLSACT`, the place where programs can look at packets before and after everything else.
 const HOOKS: u32 = 0xffff_fff1;
@@ -39,7 +38,7 @@ const TC_ACT_OK: u32 = 0;
 /// The shortcut is a program attached to the interface, and Android attaches it again whenever the
 /// network changes. A filter in front of it that accepts everything makes sure it never runs.
 pub fn hold(netlink: &mut Netlink, interface: &str, bridge: bool) -> io::Result<()> {
-    let Some(index) = index(interface)? else { return Ok(()) };
+    let Some(index) = sys::index_of(interface)? else { return Ok(()) };
     debug!("clients of {interface} use the proxy, through bpf2socks: {bridge}");
     if bridge {
         let place = place(index, HOOKS, HOOKS_NUMBER, 0);
@@ -63,7 +62,7 @@ pub fn hold(netlink: &mut Netlink, interface: &str, bridge: bool) -> io::Result<
 
 /// Undoes [`hold`]. The place for programs stays, because others may be using it by now.
 pub fn release(netlink: &mut Netlink, interface: &str, bridge: bool) -> io::Result<()> {
-    let Some(index) = index(interface)? else { return Ok(()) };
+    let Some(index) = sys::index_of(interface)? else { return Ok(()) };
     debug!("clients of {interface} no longer use the proxy");
     if bridge {
         fs::write(local_routing(interface), "0")?;
@@ -103,13 +102,6 @@ fn ignore(result: io::Result<()>, codes: &[i32]) -> io::Result<()> {
         Err(e) if e.raw_os_error().is_some_and(|code| codes.contains(&code)) => Ok(()),
         result => result,
     }
-}
-
-/// None if the interface is gone, and everything on it.
-fn index(interface: &str) -> io::Result<Option<u32>> {
-    let name = CString::new(interface)?;
-    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-    Ok((index != 0).then_some(index))
 }
 
 fn local_routing(interface: &str) -> String {

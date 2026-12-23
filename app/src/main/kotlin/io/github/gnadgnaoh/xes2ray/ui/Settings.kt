@@ -4,17 +4,34 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.provider.Settings.ACTION_VPN_SETTINGS
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts.CreateDocument
+import androidx.activity.result.contract.ActivityResultContracts.OpenDocument
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.gnadgnaoh.xes2ray.Model
 import io.github.gnadgnaoh.xes2ray.R
+import io.github.gnadgnaoh.xes2ray.core.Text
 import io.github.gnadgnaoh.xes2ray.core.config.XrayConfig
 import io.github.gnadgnaoh.xes2ray.core.model.AppFilter
 import io.github.gnadgnaoh.xes2ray.core.model.Auto
@@ -23,8 +40,14 @@ import io.github.gnadgnaoh.xes2ray.core.model.Mode
 import io.github.gnadgnaoh.xes2ray.core.model.Networks
 import io.github.gnadgnaoh.xes2ray.core.model.Settings
 import io.github.gnadgnaoh.xes2ray.core.model.WhenDown
+import io.github.gnadgnaoh.xes2ray.core.model.toBackup
+import io.github.gnadgnaoh.xes2ray.data.News
 import io.github.gnadgnaoh.xes2ray.system.network
 import io.github.gnadgnaoh.xes2ray.system.provider
+import java.io.IOException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** Changes the settings of the user. */
 fun Model.set(change: Settings.() -> Settings) = store.change { it.copy(settings = it.settings.change()) }
@@ -48,6 +71,11 @@ fun SettingsPage(model: Model, library: Library, go: (Place) -> Unit) {
                     if (it.needsRoot || !library.on) model.proxy.use(it) else withVpn { model.proxy.use(it) }
                 }
                 ChoiceEntry(t("Networks", "Mạng áp dụng"), R.drawable.ic_wifi, networks(), settings.networks) { model.set { copy(networks = it) } }
+                // Without root only apps that may know where the phone is hear the name of the Wi-Fi.
+                if (settings.mode.needsRoot && settings.networks != Networks.Mobile) {
+                    val state by model.proxy.state.collectAsStateWithLifecycle()
+                    DirectWifi(settings.directWifi, state.status?.wifi) { model.set { copy(directWifi = it) } }
+                }
                 Entry(t("Apps", "Ứng dụng"), appsText(settings), R.drawable.ic_apps) { go(Place.Apps) }
                 SwitchEntry(
                     t("Shared connection", "Mạng chia sẻ"),
@@ -102,10 +130,71 @@ fun SettingsPage(model: Model, library: Library, go: (Place) -> Unit) {
             }
             Group(t("App", "Ứng dụng này")) {
                 Entry(t("Log", "Nhật ký"), t("What happens in the proxy", "Những gì diễn ra trong proxy"), R.drawable.ic_log) { go(Place.Log) }
+                Backups(model, library)
                 Entry(t("About", "Giới thiệu"), t("Versions and licences", "Phiên bản và giấy phép"), R.drawable.ic_info) { go(Place.About) }
             }
         }
     }
+}
+
+/** The [names] of networks that do without the proxy, and of the one the phone is in. */
+@Composable
+private fun DirectWifi(names: Set<String>, current: String?, set: (Set<String>) -> Unit) {
+    var isOpen by rememberSaveable { mutableStateOf(false) }
+    Entry(t("Wi-Fi without the proxy", "Wi-Fi không dùng proxy"), names.joinToString().ifEmpty { t("None", "Không có") }, R.drawable.ic_direct) { isOpen = true }
+    if (!isOpen) return
+    var text by rememberSaveable { mutableStateOf(names.joinToString("\n")) }
+    val typed = text.lines().filter { it.isNotBlank() }.toSet()
+    AlertDialog(
+        { isOpen = false },
+        confirmButton = { TextButton({ isOpen = false; set(typed) }) { Text(t("Save", "Lưu")) } },
+        dismissButton = { TextButton({ isOpen = false }) { Text(t("Cancel", "Hủy")) } },
+        title = { Text(t("Wi-Fi without the proxy", "Wi-Fi không dùng proxy")) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(t("In these networks apps go directly, for example at home.", "Ở các mạng này app đi thẳng, ví dụ Wi-Fi ở nhà."))
+                OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth(), label = { Text(t("One name per line", "Mỗi dòng một tên")) }, minLines = 3)
+                if (current != null && current !in typed) {
+                    TextButton({ text = (typed + current).joinToString("\n") }) { Text(t("Add $current", "Thêm $current")) }
+                }
+            }
+        },
+    )
+}
+
+/** Puts everything the user has set up into a file, and brings it back. */
+@Composable
+private fun Backups(model: Model, library: Library) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    fun work(action: () -> Unit) {
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { action() }
+            } catch (e: IOException) {
+                model.tell(News(Text("That file does not work", "Không dùng được tệp đó"), listOf(Text(e.toString(), e.toString()))))
+            }
+        }
+    }
+    val save = rememberLauncherForActivityResult(CreateDocument("application/json")) { place ->
+        if (place != null) {
+            work {
+                context.contentResolver.openOutputStream(place, "wt")?.use { it.write(library.toBackup().encodeToByteArray()) }
+                model.tell(News(Text("The backup is saved", "Đã lưu bản sao lưu")))
+            }
+        }
+    }
+    val load = rememberLauncherForActivityResult(OpenDocument()) { place ->
+        if (place != null) {
+            work { context.contentResolver.openInputStream(place)?.use { model.restore(it.readBytes().decodeToString()) } }
+        }
+    }
+    Entry(
+        t("Back up", "Sao lưu"),
+        t("Servers and settings in one file. Whoever has it can use your servers.", "Máy chủ và cài đặt vào một tệp. Ai có tệp này đều dùng được máy chủ của bạn."),
+        R.drawable.ic_down,
+    ) { save.launch("XES2Ray.json") }
+    Entry(t("Restore", "Khôi phục"), t("Replaces what is here with what is in the file", "Thay những gì đang có bằng nội dung trong tệp"), R.drawable.ic_up) { load.launch(arrayOf("*/*")) }
 }
 
 @Composable
@@ -130,6 +219,18 @@ fun Context.open(page: String) = try {
 @Composable
 private fun modes() = listOf(
     Choice(Mode.Tproxy, nameOf(Mode.Tproxy), t("Fits almost every phone. The kernel hands connections to Xray unchanged.", "Hợp với hầu hết điện thoại. Nhân Linux giao thẳng kết nối cho Xray.")),
+    Choice(
+        Mode.Redirect, nameOf(Mode.Redirect),
+        t("TCP takes the way that every kernel has known for long, the rest uses TPROXY. For phones where TPROXY loses TCP connections.", "TCP đi theo cách cũ mà nhân nào cũng có, phần còn lại dùng TPROXY. Dành cho máy mà TPROXY làm rớt kết nối TCP."),
+    ),
+    Choice(
+        Mode.Tun, nameOf(Mode.Tun),
+        t("Packets get to Xray through a virtual network card. For kernels without TPROXY. Needs more power.", "Gói tin tới Xray qua một card mạng ảo. Dành cho nhân không có TPROXY. Tốn pin hơn."),
+    ),
+    Choice(
+        Mode.Tun2socks, nameOf(Mode.Tun2socks),
+        t("Like TUN, with hev-socks5-tunnel in between. Needs less power for downloads, but more for calls and games.", "Giống TUN, có thêm hev-socks5-tunnel ở giữa. Tải xuống đỡ tốn pin hơn TUN, gọi điện và chơi game thì tốn hơn."),
+    ),
     Choice(
         Mode.Bpf2socks, nameOf(Mode.Bpf2socks),
         t("Without firewall rules, through BPF. Needs Linux 5.2, or an older kernel with these parts added.", "Không dùng luật tường lửa mà dùng BPF. Cần nhân Linux 5.2 trở lên, hoặc nhân cũ đã được bổ sung."),

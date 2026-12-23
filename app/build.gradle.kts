@@ -19,10 +19,11 @@ android {
         applicationId = "io.github.gnadgnaoh.xes2ray"
         minSdk = 26
         targetSdk = 37
-        versionCode = 4
-        versionName = "0.1.3"
+        versionCode = 5
+        versionName = "0.2.0"
         buildConfigField("String", "XRAY", "\"${upstream["XRAY_TAG"]}\"")
         buildConfigField("String", "BPF2SOCKS", "\"${upstream["BPF2SOCKS_TAG"]}\"")
+        buildConfigField("String", "HEV", "\"${upstream["HEV_TAG"]}\"")
     }
 
     // The key is not in the repository. Without it, a release can only be tried out.
@@ -117,7 +118,7 @@ abstract class CollectPrograms @Inject constructor(private val files: FileSystem
 }
 
 val collectPrograms = tasks.register<CollectPrograms>("collectPrograms") {
-    programs.from(fileTree(rootDir) { include("xray/out/*/xray", "bpf2socks/out/*/bpf2socks", "daemon/out/*/xes2rayd") }.matching { exclude("*/out/host/*") })
+    programs.from(fileTree(rootDir) { include("xray/out/*/xray", "bpf2socks/out/*/bpf2socks", "hev/out/*/hev", "daemon/out/*/xes2rayd") }.matching { exclude("*/out/host/*") })
 }
 
 androidComponents.onVariants { it.sources.jniLibs?.addGeneratedSourceDirectory(collectPrograms, CollectPrograms::output) }

@@ -233,12 +233,13 @@ impl Sniffer {
     }
 }
 
-/// How many TCP connections are closed on one side only.
-pub fn closing() -> usize {
+/// TCP connections that are closed on one side only: both ends, the state, and whose they are.
+pub fn closing() -> Vec<String> {
     let lists = ["/proc/net/tcp", "/proc/net/tcp6"].map(|list| fs::read_to_string(list).unwrap_or_default());
-    let states = lists.iter().flat_map(|list| list.lines()).filter_map(|line| line.split_whitespace().nth(3));
-    // Some kernels of Android use the first digit for something else.
-    states.filter(|state| state.ends_with(['4', '5', '8', '9', 'B'])).count()
+    let lines = lists.iter().flat_map(|list| list.lines().skip(1)).map(|line| line.split_whitespace().collect());
+    // Some kernels of Android use the first digit of the state for something else.
+    let closing = lines.filter(|line: &Vec<_>| line[3].ends_with(['4', '5', '8', '9', 'B']));
+    closing.map(|line| format!("{} {} {} {}", line[1], line[2], line[3], line[7])).collect()
 }
 
 /// Opens one connection after the other during `action`. Returns which ways they went.

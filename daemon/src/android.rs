@@ -158,9 +158,18 @@ fn mounts<'a>(table: &'a str, kind: &str) -> impl Iterator<Item = &'a str> {
 
 /// Has the app show a notification. It may not be running, and then Android starts it.
 pub fn tell_app(problem: &str) {
+    broadcast(".ProblemReceiver", &["--es", "problem", problem]);
+}
+
+/// Has the app look again whether the proxy is on, for its button in the quick settings.
+pub fn wake_app() {
+    broadcast(".system.LookReceiver", &[]);
+}
+
+fn broadcast(receiver: &str, extras: &[&str]) {
     let mut command = Command::new("cmd");
     command.args(["activity", "broadcast", "--include-stopped-packages"]);
-    command.args(["-n", &format!("{APP}/.ProblemReceiver"), "--es", "problem", problem]);
+    command.args(["-n", &format!("{APP}/{receiver}")]).args(extras);
     // Nothing depends on it.
     let _ = sys::run(&mut command, &[], Duration::from_secs(10));
 }

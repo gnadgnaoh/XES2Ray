@@ -10,7 +10,9 @@ use crate::firewall::{self, Entrance, Policy};
 use crate::netlink::Netlink;
 use crate::network::Network;
 use crate::route::{self, Family, Rule};
+use crate::sys;
 use crate::tether;
+use crate::tun::DEVICE;
 use crate::xray::USER;
 
 pub struct Kernel {
@@ -20,6 +22,9 @@ pub struct Kernel {
     pub stale: bool,
     /// Interfaces of hotspots whose clients use the proxy, and whether they do so by way of bpf2socks.
     held: Vec<(String, bool)>,
+    /// The device that marked packets leave through, if any. None if nobody knows what an earlier daemon
+    /// has done.
+    device: Option<Option<u32>>,
     generation: u8,
     /// Why IPv6 cannot go through the proxy, if there is a reason.
     pub without_ipv6: Option<String>,
@@ -28,7 +33,15 @@ pub struct Kernel {
 impl Kernel {
     pub fn open() -> io::Result<Self> {
         let netlink = Netlink::open(libc::NETLINK_ROUTE)?;
-        Ok(Self { netlink, current: None, stale: true, held: Vec::new(), generation: 0, without_ipv6: None })
+        Ok(Self {
+            netlink,
+            current: None,
+            stale: true,
+            held: Vec::new(),
+            device: None,
+            generation: 0,
+            without_ipv6: None,
+        })
     }
 
     /// Whether a daemon that did not end well has left rules behind. Routes are set first and removed
@@ -64,6 +77,16 @@ impl Kernel {
         }
         match policy {
             Some((policy, network)) => {
+                let device = if policy.uses_device() { sys::index_of(DEVICE)? } else { None };
+                if self.device != Some(device) {
+                    for family in Family::BOTH {
+                        let removed = route::remove_ways(&mut self.netlink, family);
+                        if family == Family::V4 {
+                            removed?;
+                        }
+                    }
+                    self.device = Some(device);
+                }
                 if self.current.as_ref().is_some_and(|(old, _)| !old.judges_like(policy)) {
                     self.generation = self.generation.wrapping_add(1);
                 }
@@ -96,13 +119,23 @@ impl Kernel {
     }
 
     fn enforce(&mut self, family: Family, policy: &Policy, network: &Network) -> Result<()> {
-        route::add(&mut self.netlink, family).context("cannot set up routing")?;
+        let device = self.device.flatten();
+        route::add(&mut self.netlink, family, device).context("cannot set up routing")?;
         if family == Family::V6 && policy.uses_bridge() {
             route::add_tokens(&mut self.netlink).context("cannot set up routing for bpf2socks")?;
         }
-        firewall::apply(family, Some((policy, network, self.generation)))
+        firewall::apply(family, Some((policy, network, self.generation))).with_context(|| match policy.entrance {
+            Entrance::Tproxy { .. } | Entrance::Redirect { .. } => {
+                "the kernel refuses the rules, maybe because it lacks TPROXY. The modes TUN and TUN2SOCKS do not need it"
+            }
+            _ => "the kernel refuses the rules",
+        })
     }
 }
+
+/// With a device of ours the kernel must not mind packets from addresses that are not there. Android does
+/// not set this.
+const FOR_DEVICE: (&str, &str) = ("/proc/sys/net/ipv4/conf/all/rp_filter", "0");
 
 const SETTINGS: [(&str, &str); 2] = [
     // Finds the right packet size on networks that swallow the messages about it.
@@ -112,8 +145,11 @@ const SETTINGS: [(&str, &str); 2] = [
 ];
 
 /// Changes settings of the kernel in favour of the proxy, and adds their old values to `before`.
-pub fn tune(before: &mut BTreeMap<String, String>) {
-    for (path, wanted) in SETTINGS {
+pub fn tune(before: &mut BTreeMap<String, String>, has_device: bool) {
+    if let Some(value) = (!has_device).then(|| before.remove(FOR_DEVICE.0)).flatten() {
+        let _ = fs::write(FOR_DEVICE.0, value);
+    }
+    for (path, wanted) in SETTINGS.into_iter().chain(has_device.then_some(FOR_DEVICE)) {
         // Not every kernel has all of them.
         if let Ok(value) = fs::read_to_string(path)
             && value.trim() != wanted

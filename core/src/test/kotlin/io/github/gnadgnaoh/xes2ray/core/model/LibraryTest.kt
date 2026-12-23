@@ -36,6 +36,16 @@ class LibraryTest {
     }
 
     @Test
+    fun `a backup has everything but what belongs to one phone`() {
+        val before = Library().plus(found("a" to 1, "b" to 2)).let {
+            it.copy(selected = it.id("b"), checks = mapOf(it.id("a") to Check(1)), on = true, rooted = true, settings = Settings(directWifi = setOf("home")))
+        }
+        assertEquals(before.copy(checks = emptyMap(), on = false, rooted = false), Library().withBackup(before.toBackup()))
+        assertEquals(before.copy(checks = emptyMap()), before.withBackup(before.toBackup()))
+        for (text in listOf("", "{}", "[]", AppJson.encodeToString(before))) assertNull(Library().withBackup(text))
+    }
+
+    @Test
     fun `a neighbour takes the place of a deleted server`() {
         val library = Library().plus(found("a" to 1, "b" to 2, "c" to 3)).let { it.copy(selected = it.id("b")) }
         val chained = library.plus(library.servers[2].copy(via = library.id("b")))

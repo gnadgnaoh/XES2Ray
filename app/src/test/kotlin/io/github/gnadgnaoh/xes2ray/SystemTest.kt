@@ -15,6 +15,7 @@ import io.github.gnadgnaoh.xes2ray.core.model.WhenDown
 import io.github.gnadgnaoh.xes2ray.proxy.FakeDaemon
 import io.github.gnadgnaoh.xes2ray.proxy.Partner
 import io.github.gnadgnaoh.xes2ray.proxy.ProxyState
+import io.github.gnadgnaoh.xes2ray.system.EarlyReceiver
 import io.github.gnadgnaoh.xes2ray.system.StartReceiver
 import io.github.gnadgnaoh.xes2ray.system.ToggleTile
 import io.github.gnadgnaoh.xes2ray.system.note
@@ -49,17 +50,21 @@ class TestApp : App() {
 
     override fun daemon(argument: String): Partner {
         synchronized(arguments) { arguments += argument }
-        return daemon.call()
+        // It starts the daemon and ends.
+        return if (argument == "boot") Words("") else daemon.call()
     }
 
     override fun vpn(start: Boolean) = daemonForVpn.find(start)
 
-    override fun report(root: Boolean) = object : Partner {
-        override val input = ByteArrayInputStream((if (root) secrets ?: throw IOException("no root") else "what everyone may know").encodeToByteArray())
-        override val output = ByteArrayOutputStream()
-        override val lastWords = ""
-        override fun close() = Unit
-    }
+    override fun report(root: Boolean) = Words(if (root) secrets ?: throw IOException("no root") else "what everyone may know")
+}
+
+/** Says something and ends. */
+class Words(text: String) : Partner {
+    override val input = ByteArrayInputStream(text.encodeToByteArray())
+    override val output = ByteArrayOutputStream()
+    override val lastWords = ""
+    override fun close() = Unit
 }
 
 /** What Android starts without the user opening the app. */
@@ -156,6 +161,25 @@ class SystemTest {
         app.sendBroadcast(Intent(app, StartReceiver::class.java).setAction(Intent.ACTION_BOOT_COMPLETED))
         until("off, as it does not start by itself") { app.model.store.library.value?.on == false }
         assertEquals(listOf("boot"), app.arguments)
+    }
+
+    @Test
+    fun `the daemon goes on before the phone is unlocked`() {
+        // Robolectric has no other process for it.
+        fun starts(): Boolean {
+            app.arguments.clear()
+            app.sendBroadcast(Intent(app, EarlyReceiver::class.java).setAction(Intent.ACTION_LOCKED_BOOT_COMPLETED))
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(100)
+            return app.arguments == listOf("boot")
+        }
+        change { Library(listOf(server), "a", settings = Settings(autostart = true), on = true, rooted = true) }
+        until("it starts") { starts() }
+        change { it.copy(settings = it.settings.copy(autostart = false)) }
+        until("it does not start by itself any more") { !starts() }
+        change { it.copy(settings = Settings(autostart = true, mode = Mode.Vpn)) }
+        Thread.sleep(100)
+        assertFalse(starts())
     }
 
     @Test

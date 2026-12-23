@@ -155,7 +155,7 @@ private fun Headline(state: ProxyState, on: Boolean, mode: Mode) = Column(horizo
     Text(title, style = MaterialTheme.typography.headlineSmallEmphasized)
     if (on && status != null) {
         val network = when (status.kind) {
-            Status.Kind.Wifi -> "Wi-Fi"
+            Status.Kind.Wifi -> listOfNotNull("Wi-Fi", status.wifi).joinToString(" ")
             Status.Kind.Mobile -> t("Mobile data", "Mạng di động")
             Status.Kind.Wired -> t("Cable", "Mạng dây")
             Status.Kind.Vpn -> "VPN"
@@ -172,6 +172,9 @@ private fun Headline(state: ProxyState, on: Boolean, mode: Mode) = Column(horizo
 
 fun nameOf(mode: Mode): String = when (mode) {
     Mode.Tproxy -> "TPROXY"
+    Mode.Redirect -> "REDIRECT + TPROXY"
+    Mode.Tun -> "TUN"
+    Mode.Tun2socks -> "TUN2SOCKS"
     Mode.Bpf2socks -> "BPF2SOCKS"
     Mode.Vpn -> "VPN"
 }
@@ -309,6 +312,7 @@ private fun ServerCard(model: Model, library: Library, showServers: () -> Unit) 
                 supportingContent = check.details?.let { { Details(it) } },
                 colors = entryColors,
             ) { Text(check.problem!!.here) }
+            if (library.servers.size > 1) Entry(t("Use the fastest server", "Dùng máy chủ nhanh nhất"), t("Tests all of them first", "Thử tất cả rồi chọn"), R.drawable.ic_bolt) { model.useFastest() }
         }
     }
 }

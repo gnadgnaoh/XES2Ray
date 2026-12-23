@@ -10,9 +10,12 @@ local.properties
 /daemon/out/
 /bpf2socks/src/
 /bpf2socks/out/
+/hev/src/
+/hev/out/
 /xray/src/
 /xray/out/
 /lab/out/
 /lab/cache/
 .idea/
 *.iml
+/module/out/

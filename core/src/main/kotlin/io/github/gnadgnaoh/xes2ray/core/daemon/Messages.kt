@@ -32,6 +32,8 @@ data class Status(
     @SerialName("interface") val device: String? = null,
     val kind: Kind? = null,
     /** Interfaces with devices that use the internet of this phone. */
+    /** What the Wi-Fi is called, if that can be known. */
+    val wifi: String? = null,
     val tethered: List<String> = emptyList(),
     /** Why there is no proxy right now. */
     val problem: String? = null,

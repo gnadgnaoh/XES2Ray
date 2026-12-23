@@ -81,6 +81,7 @@ impl Daemon {
         let mut command = Command::new(program("xes2rayd", daemon()));
         program("xray", xray());
         program("bpf2socks", bpf2socks());
+        program("hev", hev());
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
         command.env("PATH", format!("{}:{}", netd::PROGRAMS, std::env::var("PATH").unwrap()));
         if in_vpn() {
@@ -227,6 +228,11 @@ pub fn xray() -> PathBuf {
 pub fn bpf2socks() -> PathBuf {
     std::env::var_os("BPF2SOCKS")
         .map_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../bpf2socks/out/host/bpf2socks").into(), PathBuf::from)
+}
+
+pub fn hev() -> PathBuf {
+    std::env::var_os("HEV")
+        .map_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../hev/out/host/hev").into(), PathBuf::from)
 }
 
 pub fn frame(message: &Value) -> Vec<u8> {
