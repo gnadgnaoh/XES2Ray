@@ -459,6 +459,12 @@ pub fn kernel() -> String {
     fs::read_to_string("/proc/sys/kernel/osrelease").unwrap().trim().to_owned()
 }
 
+/// Whether the kernel is of this version, or a later one.
+pub fn is_since(major: u32, minor: u32) -> bool {
+    let numbers: Vec<_> = kernel().split('.').map_while(|number| number.parse().ok()).collect();
+    numbers >= vec![major, minor]
+}
+
 /// Runs `action` outside of the phone.
 pub fn inside<T: Send>(namespace: &str, action: impl FnOnce() -> T + Send) -> T {
     let namespace = File::open(format!("/run/netns/{namespace}")).unwrap();

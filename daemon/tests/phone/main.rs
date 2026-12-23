@@ -34,8 +34,8 @@ use socket2::Type;
 use app::{ADDRESS, App, Line, Sniffer, TEXT, closing, fresh_name, meanwhile};
 use daemon::{Daemon, processes};
 use world::{
-    Groups, Phone, QUESTION, SERVER, default_network, families, freeze_server, has_ipv6, inside, kernel, netd_starts,
-    offers_bbr, output, packages, run, traces,
+    Groups, Phone, QUESTION, SERVER, default_network, families, freeze_server, has_ipv6, inside, is_since, kernel,
+    netd_starts, offers_bbr, output, packages, run, traces,
 };
 
 /// Addresses the proxy server connects from, for the two servers a and b.
@@ -178,7 +178,7 @@ fn everything(test: &mut Test) {
     } else {
         test.daemon.start(plan(A))
     };
-    if let Some(why) = start.err().filter(|why| why.contains("this kernel cannot")) {
+    if let Some(why) = start.err().filter(|why| why.contains("this kernel ")) {
         println!("  skipped: {why}");
         let can_skip = env::var_os("CI").is_none();
         test.section("not possible", |_| vec![expect("that is fine here", can_skip), all_go(BROWSER, DIRECT)]);
@@ -355,8 +355,11 @@ fn private_dns(daemon: &mut Daemon) -> Vec<Check> {
     let result = daemon.start(plan("named"));
     let (end, took) = early.join().unwrap();
     let ends = end == ENDED || end == REFUSED;
-    checks.push(expect(format!("what Android has tried without the proxy ends after {took:?}: {end}"), ends));
-    checks.push(expect("so does what was open", open.ends()));
+    // Older kernels do not end the connections of others.
+    if is_since(4, 5) {
+        checks.push(expect(format!("what Android has tried without the proxy ends after {took:?}: {end}"), ends));
+        checks.push(expect("so does what was open", open.ends()));
+    }
     let began = Instant::now();
     checks.extend([
         expect(format!("the proxy starts: {result:?}"), result.is_ok()),
@@ -421,8 +424,8 @@ fn private_dns(daemon: &mut Daemon) -> Vec<Check> {
     ]);
     netd::use_provider(None);
     let _ = daemon.process.wait();
-    *daemon = Daemon::connect();
     netd::doubts();
+    *daemon = Daemon::connect();
     checks.extend([
         expect("back again", daemon.start(plan(A)).is_ok()),
         all_go(BROWSER, A),
@@ -903,7 +906,7 @@ fn other_modes(daemon: &mut Daemon) -> Vec<Check> {
     let mut checks = Vec::new();
     for other in MODES.into_iter().filter(|&other| other != "vpn").cycle().take(7).chain([mode()]) {
         let result = daemon.start(plan_for(other, A));
-        if result.as_ref().is_err_and(|why| why.contains("this kernel cannot")) {
+        if result.as_ref().is_err_and(|why| why.contains("this kernel ")) {
             continue;
         }
         checks.extend([
