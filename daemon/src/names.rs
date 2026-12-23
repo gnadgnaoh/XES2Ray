@@ -4,8 +4,11 @@
 //! provider for private DNS, Android asks only this one, and it does so through the proxy. For what has
 //! to work before that, Android itself asks the DNS servers of the network. We do the same for Xray, as
 //! a DNS server that passes its questions on to Android.
+//!
+//! On a weak network an answer may get lost, and Android only asks again after five seconds. Without the
+//! server everything has to wait for that, so an address that was right before has to do.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::os::unix::net::UnixStream;
@@ -135,7 +138,7 @@ impl Names {
         poll.add(&end, END)?;
         // A thread of its own answers also while the engine has something else to do.
         thread::Builder::new().name("names".into()).spawn(move || {
-            Desk { socket, poll, waiting: BTreeMap::new(), newest: END }.work();
+            Desk { socket, poll, waiting: BTreeMap::new(), newest: END, memory: Memory::default() }.work();
             drop(end);
         })?;
         Ok(Self { address, _end: ours })
@@ -151,26 +154,41 @@ struct Desk {
     poll: Poll,
     waiting: BTreeMap<u64, Waiting>,
     newest: u64,
+    memory: Memory,
 }
 
+/// A question that Android has not answered yet.
 struct Waiting {
     question: Question,
-    from: SocketAddr,
-    until: Instant,
+    kind: Kind,
+    /// None if the answer was one from memory. What Android finds is of use all the same.
+    from: Option<SocketAddr>,
+    since: Instant,
+    /// Whether it takes longer than usual.
+    late: bool,
     android: UnixStream,
     heard: Vec<u8>,
 }
 
-impl Desk {
-    /// Xray does not wait this long.
-    const PATIENCE: Duration = Duration::from_secs(15);
+impl Waiting {
+    const USUAL: Duration = Duration::from_secs(1);
 
+    /// Xray does not wait this long.
+    const LONGEST: Duration = Duration::from_secs(15);
+
+    /// When something has to happen without an answer of Android.
+    fn due(&self) -> Instant {
+        self.since + if self.late { Self::LONGEST } else { Self::USUAL }
+    }
+}
+
+impl Desk {
     /// Should there ever be more, the oldest ones are given up.
     const MOST: usize = 64;
 
     fn work(&mut self) {
         loop {
-            let next = self.waiting.first_key_value().map(|(_, waiting)| waiting.until);
+            let next = self.waiting.values().map(Waiting::due).min();
             let Ok(events) = self.poll.wait(next) else { return };
             for number in events {
                 match number {
@@ -180,8 +198,9 @@ impl Desk {
                 }
             }
             let now = Instant::now();
-            while self.waiting.first_key_value().is_some_and(|(_, waiting)| waiting.until <= now) {
-                self.waiting.pop_first();
+            let due = self.waiting.iter().filter(|(_, waiting)| waiting.due() <= now);
+            for number in due.map(|(&number, _)| number).collect::<Vec<_>>() {
+                self.go_on_without(number);
             }
         }
     }
@@ -201,6 +220,15 @@ impl Desk {
     }
 
     fn pass_on(&mut self, question: &Question, kind: Kind, from: SocketAddr) -> io::Result<()> {
+        // Android would have this one wait for the answer to the other.
+        let is_same =
+            |waiting: &Waiting| waiting.late && waiting.kind == kind && waiting.question.name == question.name;
+        if self.waiting.values().any(is_same)
+            && let Some(known) = self.memory.recall(&question.name, kind)
+        {
+            self.answer(question, &Answer::Addresses(known), from);
+            return Ok(());
+        }
         let android = ask(&question.name, kind, Source::Network)?;
         android.set_nonblocking(true)?;
         self.newest += 1;
@@ -208,21 +236,39 @@ impl Desk {
         if self.waiting.len() >= Self::MOST {
             self.waiting.pop_first();
         }
-        let until = Instant::now() + Self::PATIENCE;
-        let waiting = Waiting { question: question.clone(), from, until, android, heard: Vec::new() };
+        let (question, from, since) = (question.clone(), Some(from), Instant::now());
+        let waiting = Waiting { question, kind, from, since, late: false, android, heard: Vec::new() };
         self.waiting.insert(self.newest, waiting);
         Ok(())
+    }
+
+    /// Android has not answered in time.
+    fn go_on_without(&mut self, number: u64) {
+        let Some(mut waiting) = self.waiting.remove(&number).filter(|waiting| !waiting.late) else { return };
+        waiting.late = true;
+        if let Some(known) = self.memory.recall(&waiting.question.name, waiting.kind)
+            && let Some(from) = waiting.from.take()
+        {
+            self.answer(&waiting.question, &Answer::Addresses(known), from);
+        }
+        self.waiting.insert(number, waiting);
     }
 
     fn hear(&mut self, number: u64) {
         let Some(waiting) = self.waiting.get_mut(&number) else { return };
         let goes_on = sys::read_available(&waiting.android, &mut waiting.heard).is_ok_and(|count| count > 0);
-        let answer = match understand(&waiting.heard) {
+        let mut answer = match understand(&waiting.heard) {
             Some(answer) => answer,
             None if goes_on => return,
             None => Answer::Nothing,
         };
-        if let Some(Waiting { question, from, .. }) = self.waiting.remove(&number) {
+        let Some(Waiting { question, kind, from, .. }) = self.waiting.remove(&number) else { return };
+        match &answer {
+            Answer::Addresses(found) if !found.is_empty() => self.memory.keep(&question.name, kind, found),
+            // Some versions of Android do not tell whether anybody has answered.
+            _ => answer = self.memory.recall(&question.name, kind).map_or(answer, Answer::Addresses),
+        }
+        if let Some(from) = from {
             self.answer(&question, &answer, from);
         }
     }
@@ -230,6 +276,30 @@ impl Desk {
     fn answer(&self, question: &Question, answer: &Answer, to: SocketAddr) {
         // Whoever has asked asks again if this gets lost.
         let _ = self.socket.send_to(&question.answer(answer), to);
+    }
+}
+
+/// The addresses that Android has found last, on whatever network.
+#[derive(Default)]
+struct Memory(VecDeque<(String, Kind, Vec<IpAddr>)>);
+
+impl Memory {
+    /// Names of servers are asked for all the time, so it is never them who have to make room.
+    const MOST: usize = 256;
+
+    fn keep(&mut self, name: &str, kind: Kind, found: &[IpAddr]) {
+        self.0.retain(|(known, of, _)| known != name || *of != kind);
+        self.0.push_back((name.to_owned(), kind, found.to_vec()));
+        if self.0.len() > Self::MOST {
+            self.0.pop_front();
+        }
+    }
+
+    /// If there were only addresses of the other kind, there are none.
+    fn recall(&self, name: &str, kind: Kind) -> Option<Vec<IpAddr>> {
+        let mut known = self.0.iter().filter(|(known, ..)| known == name).peekable();
+        known.peek()?;
+        Some(known.find(|(_, of, _)| *of == kind).map_or_else(Vec::new, |(.., found)| found.clone()))
     }
 }
 
@@ -334,6 +404,26 @@ mod tests {
         assert_eq!(understand(&failure(7)), Some(Answer::Addresses(Vec::new())));
         assert_eq!(understand(&failure(2)), Some(Answer::Nothing));
         assert_eq!(understand(b"501 Invalid number of arguments\0"), Some(Answer::Nothing));
+    }
+
+    #[test]
+    fn what_was_found_last_is_remembered() {
+        let [old, new, v6] = ["203.0.113.7", "203.0.113.8", "2001::7"].map(|address| [address.parse().unwrap()]);
+        let mut memory = Memory::default();
+        assert_eq!(memory.recall("a.org", Kind::V4), None);
+        memory.keep("a.org", Kind::V4, &old);
+        memory.keep("a.org", Kind::V4, &new);
+        memory.keep("b.org", Kind::V6, &v6);
+        assert_eq!(memory.recall("a.org", Kind::V4), Some(new.to_vec()));
+        assert_eq!(memory.recall("a.org", Kind::V6), Some(Vec::new()));
+        assert_eq!(memory.recall("b.org", Kind::V6), Some(v6.to_vec()));
+
+        for number in 0..Memory::MOST - 1 {
+            memory.keep("a.org", Kind::V4, &new);
+            memory.keep(&number.to_string(), Kind::V4, &old);
+        }
+        assert_eq!(memory.recall("a.org", Kind::V4), Some(new.to_vec()));
+        assert_eq!(memory.recall("b.org", Kind::V6), None);
     }
 
     #[test]

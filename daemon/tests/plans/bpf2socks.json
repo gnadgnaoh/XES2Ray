@@ -1,6 +1,6 @@
 {
   "a": {
-    "id": "328e5f8f2f734b70",
+    "id": "bd723c8a2444098b",
     "name": "a",
     "config": {
       "log": {
@@ -43,6 +43,8 @@
           {
             "tag": "dns-direct",
             "address": "localhost",
+            "timeoutMs": 8000,
+            "queryStrategy": "UseSystem",
             "domains": [
               "full:conn1.coloros.com",
               "full:conn1.oppomobile.com",
@@ -56,12 +58,13 @@
               "full:wifi.vivo.com.cn"
             ],
             "skipFallback": true,
-            "finalQuery": true,
-            "queryStrategy": "UseSystem"
+            "finalQuery": true
           },
           {
             "tag": "dns-direct",
             "address": "localhost",
+            "timeoutMs": 8000,
+            "queryStrategy": "UseSystem",
             "domains": [
               "regexp:^[^.]+$",
               "domain:local",
@@ -101,8 +104,7 @@
               "domain:zte.home"
             ],
             "skipFallback": true,
-            "finalQuery": true,
-            "queryStrategy": "UseSystem"
+            "finalQuery": true
           },
           {
             "address": "1.1.1.1",
@@ -350,7 +352,7 @@
     "autostart": false
   },
   "b": {
-    "id": "042c4cfa0a7d4ea4",
+    "id": "b443e753c9225400",
     "name": "b",
     "config": {
       "log": {
@@ -393,6 +395,8 @@
           {
             "tag": "dns-direct",
             "address": "localhost",
+            "timeoutMs": 8000,
+            "queryStrategy": "UseSystem",
             "domains": [
               "full:conn1.coloros.com",
               "full:conn1.oppomobile.com",
@@ -406,12 +410,13 @@
               "full:wifi.vivo.com.cn"
             ],
             "skipFallback": true,
-            "finalQuery": true,
-            "queryStrategy": "UseSystem"
+            "finalQuery": true
           },
           {
             "tag": "dns-direct",
             "address": "localhost",
+            "timeoutMs": 8000,
+            "queryStrategy": "UseSystem",
             "domains": [
               "regexp:^[^.]+$",
               "domain:local",
@@ -451,8 +456,7 @@
               "domain:zte.home"
             ],
             "skipFallback": true,
-            "finalQuery": true,
-            "queryStrategy": "UseSystem"
+            "finalQuery": true
           },
           {
             "address": "1.1.1.1",
@@ -700,7 +704,7 @@
     "autostart": false
   },
   "named": {
-    "id": "5ef043a42d6fe080",
+    "id": "6d971f391e5d6e51",
     "name": "named",
     "config": {
       "log": {
@@ -743,6 +747,8 @@
           {
             "tag": "dns-direct",
             "address": "localhost",
+            "timeoutMs": 8000,
+            "queryStrategy": "UseSystem",
             "domains": [
               "full:conn1.coloros.com",
               "full:conn1.oppomobile.com",
@@ -757,12 +763,13 @@
               "full:wifi.vivo.com.cn"
             ],
             "skipFallback": true,
-            "finalQuery": true,
-            "queryStrategy": "UseSystem"
+            "finalQuery": true
           },
           {
             "tag": "dns-direct",
             "address": "localhost",
+            "timeoutMs": 8000,
+            "queryStrategy": "UseSystem",
             "domains": [
               "regexp:^[^.]+$",
               "domain:local",
@@ -802,8 +809,7 @@
               "domain:zte.home"
             ],
             "skipFallback": true,
-            "finalQuery": true,
-            "queryStrategy": "UseSystem"
+            "finalQuery": true
           },
           {
             "address": "1.1.1.1",
@@ -862,7 +868,7 @@
               "tcpKeepAliveIdle": 240,
               "tcpKeepAliveInterval": 60,
               "tcpUserTimeout": 30000,
-              "domainStrategy": "UseIP",
+              "domainStrategy": "ForceIP",
               "happyEyeballs": {
                 "tryDelayMs": 250
               }
@@ -1056,7 +1062,7 @@
     "autostart": false
   },
   "careful": {
-    "id": "756b35d15b6fbbca",
+    "id": "6e0c02d6b88c938b",
     "name": "a",
     "config": {
       "log": {
@@ -1099,6 +1105,8 @@
           {
             "tag": "dns-direct",
             "address": "localhost",
+            "timeoutMs": 8000,
+            "queryStrategy": "UseSystem",
             "domains": [
               "full:conn1.coloros.com",
               "full:conn1.oppomobile.com",
@@ -1112,12 +1120,13 @@
               "full:wifi.vivo.com.cn"
             ],
             "skipFallback": true,
-            "finalQuery": true,
-            "queryStrategy": "UseSystem"
+            "finalQuery": true
           },
           {
             "tag": "dns-direct",
             "address": "localhost",
+            "timeoutMs": 8000,
+            "queryStrategy": "UseSystem",
             "domains": [
               "regexp:^[^.]+$",
               "domain:local",
@@ -1157,8 +1166,7 @@
               "domain:zte.home"
             ],
             "skipFallback": true,
-            "finalQuery": true,
-            "queryStrategy": "UseSystem"
+            "finalQuery": true
           },
           {
             "address": "1.1.1.1",

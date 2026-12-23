@@ -322,6 +322,21 @@ fn private_dns(daemon: &mut Daemon) -> Vec<Check> {
         ),
     ]);
 
+    netd::LOSES_ANSWERS.store(true, Ordering::Relaxed);
+    let began = Instant::now();
+    checks.extend([
+        arrives("answers of the network get lost", BROWSER.asks(HOST, 80, Type::STREAM), A),
+        expect(format!("that takes {:?}", began.elapsed()), began.elapsed() < Duration::from_secs(2)),
+        all_go(BROWSER, A),
+    ]);
+    stop(daemon);
+    daemon.start(plan("named")).unwrap();
+    checks.push(expect(
+        "a new daemon waits for them",
+        eventually(|| BROWSER.asks(HOST, 80, Type::STREAM) == A && BROWSER.asks(HOST, 80, Type::STREAM) == A),
+    ));
+    netd::LOSES_ANSWERS.store(false, Ordering::Relaxed);
+
     netd::loses_provider();
     checks.extend([
         arrives("Android does not notice that the provider is back", name(), "nothing"),

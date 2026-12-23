@@ -43,8 +43,9 @@ private fun JsonObject.tuned(stream: String, address: String?): JsonObject {
         out = out.default("$socket.tcpUserTimeout", 30_000)
     }
     if (address != null && !Checks.isIp(address)) {
-        // Asks Xray's own DNS, which leaves out addresses that the current network cannot reach.
-        out = out.default("$socket.domainStrategy", if (udp) "UseIPv4v6" else "UseIP")
+        // Asks Xray's own DNS, which leaves out addresses that the current network cannot reach. That is
+        // also how Android gets asked, so it would only take longer to do so again if there is no answer.
+        out = out.default("$socket.domainStrategy", if (udp) "ForceIPv4v6" else "ForceIP")
         if (!udp) out = out.default("$socket.happyEyeballs.tryDelayMs", 250)
     }
     return out

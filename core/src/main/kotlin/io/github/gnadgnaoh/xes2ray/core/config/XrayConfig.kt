@@ -64,8 +64,8 @@ class XrayConfig(
     fun forChecks(servers: List<Server>, door: String, resolvers: List<String> = emptyList()): JsonObject = json(
         "log" to json("access" to "none", "loglevel" to "info"),
         "dns" to json(
-            "servers" to resolvers.filter { settings.dns.direct.isEmpty() }.ifEmpty { listOf(dnsOfNetwork) }
-                .map { json("tag" to DNS_DIRECT, "address" to it, "queryStrategy" to "UseSystem") },
+            // Xray sends each question only once, and answers may get lost.
+            "servers" to resolvers.filter { settings.dns.direct.isEmpty() }.let { it + it }.ifEmpty { listOf(dnsOfNetwork) }.map(::asksNetwork),
         ),
         "inbounds" to listOf(
             json(
@@ -171,7 +171,9 @@ class XrayConfig(
     private fun dns(names: List<String>): JsonObject = json(
         "tag" to DNS_REMOTE,
         "hosts" to settings.dns.hosts.takeIf { it.isNotEmpty() },
-        "servers" to listOf(asksNetwork(names, dnsOfNetwork), asksNetwork(LOCAL_NAMES, ANDROID)) +
+        "servers" to listOf(dnsOfNetwork to names, ANDROID to LOCAL_NAMES).map { (server, names) ->
+            JsonObject(asksNetwork(server) + json("domains" to names, "skipFallback" to true, "finalQuery" to true))
+        } +
             remoteDns.map { json("address" to it, "timeoutMs" to 3000, "queryStrategy" to "UseIPv4".takeIf { !ipv6 }) },
         "serveStale" to true,
         "serveExpiredTTL" to 86400,
@@ -186,9 +188,9 @@ class XrayConfig(
     /** The DNS server that is asked without the proxy. */
     private val dnsOfNetwork get() = settings.dns.direct.ifEmpty { ANDROID }
 
-    private fun asksNetwork(names: List<String>, server: String) = json(
-        "tag" to DNS_DIRECT, "address" to server, "domains" to names,
-        "skipFallback" to true, "finalQuery" to true, "queryStrategy" to "UseSystem",
+    private fun asksNetwork(server: String) = json(
+        // Android asks again after five seconds.
+        "tag" to DNS_DIRECT, "address" to server, "timeoutMs" to 8000.takeIf { server == ANDROID }, "queryStrategy" to "UseSystem",
     )
 
     private val vpn get() = settings.mode == Mode.Vpn

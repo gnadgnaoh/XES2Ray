@@ -17,7 +17,7 @@ use socket2::{Socket, Type};
 
 use crate::app::{ADDRESS, App, describe_address, question_about};
 use crate::daemon::processes;
-use crate::world::{current_network, find, name_of, run};
+use crate::world::{SERVER_NAME, current_network, find, name_of, run};
 use crate::{DIRECT, EXPLICIT, HOST, PROTECTED};
 
 /// Programs that only Android has.
@@ -173,6 +173,9 @@ fn netd(network: u32) -> App {
     App { mark: EXPLICIT | PROTECTED | network, ..App::of(0) }
 }
 
+/// Whether answers about the name of the proxy server get lost. Then Android asks again after a while.
+pub static LOSES_ANSWERS: AtomicBool = AtomicBool::new(false);
+
 /// What an app hears from Android about a name: which way the question went, or the address.
 pub fn finds(name: &str) -> String {
     let ask = || -> io::Result<String> {
@@ -195,6 +198,9 @@ fn answer(mut client: UnixStream) -> io::Result<()> {
     let ["getaddrinfo", name, "^", "0", family, "1", "6", network] = words[..] else {
         return client.write_all(b"501 Invalid arguments\0");
     };
+    if LOSES_ANSWERS.load(Ordering::Relaxed) && name == SERVER_NAME {
+        thread::sleep(Duration::from_secs(5));
+    }
     let past_private_dns = network.parse() == Ok(PAST_PRIVATE_DNS);
     let found = if family == "2" { look_up(name, past_private_dns) } else { None };
     let Some(address) = found else {

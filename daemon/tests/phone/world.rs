@@ -22,7 +22,7 @@ use crate::{A, B, DIRECT, EXPLICIT, HOST, HOST6, MOBILE, PACKAGES, SHIELDED, WIF
 
 /// Where the plans expect the proxy server. One of them only knows its name.
 pub const SERVER: &str = "10.77.0.1";
-const SERVER_NAME: &str = "server.lab.internal";
+pub const SERVER_NAME: &str = "server.lab.internal";
 pub const ID: &str = "00000000-0000-4000-8000-000000000001";
 
 /// A proxy server. Its connections to the internet come from addresses that end with `exit`.

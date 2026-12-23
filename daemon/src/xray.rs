@@ -279,25 +279,30 @@ fn prepare_ports(config: &mut Value, port: u16, ipv6: bool) {
 /// Has Xray ask `resolvers`, one after the other, instead of Android. For apps Android may only know a
 /// private DNS provider, which cannot help to find the server that leads to it.
 fn prepare_names(config: &mut Value, resolvers: &[SocketAddr]) {
-    let Some(last) = resolvers.last() else { return };
-    let Some(servers) = config["dns"]["servers"].as_array_mut() else { return };
-    let replace = |server: Value| {
+    let Some(servers) = config["dns"]["servers"].as_array_mut().filter(|_| !resolvers.is_empty()) else { return };
+    let ours = resolvers.iter().all(|resolver| resolver.ip() == HIDDEN_ADDRESS);
+    // Answers may get lost. Android then asks again by itself, but Xray sends each question only once.
+    let rounds: &[u64] = if ours { &[8000] } else { &[1500, 4000] };
+    for server in std::mem::take(servers) {
         if server["address"] != "localhost" {
-            return vec![server];
+            servers.push(server);
+            continue;
         }
-        let ask = |resolver| {
-            let mut server = server.clone();
-            server["address"] = SocketAddr::ip(resolver).to_string().into();
-            server["port"] = resolver.port().into();
-            // With this one Xray would give up.
-            server["finalQuery"] = (resolver == last).into();
-            // Android has a memory of its own, and another one for each network.
-            server["disableCache"] = (resolver.ip() == HIDDEN_ADDRESS).into();
-            server
-        };
-        resolvers.iter().map(ask).collect()
-    };
-    *servers = std::mem::take(servers).into_iter().flat_map(replace).collect();
+        for &patience in rounds {
+            for resolver in resolvers {
+                let mut server = server.clone();
+                server["address"] = resolver.ip().to_string().into();
+                server["port"] = resolver.port().into();
+                server["timeoutMs"] = patience.into();
+                // Android has a memory of its own, and another one for each network.
+                server["disableCache"] = ours.into();
+                server["finalQuery"] = false.into();
+                servers.push(server);
+            }
+        }
+        // After this one Xray gives up.
+        servers.last_mut().unwrap()["finalQuery"] = true.into();
+    }
 }
 
 /// Has Xray read packets from `device` instead of making one of its own.
@@ -503,14 +508,18 @@ mod tests {
         let resolvers = ["192.168.1.1:53", "[fd00::1]:53"].map(|address| address.parse().unwrap());
         let mut both = config.clone();
         prepare_names(&mut both, &resolvers);
-        let ask = |address: &str, port: u16, last: bool, ours: bool| json!({ "address": address, "port": port, "domains": ["full:a.org"], "finalQuery": last, "disableCache": ours });
-        let last = json!({ "address": "1.1.1.1" });
-        assert_eq!(
-            both["dns"]["servers"],
-            json!([ask("192.168.1.1", 53, false, false), ask("fd00::1", 53, true, false), last])
-        );
+        let ask = |address: &str, port: u16, patience: u64, last: bool, ours: bool| {
+            json!({
+                "address": address, "port": port, "domains": ["full:a.org"],
+                "timeoutMs": patience, "finalQuery": last, "disableCache": ours,
+            })
+        };
+        let (v4, v6, last) = ("192.168.1.1", "fd00::1", json!({ "address": "1.1.1.1" }));
+        let short = [v4, v6].map(|address| ask(address, 53, 1500, false, false));
+        let long = [ask(v4, 53, 4000, false, false), ask(v6, 53, 4000, true, false)];
+        assert_eq!(both["dns"]["servers"], json!([short[0], short[1], long[0], long[1], last]));
         prepare_names(&mut config, &[(HIDDEN_ADDRESS, 999).into()]);
-        assert_eq!(config["dns"]["servers"], json!([ask("127.86.0.1", 999, true, true), last]));
+        assert_eq!(config["dns"]["servers"], json!([ask("127.86.0.1", 999, 8000, true, true), last]));
     }
 
     #[test]

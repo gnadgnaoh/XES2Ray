@@ -168,7 +168,7 @@ class XrayConfigTest {
         }
         val network = listOf("192.168.1.1", "fd00::1")
         assertEquals(listOf("localhost"), asked(Settings(), emptyList()))
-        assertEquals(network, asked(Settings(), network))
+        assertEquals(network + network, asked(Settings(), network))
         assertEquals(listOf("9.9.9.9"), asked(Settings(dns = Dns(direct = "9.9.9.9")), network))
     }
 
@@ -176,10 +176,10 @@ class XrayConfigTest {
     fun `connections suit a phone unless the user wants something else`() {
         fun stream(server: Server) = config().of(server).list("outbounds")[0].getValue("streamSettings").jsonObject
         val tcp = jsonOf(
-            """{"tcpKeepAliveIdle":240,"tcpKeepAliveInterval":60,"tcpUserTimeout":30000,"domainStrategy":"UseIP","happyEyeballs":{"tryDelayMs":250}}""",
+            """{"tcpKeepAliveIdle":240,"tcpKeepAliveInterval":60,"tcpUserTimeout":30000,"domainStrategy":"ForceIP","happyEyeballs":{"tryDelayMs":250}}""",
         )
         assertEquals(tcp, stream(links.getValue("ws"))["sockopt"])
-        assertEquals(jsonOf("""{"domainStrategy":"UseIPv4v6"}"""), stream(links.getValue("h3"))["sockopt"])
+        assertEquals(jsonOf("""{"domainStrategy":"ForceIPv4v6"}"""), stream(links.getValue("h3"))["sockopt"])
         assertEquals("30", stream(links.getValue("h3")).text("finalmask.quicParams.keepAlivePeriod"))
         assertEquals("262144", stream(links.getValue("xhttp")).text("xhttpSettings.scMaxEachPostBytes"))
         assertNull(stream(links.getValue("h3")).text("xhttpSettings.scMaxEachPostBytes"))
