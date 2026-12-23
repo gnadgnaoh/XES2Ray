@@ -573,10 +573,11 @@ def with_bpf2socks():
     open_app()
     choose("Mode", "BPF2SOCKS")
     tap("Proxy")
+    mode = "BPF2SOCKS"
     if KERNEL < (5, 2):
-        step("an old kernel is no surprise", find("could not be switched on") is not None)
-        picture("bpf2socks")
-    elif works("BPF2SOCKS"):
+        mode = "TPROXY"
+        step("it takes a mode for old kernels", find(f"{mode} is in use") is not None, situation)
+    if works(mode):
         tap_again("Proxy")
         step("it can be switched off, too", until(lambda: not is_proxied()))
 
@@ -819,6 +820,8 @@ def look_at_logs():
         and "DeadSystemException" not in crash and not is_from_debugger(crash, log)
     ]
     step("nothing crashed", not ours, lambda: "\n".join(ours[:3]))
+    compiled = re.findall(rf".*dex2oat *: .*--dex-file=/data/app/{APP}.*", log)
+    step("only Android compiles the app", not compiled, lambda: "\n".join(compiled))
     denied = sorted({re.sub(r".*(avc: +denied)", r"\1", line) for line in log.splitlines() if "avc: " in line and re.search(r"xes2ray|libxray|bpf2socks|libhev", line)})
     print(f"{len(denied)} refusals by SELinux about us\n  " + "\n  ".join(denied[:20]))
 
