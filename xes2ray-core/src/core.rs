@@ -13,6 +13,7 @@ use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -75,6 +76,11 @@ pub struct Timer {
 }
 
 impl Timer {
+    /// The same time, but nobody knows about it yet.
+    pub fn begin(self) -> Self {
+        Self { armed: 0, ..self }
+    }
+
     pub fn until(deadline: u64) -> Self {
         Self { deadline, ..Self::default() }
     }
@@ -159,6 +165,8 @@ pub struct Core {
     pub held: usize,
     pub random: SystemRandom,
     seed: u64,
+    /// When we have made mistakes.
+    pub mistakes: Vec<u64>,
 }
 
 fn listener(inbound: &Inbound, address: SocketAddr, kind: Type) -> Result<Socket> {
@@ -290,13 +298,23 @@ impl Core {
             held: 0,
             random,
             seed: u64::from_ne_bytes(seed) | 1,
+            mistakes: Vec::new(),
         })
     }
 
     pub fn run(mut self) -> Result<()> {
+        note!(Warning, "{} {} started", crate::NAME, env!("CARGO_PKG_VERSION"));
+        loop {
+            match panic::catch_unwind(AssertUnwindSafe(|| self.work())) {
+                Ok(result) => return result,
+                Err(_) => self.recover()?,
+            }
+        }
+    }
+
+    fn work(&mut self) -> Result<()> {
         let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
         let mut again = Vec::new();
-        note!(Warning, "{} {} started", crate::NAME, env!("CARGO_PKG_VERSION"));
         loop {
             log::flush();
             let limit = match self.timers.peek() {
@@ -378,6 +396,7 @@ impl Core {
             RELAY => self.relay(token),
             ASK => self.ask_ready(token),
             CALLER => self.serve_caller(token),
+            LOOKUP => self.ask_next(token),
             _ => {}
         }
     }
@@ -385,6 +404,33 @@ impl Core {
     // Time
 
     /// Has something happen when `timer` says so.
+    /// Puts new buffers in place of those that a mistake has lost, or left with something in them.
+    pub fn renew_buffers(&mut self) {
+        if self.inbox.len() != INBOX {
+            self.inbox = vec![0; INBOX];
+        }
+        if self.wire.len() != WIRE {
+            self.wire = vec![0; WIRE];
+        }
+        self.batch = None;
+        (self.front, self.parts, self.found) = (Vec::new(), Vec::new(), Vec::new());
+        self.receiver = Token::default();
+        self.dirty = Vec::new();
+    }
+
+    pub fn forget_timers(&mut self) {
+        self.timers.clear();
+        self.sweeps = false;
+    }
+
+    /// Lets everyone in, also where there was no room for a while.
+    pub fn open_doors(&mut self) -> Result<()> {
+        for (at, door) in self.doors.iter().enumerate() {
+            self.epoll.change(door, sys::WHILE_IN, Token::fixed(at).pack(DOOR))?;
+        }
+        Ok(())
+    }
+
     pub fn arm(&mut self, timer: &mut Timer, kind: u64, token: Token) {
         let Some(at) = timer.next() else { return };
         if timer.armed == 0 || at < timer.armed {

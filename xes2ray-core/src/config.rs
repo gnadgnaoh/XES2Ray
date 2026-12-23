@@ -11,6 +11,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use ring::digest::{self, SHA1_FOR_LEGACY_USE_ONLY};
 use serde_json::Value;
 use socket2::{Socket, TcpKeepalive};
 
@@ -358,6 +359,17 @@ fn port(value: &Value) -> Result<u16> {
     u16::try_from(number(value, 0)?).ok().filter(|port| *port > 0).with_context(|| format!("{value} is no port"))
 }
 
+/// The UUID of a user, or what stands for a short name.
+fn user(text: &str) -> Result<[u8; 16]> {
+    if (1..=30).contains(&text.len()) {
+        let made = digest::digest(&SHA1_FOR_LEGACY_USE_ONLY, &[&[0; 16], text.as_bytes()].concat());
+        let mut id: [u8; 16] = made.as_ref()[..16].try_into()?;
+        (id[6], id[8]) = (id[6] & 0x0f | 0x50, id[8] & 0x3f | 0x80);
+        return Ok(id);
+    }
+    hex(text)?.try_into().ok().context("this is no UUID")
+}
+
 fn hex(text: &str) -> Result<Vec<u8>> {
     let digits = text
         .chars()
@@ -524,14 +536,24 @@ fn options(value: &Value, place: &str) -> Result<Options> {
     ];
     only(value, place, &known)?;
     let amount = |name: &str| value[name].as_u64().map(|number| number as u32).filter(|number| *number > 0);
-    let one = |value: &Value| {
-        let read = |name: &str| text(&value[name], "0").parse().with_context(|| format!("wrong option {value}"));
+    let one = |value: &Value| -> Result<_> {
+        let read = |name: &str, or| text(&value[name], or).parse().with_context(|| format!("wrong option {value}"));
         let bytes = match value["type"].as_str() {
-            Some("int") => read("value").map(|number: i32| number.to_ne_bytes().to_vec())?,
+            Some("int") => read("value", "0").map(|number: i32| number.to_ne_bytes().to_vec())?,
             _ => value["value"].as_str().unwrap_or_default().as_bytes().to_vec(),
         };
-        Ok((read("level")?, read("opt")?, bytes))
+        // 6 is TCP.
+        Ok((read("level", "6")?, read("opt", "")?, bytes))
     };
+    let mut more = Vec::new();
+    for option in list(&value["customSockopt"]) {
+        only(option, "customSockopt", &["system", "network", "level", "opt", "type", "value"])?;
+        // Some are only for other systems, or for datagrams.
+        if ["android", "linux"].contains(&text(&option["system"], "android")) && option["network"] != "udp" {
+            usual(option, "customSockopt", "network", &["tcp"])?;
+            more.push(one(option)?);
+        }
+    }
     Ok(Options {
         mark: number(&value["mark"], 0)? as u32,
         fast: value["tcpFastOpen"] == true || value["tcpFastOpen"].as_i64().is_some_and(|size| size > 0),
@@ -543,7 +565,7 @@ fn options(value: &Value, place: &str) -> Result<Options> {
         idle: amount("tcpKeepAliveIdle"),
         interval: amount("tcpKeepAliveInterval"),
         patience: amount("tcpUserTimeout"),
-        more: list(&value["customSockopt"]).map(one).collect::<Result<_>>()?,
+        more,
     })
 }
 
@@ -600,12 +622,12 @@ fn server(outbound: &Value) -> Result<Server> {
         "ws" | "websocket" if !is_real => {
             let own = &stream["wsSettings"];
             only(own, "wsSettings", &["path", "host", "headers", "heartbeatPeriod"])?;
-            Transport::WebSocket(upgrade(own, name)?)
+            Transport::WebSocket(upgrade(own, name, true)?)
         }
         "httpupgrade" if !is_real => {
             let own = &stream["httpupgradeSettings"];
             only(own, "httpupgradeSettings", &["path", "host", "headers"])?;
-            Transport::Upgrade(upgrade(own, name)?)
+            Transport::Upgrade(upgrade(own, name, false)?)
         }
         "grpc" | "gun" => {
             let place = format!("{address}:{port}");
@@ -638,10 +660,7 @@ fn server(outbound: &Value) -> Result<Server> {
         tag: outbound["tag"].as_str().unwrap_or_default().to_owned(),
         host,
         port,
-        id: hex(settings["id"].as_str().context("there is no id")?)?
-            .try_into()
-            .ok()
-            .context("settings.id is no UUID")?,
+        id: user(settings["id"].as_str().context("there is no id")?).context("settings.id")?,
         vision,
         transport,
         tls: tls.map(Rc::new),
@@ -765,18 +784,21 @@ fn host_of<'a>(settings: &'a Value, or: &'a str) -> &'a str {
     text(&settings["host"], field.and_then(|(_, value)| value.as_str()).unwrap_or(or))
 }
 
-/// A path and what follows it, which begin with a slash and a question mark.
-fn path_of(settings: &Value, place: &str) -> Result<(String, String)> {
+/// A path, which begins with a slash, and what follows it.
+fn path_of(settings: &Value) -> Result<(String, String)> {
     let path = settings["path"].as_str().unwrap_or_default();
-    ensure!(path.len() < 300 && !path.contains([' ', '\r', '\n']), "{place}.path needs Xray");
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    ensure!(!query.contains(|letter| letter == ' ' || char::is_control(letter)), "the path has a wrong end");
     let slash = if path.starts_with('/') { "" } else { "/" };
     Ok((format!("{slash}{path}"), query.to_owned()))
 }
 
+/// What of it can be said at once.
+const LONGEST: usize = 600;
+
 /// The request for a WebSocket, or for something that begins like one.
-fn upgrade(settings: &Value, name: &str) -> Result<Upgrade> {
-    let (mut path, query) = path_of(settings, "the")?;
+fn upgrade(settings: &Value, name: &str, is_web: bool) -> Result<Upgrade> {
+    let (path, query) = path_of(settings)?;
     let (mut rest, mut early) = (Vec::new(), 0);
     for part in query.split('&').filter(|part| !part.is_empty()) {
         // This is only for the client. No server takes much more.
@@ -785,9 +807,10 @@ fn upgrade(settings: &Value, name: &str) -> Result<Upgrade> {
             _ => rest.push(part),
         }
     }
-    if !rest.is_empty() {
-        write!(path, "?{}", rest.join("&"))?;
-    }
+    let rest = if rest.is_empty() { String::new() } else { format!("?{}", rest.join("&")) };
+    // Without a WebSocket Xray takes everything as the path.
+    let path = if is_web { escape(&path, "/;,!'()*[]%") + &rest } else { escape(&(path + &rest), "/;,") };
+    ensure!(path.len() < LONGEST, "the path is too long");
     let mut request = format!("GET {path} HTTP/1.1\r\nHost: {}\r\n", host_of(settings, name));
     let usual = [
         ("User-Agent", AGENT),
@@ -803,14 +826,14 @@ fn upgrade(settings: &Value, name: &str) -> Result<Upgrade> {
         write!(request, "{name}: {value}\r\n")?;
     }
     request.push_str("Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ");
-    Ok(Upgrade { request, early, beat: number(&settings["heartbeatPeriod"], 0)? * 1000 })
+    Ok(Upgrade { request, early, beat: number(&settings["heartbeatPeriod"], 0)?.saturating_mul(1000) })
 }
 
-/// Escapes what cannot be in a part of a path.
-fn escape(text: &str) -> String {
+/// Escapes what cannot be in a part of a path, except for the letters in `more`.
+fn escape(text: &str, more: &str) -> String {
     let mut out = String::new();
     for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-_.~$&+:=@".contains(&byte) {
+        if byte.is_ascii_alphanumeric() || b"-_.~$&+:=@".contains(&byte) || more.as_bytes().contains(&byte) {
             out.push(byte.into());
         } else {
             let _ = write!(out, "%{byte:02X}");
@@ -822,13 +845,13 @@ fn escape(text: &str) -> String {
 /// The path of the service, which may have names of its own for what it does.
 fn service(name: &str, several: bool) -> String {
     let Some(own) = name.strip_prefix('/') else {
-        return format!("/{}/{}", escape(name), if several { "TunMulti" } else { "Tun" });
+        return format!("/{}/{}", escape(name, ""), if several { "TunMulti" } else { "Tun" });
     };
     let (front, last) = own.rsplit_once('/').unwrap_or(("", own));
     let (one, more) = last.split_once('|').unwrap_or((last, last));
     let more = more.split('|').next().unwrap_or_default();
-    let front: Vec<_> = front.split('/').map(escape).collect();
-    format!("/{}/{}", front.join("/"), escape(if several { more } else { one }))
+    let front: Vec<_> = front.split('/').map(|part| escape(part, "")).collect();
+    format!("/{}/{}", front.join("/"), escape(if several { more } else { one }, ""))
 }
 
 fn grpc(settings: &Value, name: &str) -> Result<Http> {
@@ -845,7 +868,7 @@ fn grpc(settings: &Value, name: &str) -> Result<Http> {
     ];
     only(settings, "grpcSettings", &known)?;
     let path = service(settings["serviceName"].as_str().unwrap_or_default(), settings["multiMode"] == true);
-    ensure!(path.len() < 300, "grpcSettings.serviceName needs Xray");
+    ensure!(path.len() < LONGEST, "grpcSettings.serviceName is too long");
     let origin = text(&settings["authority"], name).to_owned();
     let fields = [
         ("content-type", "application/grpc"),
@@ -928,10 +951,12 @@ fn http(settings: &Value, name: &str, is_real: bool) -> Result<Http> {
     let (connections, streams) = (limit("maxConnections", (3, 3))?.1, limit("maxConcurrency", (0, 0))?.1);
     let seconds = limit("hMaxReusableSecs", (1800, 3000))?;
 
-    let (mut path, query) = path_of(settings, "xhttpSettings")?;
+    let (path, query) = path_of(settings)?;
+    let mut path = escape(&path, "/;,");
     if !path.ends_with('/') {
         path.push('/');
     }
+    ensure!(path.len() + query.len() < LONGEST, "xhttpSettings.path is too long");
     let usual = [
         ("sec-ch-ua", "\"Chromium\";v=\"149\", \"Google Chrome\";v=\"149\", \"Not)A;Brand\";v=\"24\""),
         ("sec-ch-ua-mobile", "?0"),
@@ -1037,7 +1062,8 @@ fn dns(value: &Value, rules: Vec<NameRule>, passes_through: bool) -> Result<Dns>
         hosts.push((Names::read([name.as_str()].into_iter())?, fixed));
     }
     let servers = list(&value["servers"]).map(|server| name_server(server, tag)).collect::<Result<_>>()?;
-    let stale = if value["serveStale"] == true { number(&value["serveExpiredTTL"], 0)? * 1000 } else { 0 };
+    let stale =
+        if value["serveStale"] == true { number(&value["serveExpiredTTL"], 0)?.saturating_mul(1000) } else { 0 };
     Ok(Dns { hosts, servers, stale, rules, passes_through })
 }
 
@@ -1088,4 +1114,90 @@ fn name_server(value: &Value, tag: &str) -> Result<NameServer> {
         last: value["finalQuery"] == true,
         keeps: value["disableCache"] != true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// An outbound with these settings for its connection.
+    fn with(stream: Value) -> Value {
+        let settings = json!({ "address": "example.com", "port": 443, "id": "a", "encryption": "none" });
+        json!({ "tag": "px", "protocol": "vless", "settings": settings, "streamSettings": stream })
+    }
+
+    fn request(network: &str, path: &str) -> String {
+        let stream =
+            json!({ "network": network, "wsSettings": { "path": path }, "httpupgradeSettings": { "path": path } });
+        match server(&with(stream)).unwrap().transport {
+            Transport::WebSocket(upgrade) | Transport::Upgrade(upgrade) => {
+                let first = upgrade.request.split_once(" HTTP/1.1\r\nHost: example.com\r\n").unwrap().0;
+                format!("{first} {}", upgrade.early)
+            }
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn users_may_have_short_names() {
+        // The example in the standard for this: https://github.com/XTLS/Xray-core/issues/158
+        let id = hex("5783a3e7-e373-51cd-8642-c83782b807c5").unwrap();
+        assert_eq!(user("我爱🍉老师1314").unwrap().to_vec(), id);
+        assert_eq!(user("5783a3e7-e373-51cd-8642-c83782b807c5").unwrap().to_vec(), id);
+        assert_eq!(user("5783a3e7e37351cd8642c83782b807c5").unwrap().to_vec(), id);
+        assert!(user("").is_err() && user("5783a3e7-e373-51cd-8642-c83782b807").is_err());
+        assert!(user("5783a3e7-e373-51cd-8642-c83782b807cx").is_err());
+    }
+
+    #[test]
+    fn paths_are_said_like_xray_says_them() {
+        assert_eq!(request("ws", ""), "GET / 0");
+        assert_eq!(request("ws", "a/b%20c?ed=2048"), "GET /a/b%20c 2048");
+        assert_eq!(request("ws", "/a b(ä)?x=1&ed=9999&y"), "GET /a%20b(%C3%A4)?x=1&y 4096");
+        assert_eq!(request("httpupgrade", "/a%20(b)?ed=0&x=1"), "GET /a%2520%28b%29%3Fx=1 0");
+        let stream = |path| json!({ "network": "xhttp", "security": "tls", "xhttpSettings": { "path": path } });
+        let path = |path| server(&with(stream(path))).map(|server| server.transport.http().unwrap().path.clone());
+        assert_eq!(path("a;b/%2F").unwrap(), "/a;b/%252F/");
+        assert_eq!(path("/a/?x=1").unwrap(), "/a/");
+        assert!(path("/?x=1\r\ny").is_err() && path(&"a".repeat(600)).is_err());
+        assert_eq!((service("a/b", false), service("/a b/c|d", true)), ("/a%2Fb/Tun".into(), "/a%20b/d".into()));
+    }
+
+    #[test]
+    fn what_only_xray_can_do_is_refused() {
+        let tls = |settings: Value| json!({ "network": "raw", "security": "tls", "tlsSettings": settings });
+        for stream in [
+            json!({ "network": "kcp" }),
+            json!({ "network": "ws", "security": "reality" }),
+            json!({ "network": "xhttp" }),
+            json!({ "network": "raw", "rawSettings": { "header": { "type": "http" } } }),
+            json!({ "network": "raw", "finalmask": { "tcp": [{ "type": "fragment" }] } }),
+            json!({ "network": "raw", "sockopt": { "dialerProxy": "other" } }),
+            json!({ "network": "raw", "sockopt": { "customSockopt": [{ "opt": "1", "network": "tcp4" }] } }),
+            tls(json!({ "fingerprint": "firefox" })),
+            tls(json!({ "echConfigList": "abc" })),
+            tls(json!({ "maxVersion": "1.2" })),
+        ] {
+            let error = server(&with(stream.clone())).err().map(|error| format!("{error:#}")).unwrap_or_default();
+            assert!(error.contains("needs Xray"), "{stream}: {error}");
+        }
+        // What is switched off does not matter.
+        let stream = json!({ "network": "raw", "sockopt": { "dialerProxy": "", "acceptProxyProtocol": false } });
+        assert!(server(&with(stream)).is_ok());
+    }
+
+    #[test]
+    fn options_are_for_us_or_for_others() {
+        let custom = json!([
+            { "opt": "1", "type": "int", "value": "2" },
+            { "level": "1", "opt": "3", "type": "str", "value": "abc", "network": "tcp", "system": "linux" },
+            { "opt": "4", "system": "windows" },
+            { "opt": "5", "network": "udp" },
+        ]);
+        let options = options(&json!({ "customSockopt": custom }), "sockopt").unwrap();
+        assert_eq!(options.more, [(6, 1, 2i32.to_ne_bytes().to_vec()), (1, 3, b"abc".to_vec())]);
+        assert!(super::options(&json!({ "customSockopt": [{ "level": "1" }] }), "sockopt").is_err());
+    }
 }

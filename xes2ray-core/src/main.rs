@@ -16,6 +16,7 @@ mod hpack;
 mod log;
 mod names;
 mod pipe;
+mod rescue;
 mod route;
 mod session;
 mod slab;
@@ -55,6 +56,7 @@ fn run(arguments: &[String]) -> Result<()> {
     drop(text);
     log::prepare();
     log::set(config.level, config.access);
+    rescue::watch();
     sys::allow_many_files();
     core::Core::new(config)?.run()
 }
@@ -76,7 +78,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            println!("Failed to start: {error:#}");
+            eprintln!("Failed to start: {error:#}");
             ExitCode::FAILURE
         }
     }

@@ -17,6 +17,7 @@ use crate::core::{self, Core, FLOW, RELAY, SESSION4, SESSION6, Timer};
 use crate::flow::{Flow, Near, SHARED, UDP, read_socks_address, socks_address, write_address};
 use crate::names::Origin;
 use crate::note;
+use crate::rescue::stumble;
 use crate::route::{Target, Way};
 use crate::slab::Token;
 use crate::sniff::{self, Found, Quic};
@@ -467,6 +468,7 @@ impl Core {
         if let Some(socket) = place {
             let mut inbox = mem::take(&mut self.inbox);
             let mut batch = self.take_batch();
+            stumble();
             match batch.receive(socket, &mut inbox) {
                 Ok(count) => {
                     session.last = self.now;

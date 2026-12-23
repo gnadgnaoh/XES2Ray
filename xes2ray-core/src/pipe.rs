@@ -10,9 +10,10 @@ use socket2::SockRef;
 use crate::core::{self, APP, Core, PEER};
 use crate::flow::{Flow, Near};
 use crate::note;
+use crate::rescue::stumble;
 use crate::route::Target;
 use crate::slab::Token;
-use crate::sys::{self, part};
+use crate::sys::{self, Epoll, part};
 
 /// So often something is moved before others have their turn.
 const TURNS: usize = 4;
@@ -78,6 +79,14 @@ pub struct Pipe {
 }
 
 impl Pipe {
+    /// Lets epoll tell again what is there.
+    pub fn watch_again(&self, epoll: &Epoll, token: Token) -> Result<()> {
+        for (end, kind) in [(&self.app, APP), (&self.peer, PEER)] {
+            epoll.change(&end.socket, sys::IN | sys::OUT, token.pack(kind))?;
+        }
+        Ok(())
+    }
+
     pub fn notice(&mut self, is_peer: bool, readable: bool, writable: bool, hangup: bool) {
         let end = if is_peer { &mut self.peer } else { &mut self.app };
         end.readable |= readable;
@@ -167,6 +176,7 @@ impl Core {
 
     pub fn pump(&mut self, token: Token) {
         let Some(mut pipe) = self.pipes.take(token) else { return };
+        stumble();
         let (up, down) = (pipe.up, pipe.down);
         let result = pipe.pump(&mut self.inbox[..STEP]);
         let (up, down) = (pipe.up - up, pipe.down - down);

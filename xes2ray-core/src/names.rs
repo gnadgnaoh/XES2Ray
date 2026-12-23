@@ -17,10 +17,11 @@ use crate::dns::{self, FAILED};
 use crate::flow::{Flow, Near, TCP, UDP};
 use crate::log;
 use crate::note;
+use crate::rescue::stumble;
 use crate::route::{self, Rules, Target, Way};
 use crate::session::Back;
 use crate::slab::Token;
-use crate::sys::{self, part};
+use crate::sys::{self, Epoll, part};
 
 /// Milliseconds until the next server is asked as well, if the question went through the proxy.
 const HURRY: u64 = 1_000;
@@ -75,6 +76,21 @@ pub struct Lookup {
     pub timer: Timer,
 }
 
+impl Lookup {
+    /// Flows and connections that wait for the addresses.
+    pub fn waiting(&self) -> impl Iterator<Item = Token> {
+        self.waiters.iter().filter_map(|waiter| match waiter {
+            Waiter::Flow(token) | Waiter::Conn(token) => Some(*token),
+            Waiter::Question(..) => None,
+        })
+    }
+
+    /// Whether nobody was asked yet.
+    pub fn is_new(&self) -> bool {
+        self.next == 0
+    }
+}
+
 /// What the answer to a question is for.
 #[derive(Clone, Copy)]
 enum Purpose {
@@ -93,6 +109,17 @@ pub struct Ask {
     /// Over TCP: what is not sent yet, and what has come in.
     stream: Option<(Vec<u8>, Vec<u8>)>,
     pub timer: Timer,
+}
+
+impl Ask {
+    fn events(&self) -> u32 {
+        if self.stream.is_some() { sys::IN | sys::OUT } else { sys::IN }
+    }
+
+    /// Lets epoll tell again what is there.
+    pub fn watch_again(&self, epoll: &Epoll, token: Token) -> Result<()> {
+        Ok(epoll.change(&self.socket, self.events(), token.pack(ASK))?)
+    }
 }
 
 struct Memory {
@@ -356,6 +383,7 @@ impl Core {
     /// Asks the next server, or gives up if there is none.
     pub fn ask_next(&mut self, token: Token) {
         let Some(mut lookup) = self.lookups.take(token) else { return };
+        stumble();
         while let Some(&server) = lookup.order.get(lookup.next) {
             lookup.next += 1;
             match self.ask(server, token, &lookup) {
@@ -486,13 +514,12 @@ impl Core {
             socket
         };
         let token = self.asks.reserve();
-        let events = if tcp { sys::IN | sys::OUT } else { sys::IN };
-        if let Err(error) = self.epoll.add(&socket, events, token.pack(ASK)) {
+        let timer = Timer::until(self.now + patience);
+        let mut ask = Ask { socket, server, id, purpose, stream, timer };
+        if let Err(error) = self.epoll.add(&ask.socket, ask.events(), token.pack(ASK)) {
             self.asks.release(token);
             return Err(error.into());
         }
-        let timer = Timer::until(self.now + patience);
-        let mut ask = Ask { socket, server, id, purpose, stream, timer };
         self.arm(&mut ask.timer, ASK, token);
         self.asks.put(token, Box::new(ask));
         Ok(())

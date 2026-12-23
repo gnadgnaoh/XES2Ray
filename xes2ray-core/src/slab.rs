@@ -83,6 +83,14 @@ impl<T> Slab<T> {
         }
     }
 
+    /// Forgets what was taken out and will never come back.
+    pub fn clean(&mut self) {
+        for (index, slot) in self.slots.iter_mut().enumerate().filter(|(_, slot)| slot.used && slot.item.is_none()) {
+            slot.used = false;
+            self.free.push(index as u32);
+        }
+    }
+
     /// Whether this is there, or taken out right now.
     pub fn is_known(&mut self, token: Token) -> bool {
         self.slot(token).is_some()
@@ -119,5 +127,10 @@ mod tests {
         assert!(first != second && slab.get(first).is_none());
         assert_eq!(slab.tokens(), [second]);
         assert!(slab.get(Token::default()).is_none());
+        let lost = slab.reserve();
+        assert!(slab.is_known(lost));
+        slab.clean();
+        assert!(!slab.is_known(lost) && slab.is_known(second));
+        assert_eq!((slab.len(), slab.reserve().index), (1, lost.index));
     }
 }

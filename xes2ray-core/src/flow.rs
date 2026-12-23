@@ -13,6 +13,7 @@ use crate::config::{Mode, Server};
 use crate::conn::Conn;
 use crate::core::{CONN, Core, FLOW, Timer};
 use crate::names::{Origin, Waiter};
+use crate::rescue::stumble;
 use crate::route::{Target, Way};
 use crate::slab::Token;
 use crate::sniff::{self, Found, Reader};
@@ -22,6 +23,9 @@ use crate::{dns, grpc, handshake, note, vision};
 
 /// Milliseconds that an app has to say something from which we learn a name.
 const PATIENCE: u64 = 200;
+/// Where the server speaks first, so that nobody has to wait for the name: FTP, SSH, Telnet, mail, news,
+/// MySQL, VNC.
+const QUIET_PORTS: [u16; 11] = [21, 22, 23, 25, 110, 119, 143, 587, 2222, 3306, 5900];
 /// How long an app may go on after the server has ended.
 const AFTER_DOWNLOAD: u64 = 2_000;
 
@@ -129,6 +133,14 @@ pub struct Flow {
 }
 
 impl Flow {
+    /// Lets epoll tell again what is there.
+    pub fn watch_again(&self, epoll: &Epoll) -> Result<()> {
+        if let Near::App(socket) = &self.near {
+            epoll.change(socket, if self.watched { sys::IN | sys::OUT } else { sys::IN }, self.token.pack(FLOW))?;
+        }
+        Ok(())
+    }
+
     pub fn new(token: Token, near: Near, door: usize, client: SocketAddr, target: Target, now: u64) -> Self {
         Self {
             token,
@@ -373,6 +385,7 @@ pub fn read_socks_address(data: &[u8]) -> Result<Option<(Target, usize)>> {
         4 => ip = <[u8; 16]>::try_from(address).ok().map(IpAddr::from),
         _ => {
             let text = std::str::from_utf8(address).context("a name that is no text")?;
+            ensure!(!text.is_empty() && !text.contains(char::is_control), "the app says no name");
             match text.parse() {
                 Ok(found) => ip = Some(found),
                 Err(_) => name = Some(text.to_lowercase().into_boxed_str()),
@@ -388,6 +401,7 @@ impl Core {
         let Some(flow) = self.flows.get(token) else { return };
         if flow.stage != Stage::Open {
             let Some(mut flow) = self.flows.take(token) else { return };
+            stumble();
             match self.prepare(&mut flow) {
                 Ok(true) => self.place(flow),
                 Ok(false) => return self.flows.put(token, flow),
@@ -471,6 +485,9 @@ impl Core {
 
     /// Finds out the name that a connection is for.
     fn look(&mut self, flow: &mut Flow) -> Result<bool> {
+        if QUIET_PORTS.contains(&flow.target.port) {
+            return Ok(true);
+        }
         let late = self.now >= flow.since + PATIENCE;
         if flow.readable {
             let room = &mut self.inbox[..16 << 10];

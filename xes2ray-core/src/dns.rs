@@ -165,6 +165,8 @@ pub fn read(message: &[u8], asked: &str, kind: u16) -> Result<Answer> {
             nothing = nothing.min(life).min(least);
         }
     }
+    // Whoever says that there was no room for more may have found something.
+    ensure!(!addresses.is_empty() || message[2] & 2 == 0, "there was no room for the answer");
     let seconds = if addresses.is_empty() { nothing } else { seconds };
     Ok(Answer { code, addresses, seconds })
 }
@@ -213,6 +215,9 @@ mod tests {
         assert_eq!(none[3] & 15, 3);
         let read = super::read(&none, "a.b", AAAA).unwrap();
         assert_eq!((read.code, read.addresses.len(), read.seconds), (3, 0, NOTHING));
+        let mut cut = none.clone();
+        cut[2] |= 2;
+        assert!(super::read(&cut, "a.b", AAAA).is_err());
         // The server says how long this is true.
         message.truncate(message.len() - 11);
         message[2] = 0x81;

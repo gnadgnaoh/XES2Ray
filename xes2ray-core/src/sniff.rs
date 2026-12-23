@@ -27,14 +27,14 @@ pub fn stream(data: &[u8]) -> Found {
 
 fn name(text: &[u8]) -> Found {
     let is_letter = |byte: &u8| byte.is_ascii_alphanumeric() || b"-_.".contains(byte);
-    match std::str::from_utf8(text) {
+    match std::str::from_utf8(text).map(|name| name.trim_end_matches('.')) {
         Ok(name)
             if !name.is_empty()
                 && name.len() < 254
                 && text.iter().all(is_letter)
                 && name.parse::<IpAddr>().is_err() =>
         {
-            Found::Name(name.trim_end_matches('.').to_ascii_lowercase().into())
+            Found::Name(name.to_ascii_lowercase().into())
         }
         _ => Found::Nothing,
     }

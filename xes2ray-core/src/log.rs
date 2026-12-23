@@ -40,7 +40,10 @@ pub fn shows_access() -> bool {
 
 /// Lines about connections have no level.
 pub fn write(level: Option<Level>, text: Arguments) {
-    WAITING.with_borrow_mut(|(waiting, lost)| {
+    WAITING.with(|all| {
+        // Someone makes a mistake while writing a line.
+        let Ok(mut all) = all.try_borrow_mut() else { return };
+        let (waiting, lost) = &mut *all;
         if waiting.len() > ROOM {
             *lost += 1;
             return;

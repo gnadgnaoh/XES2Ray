@@ -15,8 +15,9 @@ use crate::flow::{Answer, Flow, Near};
 use crate::handshake::{self, Exchange};
 use crate::hpack::{Decoder, Kept};
 use crate::names::Waiter;
+use crate::rescue::stumble;
 use crate::slab::Token;
-use crate::sys::{self, part};
+use crate::sys::{self, Epoll, part};
 use crate::tls::{self, Keys};
 use crate::upload::{LEAST_ROOM, RECORDS, STEP};
 use crate::vision::Vision;
@@ -307,6 +308,15 @@ impl Conn {
         }
     }
 
+    /// Lets epoll tell again what is there.
+    pub fn watch_again(&self, epoll: &Epoll) -> Result<()> {
+        let tries = if let Phase::Connecting(tries) = &self.phase { &tries[..] } else { &[] };
+        for socket in tries.iter().map(|(socket, ..)| socket).chain(&self.socket) {
+            epoll.change(socket, sys::IN | sys::OUT, self.token.pack(CONN))?;
+        }
+        Ok(())
+    }
+
     /// A flow needs nothing more from this connection.
     pub fn forget(&mut self, flow: &Flow) {
         for list in self.waiting.iter_mut().filter(|_| flow.waiting) {
@@ -460,6 +470,7 @@ impl Core {
     /// Works with a connection to a server, and then with whatever has become of it.
     pub fn on(&mut self, token: Token, work: impl FnOnce(&mut Self, &mut Conn) -> Result<()>) {
         let Some(mut conn) = self.conns.take(token) else { return };
+        stumble();
         if let Err(error) = work(self, &mut conn) {
             conn.broken.get_or_insert(error);
         }
@@ -495,6 +506,7 @@ impl Core {
         work: impl FnOnce(&mut Self, &mut Conn, &mut Flow) -> Result<()>,
     ) {
         let Some(mut flow) = self.flows.take(token) else { return };
+        stumble();
         match work(self, conn, &mut flow) {
             Ok(()) => self.flows.put(token, flow),
             Err(error) => self.end(Some(conn), *flow, &error),

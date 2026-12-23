@@ -2,7 +2,7 @@
 //! everyone on the way should see nothing unusual. It can also ask for REALITY: then the server proves with
 //! a certificate made for this connection that it knows a secret, and shows others the site of someone else.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::env;
 use std::io::Read;
 use std::net::IpAddr;
@@ -101,6 +101,9 @@ pub struct Config {
     trust: Trust,
     protocols: Vec<String>,
     memory: RefCell<Memory>,
+    /// A server has shown something that we do not understand, perhaps because our hello promises that. Since
+    /// then it promises less.
+    modest: Cell<bool>,
 }
 
 #[derive(Default)]
@@ -130,7 +133,7 @@ impl Config {
     pub fn new(name: &str, trust: Trust, protocols: Vec<String>) -> Self {
         let name = Some(name.trim_end_matches('.').to_owned())
             .filter(|name| name.parse::<IpAddr>().is_err() && !name.is_empty());
-        Self { name, trust, protocols, memory: RefCell::default() }
+        Self { name, trust, protocols, memory: RefCell::default(), modest: Cell::default() }
     }
 
     pub fn is_reality(&self) -> bool {
@@ -371,9 +374,10 @@ impl Hello {
         }
         let groups = [Some(group), shares.hybrid.as_ref().map(|_| HYBRID), Some(X25519), Some(P256), Some(P384)];
         extensions.push((GROUPS, sized(&list(groups.into_iter().flatten()))));
-        let schemes =
-            [strange(3), 0x0904, 0x0905, 0x0906, 0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601];
-        extensions.push((SCHEMES, sized(&list(schemes))));
+        let is_modest = config.modest.get();
+        let newest = if is_modest { &[][..] } else { &[0x0904, 0x0905, 0x0906] };
+        let schemes = [0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601];
+        extensions.push((SCHEMES, sized(&list([&[strange(3)], newest, &schemes].concat()))));
         let protocols: Vec<_> =
             config.protocols.iter().map(|name| [&[name.len() as u8], name.as_bytes()].concat()).collect();
         if !protocols.is_empty() {
@@ -402,7 +406,7 @@ impl Hello {
             extensions.push((11, vec![1, 0]));
             extensions.push((35, Vec::new()));
         }
-        if !small {
+        if !small && !is_modest {
             let ids = ANCHORS.iter().flat_map(|(start, ends)| {
                 ends.iter().map(move |end| [&[start.len() as u8 + 1], *start, &[*end]].concat())
             });
@@ -536,8 +540,8 @@ pub struct Handshake {
     /// The one of REALITY.
     hidden: Option<[u8; 32]>,
     certificate: Vec<u8>,
-    /// The server wants a certificate of us. This has to be in the answer.
-    asked: Option<Vec<u8>>,
+    /// The server wants a certificate of us.
+    asked: bool,
     /// It takes settings during the handshake.
     settings: bool,
     pub protocol: Option<String>,
@@ -577,7 +581,7 @@ impl Handshake {
             server: None,
             hidden,
             certificate: Vec::new(),
-            asked: None,
+            asked: false,
             settings: false,
             protocol: None,
             parameters: None,
@@ -598,6 +602,15 @@ impl Handshake {
 
     /// Takes a complete message of the server.
     pub fn take(&mut self, message: &[u8]) -> Result<Progress> {
+        let shows_itself = matches!(self.wait, Wait::Certificate | Wait::Proof);
+        let result = self.hear(message);
+        if shows_itself && result.is_err() {
+            self.config.modest.set(true);
+        }
+        result
+    }
+
+    fn hear(&mut self, message: &[u8]) -> Result<Progress> {
         let (kind, body) = (message[0], &message[4..]);
         match (self.wait, kind) {
             (Wait::Hello, 2) => return self.take_hello(message),
@@ -623,8 +636,9 @@ impl Handshake {
                 }
                 self.wait = if self.hello.ticket.is_some() { Wait::Finished } else { Wait::Certificate };
             }
-            (Wait::Certificate, CERTIFICATE_REQUEST) if self.asked.is_none() => {
-                self.asked = Some(Reader(body).sized(1).context("a request is cut")?.to_vec());
+            (Wait::Certificate, CERTIFICATE_REQUEST) if !self.asked => {
+                ensure!(body.first() == Some(&0), "a request that does not belong to a handshake");
+                self.asked = true;
             }
             (Wait::Certificate, CERTIFICATE) => self.take_certificates(body)?,
             (Wait::Certificate, COMPRESSED_CERTIFICATE) => {
@@ -812,10 +826,9 @@ impl Handshake {
             let [high, low] = SETTINGS.to_be_bytes();
             messages.extend_from_slice(&[ENCRYPTED_EXTENSIONS, 0, 0, 6, 0, 4, high, low, 0, 0]);
         }
-        if let Some(context) = &self.asked {
-            messages.extend_from_slice(&[CERTIFICATE, 0, 0, context.len() as u8 + 4, context.len() as u8]);
-            messages.extend_from_slice(context);
-            messages.extend_from_slice(&[0; 3]);
+        if self.asked {
+            // We have none.
+            messages.extend_from_slice(&[CERTIFICATE, 0, 0, 4, 0, 0, 0, 0]);
         }
         self.see(&messages.clone());
         let proof = hmac::sign(&key, self.so_far()?.as_ref());
@@ -886,6 +899,7 @@ impl Exchange {
                     let (kind, size) = open.open(record)?;
                     (kind, &record[tls::HEAD..tls::HEAD + size])
                 }
+                (Some(_), tls::HANDSHAKE) => bail!("a message without encryption"),
                 (_, kind) => (kind, &record[tls::HEAD..]),
             };
             match kind {
@@ -991,6 +1005,10 @@ mod tests {
         assert!(orders.len() > 4);
         let (_, small) = Handshake::new(&config, true, None).unwrap();
         assert!(small.len() < 900, "{}", small.len());
+        config.modest.set(true);
+        let (_, modest) = Handshake::new(&config, false, None).unwrap();
+        let find = |wanted: u16| parts(&modest).1.iter().find(|(kind, _)| *kind == wanted).map(|found| found.1.len());
+        assert_eq!((find(0xca34), find(SCHEMES), find(SHARES)), (None, Some(2 + 9 * 2), Some(2 + 5 + 4 + 1216 + 36)));
         assert_eq!(parts(&small).1.iter().find(|(kind, _)| *kind == SHARES).unwrap().1.len(), 2 + 5 + 36);
     }
 
