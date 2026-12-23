@@ -169,6 +169,7 @@ class XrayConfigTest {
         val network = listOf("192.168.1.1", "fd00::1")
         assertEquals(listOf("localhost"), asked(Settings(), emptyList()))
         assertEquals(network + network, asked(Settings(), network))
+        assertEquals(6, asked(Settings(), network + network).size)
         assertEquals(listOf("9.9.9.9"), asked(Settings(dns = Dns(direct = "9.9.9.9")), network))
     }
 

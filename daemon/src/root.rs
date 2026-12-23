@@ -15,7 +15,7 @@ use crate::kernel::{self, Kernel};
 use crate::names::Names;
 use crate::network::Network;
 use crate::plan::{Mode, Plan};
-use crate::private_dns::{self, Watch};
+use crate::private_dns::{self, DNS_OVER_TLS, Watch};
 use crate::probe::{self, Verdict};
 use crate::process::{Program, hear};
 use crate::route::Family;
@@ -23,8 +23,8 @@ use crate::state::State;
 use crate::sys::Poll;
 use crate::tun::Device;
 use crate::tunnel::Tunnel;
-use crate::xray::{Inlet, Xray};
-use crate::{android, tether};
+use crate::xray::{Inlet, USER, Xray};
+use crate::{android, diag, tether};
 
 /// Number of the output of bpf2socks or hev in [`Poll`], and of what there is to say about private DNS.
 pub const BRIDGE: u64 = 5;
@@ -195,7 +195,11 @@ impl Root {
         if now.plan.is_some_and(|plan| !plan.mode.uses_device()) {
             self.device = None;
         }
-        self.renew_names(if now.plan.is_some() && now.xray.is_some() { now.network.id } else { None })
+        let asks = if now.plan.is_some() && now.xray.is_some() { now.network.id } else { None };
+        if let Some(policy) = policy.filter(|_| asks.is_some() && asks != self.asks) {
+            end_attempts(&policy);
+        }
+        self.renew_names(asks)
     }
 
     /// Android remembers names, and those it could not find for up to a day. What it has learned
@@ -287,11 +291,11 @@ impl Root {
             let (name, ..) = probe;
             match test(probe, Family::V4) {
                 Verdict::Works => {}
-                Verdict::Broken(why) => {
-                    // The next one may have more luck. Some kernels forget the programs of the first.
-                    self.bridge = None;
-                    bail!("the kernel does not hand over {name} connections: {why}");
+                // Some kernels count wrong when programs go, and then ignore the next ones. The app knows these words.
+                Verdict::Broken(why) if self.bridge.take().is_some() => {
+                    bail!("the kernel ignores bpf2socks ({name}: {why})")
                 }
+                Verdict::Broken(why) => bail!("the kernel does not hand over {name} connections: {why}"),
                 Verdict::Unknown => works = false,
             }
             if policy.ipv6
@@ -343,6 +347,21 @@ impl Root {
         if let Err(e) = bridge::clean_up(&self.program) {
             error!("cannot remove what bpf2socks has left: {e:#}");
         }
+    }
+}
+
+/// What has begun to connect without the proxy goes on without it. If nobody answers there, that takes up to
+/// two minutes. Only then Android finds that the provider for private DNS does not answer, does without it for a
+/// while, and does not know that it can be reached by now. So this ends at once, and the next try gets through.
+fn end_attempts(policy: &Policy) {
+    let uses_proxy = |uid| policy.users.iter().any(|users| (users.0..=users.1).contains(&uid)) == policy.only_users;
+    let result = diag::close(|connection| {
+        let is_outside = connection.uid != USER && !connection.source.is_loopback();
+        // Android would ask past the proxy as long as it has a connection.
+        is_outside && (connection.port == DNS_OVER_TLS || !connection.answered && uses_proxy(connection.uid))
+    });
+    if let Err(e) = result {
+        debug!("what has begun without the proxy goes on: {e}");
     }
 }
 

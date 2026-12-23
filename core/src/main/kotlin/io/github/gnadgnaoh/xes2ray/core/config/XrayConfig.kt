@@ -66,10 +66,7 @@ class XrayConfig(
      */
     fun forChecks(servers: List<Server>, door: String, resolvers: List<String> = emptyList()): JsonObject = json(
         "log" to json("access" to "none", "loglevel" to "info"),
-        "dns" to json(
-            // Xray sends each question only once, and answers may get lost.
-            "servers" to resolvers.filter { settings.dns.direct.isEmpty() }.let { it + it }.ifEmpty { listOf(dnsOfNetwork) }.map(::asksNetwork),
-        ),
+        "dns" to json("servers" to twice(resolvers.take(3).filter { settings.dns.direct.isEmpty() }).ifEmpty { listOf(asksNetwork(dnsOfNetwork)) }),
         "inbounds" to listOf(
             json(
                 "listen" to "$door,0600", "protocol" to "http",
@@ -198,6 +195,9 @@ class XrayConfig(
         // Android asks again after five seconds.
         "tag" to DNS_DIRECT, "address" to server, "timeoutMs" to 8000.takeIf { server == ANDROID }, "queryStrategy" to "UseSystem",
     )
+
+    /** Xray sends each question only once, and answers may get lost. Who waits for them does so for ten seconds. */
+    private fun twice(servers: List<String>) = (servers + servers).map { JsonObject(asksNetwork(it) + json("timeoutMs" to 1500)) }
 
     private val vpn get() = settings.mode == Mode.Vpn
 

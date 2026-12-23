@@ -38,9 +38,20 @@ fun App.writeReport(library: Library, state: ProxyState): File {
     return file
 }
 
-/** Returns whether there was an answer. */
+/**
+ * Returns whether there was an answer. Up to version 12 Android writes down which links it opens, and in
+ * that of a server there is who may use it.
+ */
 private fun App.ask(root: Boolean, output: OutputStream): Boolean = try {
-    report(root).use { it.input.copyTo(output) } > 0
+    var lines = 0
+    report(root).use { partner ->
+        // This takes every byte as it is.
+        partner.input.bufferedReader(Charsets.ISO_8859_1).forEachLine { line ->
+            output.write("${line.replace(LINK, "$1hidden@")}\n".toByteArray(Charsets.ISO_8859_1))
+            lines++
+        }
+    }
+    lines > 0
 } catch (e: IOException) {
     output.write("\n===== xes2rayd, as root: $root\n$e\n".encodeToByteArray())
     false
@@ -68,6 +79,8 @@ private fun App.about(library: Library, state: ProxyState): List<String> {
         add(notes())
     }
 }
+
+private val LINK = Regex("""(vless://)[^@\s]+@""")
 
 /** What lets somebody use a server. */
 private val SECRETS = setOf("id", "password", "encryption", "publicKey", "shortId")

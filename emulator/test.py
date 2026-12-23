@@ -461,9 +461,15 @@ def follows_networks():
 
 
 def restart_android():
-    root("killall system_server")
-    until(lambda: "not found" in shell("service check package"), 10)
-    until(lambda: "not found" not in shell("service check package"), 120)
+    for _ in range(3):
+        root("killall system_server")
+        until(lambda: "not found" in shell("service check package"), 10)
+        until(lambda: "not found" not in shell("service check package"), 120)
+        # In the emulator with version 13 processes crash at their start every now and then. If it is the one
+        # that looks after networks, there will never be any.
+        if until(lambda: re.search(r"Active default network: \d", shell("dumpsys connectivity")), 60):
+            return
+        print("Android has no network, so it starts again")
 
 
 def without_root():
@@ -483,7 +489,7 @@ def without_root():
     step("it goes on in its sleep", until(is_proxied, 5), situation)
     shell("dumpsys deviceidle unforce; dumpsys battery reset")
 
-    root("killall -9 libxes2rayd.so")
+    root(f"kill -9 {' '.join(running('xes2rayd'))}")
     step("it goes on after a crash of the daemon", until(is_proxied), situation)
     install("-r")
     step("it goes on after an update of the app", until(is_proxied), situation)
@@ -790,6 +796,12 @@ def record_traffic():
     root(f"setsid tcpdump -i any -s 256 -U -w {TRAFFIC} < /dev/null > /dev/null 2>&1 &")
 
 
+def is_from_debugger(crash, log):
+    """In the emulator with version 13 Android's own code for debuggers crashes when processes start."""
+    process = re.search(r"Fatal signal .* pid (\d+)", crash)
+    return bool(process and re.search(rf"\bpid: {process[1]}, tid: .*(?:\n.*){{0,60}}libadbconnection", log))
+
+
 def look_at_logs():
     situation()
     root(f"killall tcpdump; chmod 644 {TRAFFIC}")
@@ -800,7 +812,8 @@ def look_at_logs():
     # Up to there it is about the process. If all of Android goes, that is not about us.
     ours = [
         crash for crash in crashes
-        if re.search(r"(Process: |ANR in |Fatal signal).*(xes2ray|libxray|bpf2socks|libhev)", crash) and "DeadSystemException" not in crash
+        if re.search(r"(Process: |ANR in |Fatal signal).*(xes2ray|libxray|bpf2socks|libhev)", crash)
+        and "DeadSystemException" not in crash and not is_from_debugger(crash, log)
     ]
     step("nothing crashed", not ours, lambda: "\n".join(ours[:3]))
     denied = sorted({re.sub(r".*(avc: +denied)", r"\1", line) for line in log.splitlines() if "avc: " in line and re.search(r"xes2ray|libxray|bpf2socks|libhev", line)})

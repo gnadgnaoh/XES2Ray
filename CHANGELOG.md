@@ -10,6 +10,9 @@
 - Trang Giới thiệu kiểm tra được bản mới, và có toàn văn giấy phép của mọi thành phần.
 - Báo cáo lỗi luôn có phần nhật ký của Android, kể cả trên máy trước đây bị hết thời gian chờ.
 - Sửa lỗi vài gói tin đóng kết nối đi thẳng ra mạng bằng IPv6 thay vì quay về Xray.
+- Sửa DNS riêng tư có lúc không tìm được tên nào trong khoảng một phút sau khi bật proxy hoặc đổi mạng.
+- Báo cáo lỗi không còn chứa UUID trong link máy chủ mà Android tự ghi vào nhật ký (Android 12 trở xuống).
+- Thử máy chủ: báo đúng khi máy chủ DNS của mạng không trả lời, và không báo hỏng chỉ vì mất một gói tin DNS.
 
 ## 0.1.3
 

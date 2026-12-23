@@ -1,4 +1,4 @@
-//! Closes TCP connections that would otherwise hang after a change of network.
+//! Closes TCP connections that would otherwise hang, such as those from before a change of network.
 
 use std::io;
 use std::net::IpAddr;
@@ -15,26 +15,23 @@ const SOCK_DESTROY: u16 = 21;
 /// half-open ones crashed kernels in the past.
 const STATES: u32 = 1 << 1 | 1 << 2 | 1 << 4 | 1 << 5 | 1 << 8 | 1 << 9 | 1 << 11;
 
+const SYN_SENT: u8 = 2;
+
 /// Where `struct inet_diag_sockid` starts and how long it is.
 const REQUEST_ID: usize = 8;
 const ANSWER_ID: usize = 4;
 const ID: usize = 48;
 
-/// Closes connections of user `uid` that start from one of `addresses`.
-pub fn close(uid: u32, addresses: &[IpAddr]) -> io::Result<()> {
+/// Closes the connections that are `chosen`. Whoever uses them hears of it at once.
+pub fn close(chosen: impl Fn(&Connection) -> bool) -> io::Result<()> {
     let mut netlink = Netlink::open(libc::NETLINK_SOCK_DIAG)?;
     for family in Family::BOTH {
-        if !addresses.iter().any(|address| Family::of(address) == family) {
-            continue;
-        }
         let list = netlink.list(|| Request::new(SOCK_DIAG_BY_FAMILY, 0, &request(family, STATES)))?;
-        for socket in list.iter().filter_map(Socket::of) {
-            if socket.uid != uid || !addresses.contains(&socket.source) {
-                continue;
-            }
-            debug!("a connection of user {uid} from {} ends", socket.source);
+        for connection in list.iter().filter_map(Connection::of).filter(&chosen) {
+            let Connection { id, uid, source, port, answered } = connection;
+            debug!("a connection of user {uid} from {source} to port {port} ends, answered: {answered}");
             let mut body = request(family, u32::MAX);
-            body[REQUEST_ID..].copy_from_slice(&socket.id);
+            body[REQUEST_ID..].copy_from_slice(&id);
             match netlink.change(Request::new(SOCK_DESTROY, 0, &body)) {
                 Err(e) if e.raw_os_error() != Some(libc::ENOENT) => return Err(e),
                 _ => {}
@@ -53,13 +50,17 @@ fn request(family: Family, states: u32) -> [u8; REQUEST_ID + ID] {
     bytes
 }
 
-struct Socket {
+pub struct Connection {
     id: [u8; ID],
-    source: IpAddr,
-    uid: u32,
+    pub uid: u32,
+    pub source: IpAddr,
+    /// The one on the other side.
+    pub port: u16,
+    /// Otherwise it has only been tried so far.
+    pub answered: bool,
 }
 
-impl Socket {
+impl Connection {
     /// Reads `struct inet_diag_msg`.
     fn of(message: &Message) -> Option<Self> {
         let body = &message.body;
@@ -72,6 +73,7 @@ impl Socket {
         } else {
             IpAddr::from(<[u8; 16]>::try_from(&id[4..20]).ok()?)
         };
-        Some(Self { id, source, uid: u32_at(body, 64) })
+        let port = u16::from_be_bytes([id[2], id[3]]);
+        Some(Self { id, uid: u32_at(body, 64), source, port, answered: body[1] != SYN_SENT })
     }
 }

@@ -153,6 +153,11 @@ class ScreensTest {
         picture("home-no-root")
         fail {
             daemon.failure = null
+            daemon.refuses = "ignores bpf2socks"
+            model.store.change { Library().plus(listOf(VlessLink.read("vless://$ID@a.example.com:443?security=tls#ignores%20bpf2socks"))) }
+        }
+        compose.onNodeWithText("khởi động lại máy", substring = true).assertExists()
+        fail {
             daemon.refuses = "Wrong"
             model.store.change { Library().plus(listOf(VlessLink.read("vless://$ID@a.example.com:80#Wrong"))) }
         }

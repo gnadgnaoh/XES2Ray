@@ -210,7 +210,7 @@ impl Xray {
     /// Closes connections that start from one of `addresses`.
     pub fn close_connections(&self, addresses: &[IpAddr]) -> io::Result<()> {
         if self.user == Some(USER) {
-            diag::close(USER, addresses)
+            diag::close(|connection| connection.uid == USER && addresses.contains(&connection.source))
         } else {
             Err(io::Error::other("other programs have the same user"))
         }

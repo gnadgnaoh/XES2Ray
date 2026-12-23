@@ -94,9 +94,9 @@ class SystemTest {
         fun report(library: Library) = app.writeReport(library, ProxyState(problem = "something")).readText()
 
         note("the tile was touched")
-        app.secrets = "the rules of the firewall"
+        app.secrets = "the rules of the firewall\nSTART act=VIEW dat=vless://00000000-0000-4000-8000-000000000001@a.example.com:443 \u00e9\n"
         val text = report(library)
-        for (part in listOf(BuildConfig.VERSION_NAME, "problem=something", "mode=Tproxy", "a.example.com", "the tile was touched", "the rules of the firewall")) assertTrue(part, part in text)
+        for (part in listOf(BuildConfig.VERSION_NAME, "problem=something", "mode=Tproxy", "a.example.com", "the tile was touched", "the rules of the firewall", "dat=vless://hidden@a.example.com:443 \u00e9\n")) assertTrue(part, part in text)
         assertFalse("00000000-0000-4000-8000-000000000001" in text)
 
         // Without root there is still something to tell.

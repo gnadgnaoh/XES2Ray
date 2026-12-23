@@ -9,12 +9,19 @@ internal class Reasons {
     private val outbounds = ConcurrentHashMap<String, String>()
     private val reasons = ConcurrentHashMap<String, String>()
 
+    /** What the last DNS server that was asked for the address of a server had to say. */
+    private val lookups = ConcurrentHashMap<String, String>()
+
     fun read(line: String) {
         val (connection, message) = LINE.find(line)?.destructured ?: return
         TAKEN.find(message)?.let { outbounds[connection] = it.groupValues[1] }
-        // That there is no address follows from what its DNS client has said before.
-        if (FAILURE !in message || NO_ADDRESS in message) return
-        outbounds[connection]?.let { reasons[it] = shorten(message) }
+        val outbound = outbounds[connection] ?: return
+        when {
+            // The next one may know it. On many networks nobody asks for IPv6, which leaves the answer empty.
+            LOOKUP in message -> if (EMPTY in message) lookups.putIfAbsent(outbound, message) else lookups[outbound] = message
+            NO_ADDRESS in message -> lookups.remove(outbound)?.let { reasons[outbound] = shorten(it) }
+            FAILURE in message -> reasons[outbound] = shorten(message)
+        }
     }
 
     /** Why the last connection through the outbound with [tag] failed, in Xray's words. */
@@ -30,7 +37,9 @@ internal class Reasons {
         private val LINE = Regex("""\[\w+] \[(\d+)] (.+)""")
         private val TAKEN = Regex("""taking detour \[([^]]+)]""")
         private val FAILURE = Regex("failed to|unexpected status|broken|closed by|reset by")
-        private val NO_ADDRESS = Regex("> rcode: ")
+        private val LOOKUP = Regex("failed to lookup ip for")
+        private val EMPTY = Regex("> app/dns/types: empty response")
+        private val NO_ADDRESS = Regex("failed to resolve ip for|[>:] rcode: |$EMPTY")
         private val MODULE = Regex("^[a-z0-9_]+(/[a-z0-9_]+)+: ")
 
         /** With XHTTP these contain a lot of padding. */
@@ -53,6 +62,9 @@ internal class Reasons {
                 status != null -> Text(
                     "The server answers with error $status. Check the path and the host.",
                     "Máy chủ báo lỗi $status. Hãy kiểm tra đường dẫn (path) và host.",
+                )
+                has("failed to lookup ip") && has("deadline exceeded", "timeout") -> Text(
+                    "The DNS server of this network does not answer.", "Máy chủ DNS của mạng này không trả lời.",
                 )
                 has("failed to lookup ip", "no such host", "server misbehaving", "empty response", "IP list") -> Text(
                     "The domain of the server was not found.", "Không tìm thấy tên miền của máy chủ.",

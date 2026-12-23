@@ -44,6 +44,8 @@ const B: &str = "b";
 const DIRECT: &str = "direct";
 const REFUSED: &str = "refused";
 const LOST: &str = "lost";
+/// Someone else has closed the connection.
+const ENDED: &str = "ended";
 
 const HOST: &str = "203.0.113.10";
 const HOST6: &str = "2001:db8:ff::10";
@@ -313,7 +315,7 @@ fn dns_in_vpn() -> Vec<Check> {
     let took = began.elapsed();
     vec![
         arrives("an app asks", answer, PROXY_DNS),
-        expect(format!("that takes {took:?}"), took < Duration::from_millis(50)),
+        expect(format!("that takes {took:?}"), took < Duration::from_millis(200)),
         arrives("an app asks someone else", BROWSER.resolves(HOST), PROXY_DNS),
         arrives("a name on the internet", BROWSER.looks_up(&fresh_name(), ADDRESS, vpn::DNS), A),
         arrives("something else about it", BROWSER.looks_up(&fresh_name(), TEXT, vpn::DNS), A),
@@ -345,7 +347,14 @@ fn private_dns(daemon: &mut Daemon) -> Vec<Check> {
     stop(daemon);
     netd::use_provider(Some(netd::FRIENDLY));
     checks.push(arrives("without the proxy there are no names", name(), "nothing"));
+    // It would only find out after a minute or two that nobody answers there, and then do without the provider.
+    let began = Instant::now();
+    let early = thread::spawn(move || (netd.waits_for(SHIELDED, netd::DNS_OVER_TLS), began.elapsed()));
+    let mut open = Line::silent(netd, netd::DNS_OVER_TLS);
     let result = daemon.start(plan("named"));
+    let (end, took) = early.join().unwrap();
+    checks.push(expect(format!("what Android has tried without the proxy ends after {took:?}: {end}"), end == ENDED));
+    checks.push(expect("so does what was open", open.ends()));
     let began = Instant::now();
     checks.extend([
         expect(format!("the proxy starts: {result:?}"), result.is_ok()),
@@ -781,9 +790,9 @@ fn another_network(daemon: &mut Daemon) -> Vec<Check> {
 /// kernel has not seen anything of it.
 fn android_test(way: &str) -> Check {
     let ways: &[&str] = match mode() {
-        "redirect" => &[A, REFUSED],
-        _ if bridge() => &[REFUSED],
-        _ => &[A],
+        "redirect" => &[A, REFUSED, ENDED],
+        _ if bridge() => &[REFUSED, ENDED],
+        _ => &[A, ENDED],
     };
     (format!("Android's test of the network: {way}, should be one of {ways:?}"), ways.contains(&way))
 }

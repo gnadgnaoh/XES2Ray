@@ -81,6 +81,9 @@ const FIRST_PAUSE: Duration = Duration::from_secs(1);
 const FIRST_BREAK: Duration = Duration::from_secs(10);
 const LONGEST: Duration = Duration::from_secs(600);
 
+/// The port of a provider.
+pub const DNS_OVER_TLS: u16 = 853;
+
 /// Something is different now.
 enum News {
     Network,
@@ -261,7 +264,6 @@ fn answers_us(provider: &str) -> bool {
 
 /// Begins a conversation the way Android does it, and returns the length of the answer.
 fn greet(provider: &str, address: IpAddr) -> io::Result<usize> {
-    const DNS_OVER_TLS: u16 = 853;
     let address = SocketAddr::new(address, DNS_OVER_TLS);
     let mut socket = Socket::new(Domain::for_address(address), Type::STREAM, None)?;
     socket.set_mark(PROTECTED)?;

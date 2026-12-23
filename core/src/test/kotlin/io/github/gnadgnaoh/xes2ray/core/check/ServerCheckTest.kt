@@ -155,9 +155,24 @@ class ServerCheckTest {
             thread(isDaemon = true) { answer(questions) }
             // The first one never answers.
             val resolvers = listOf(ports[2], questions.localPort).map { "udp://127.0.0.1:$it" }
-            val check = check(listOf(server("named", ports[0], "type=tcp", address = "server.lab.internal")), resolvers).getValue("named")
-            assertNull(check.details)
-            assertEquals("VN", check.country)
+            val address = "server.lab.internal"
+            val stranger = server("stranger", ports[0], "type=tcp", user = "99999999-0000-4000-8000-000000000000", address = address)
+            val checks = check(listOf(server("named", ports[0], "type=tcp", address = address), stranger), resolvers)
+            assertNull(checks.getValue("named").details)
+            assertEquals("VN", checks.getValue("named").country)
+            val problem = checks.getValue("stranger").problem?.en.orEmpty()
+            assertTrue(problem, "user ID" in problem)
+        }
+    }
+
+    @Test
+    fun `it tells when no DNS server answers`() {
+        val silent = listOf("udp://127.0.0.1:${ports[2]}")
+        DatagramSocket(ports[2], InetAddress.getLoopbackAddress()).use {
+            val servers = listOf("type=tcp", "type=xhttp&security=tls&alpn=h2", "type=xhttp&security=tls&alpn=h3").mapIndexed { i, query ->
+                server("$i", ports[0], query, address = "server.lab.internal")
+            }
+            for ((name, check) in check(servers, silent)) assertTrue("$name: $check", "DNS server" in check.problem?.en.orEmpty())
         }
     }
 

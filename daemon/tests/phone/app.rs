@@ -10,7 +10,7 @@ use std::{fs, thread};
 use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::world::{NAMES, QUESTION, inside, name_of};
-use crate::{DIRECT, HOST, HOST6, LOST, REFUSED};
+use crate::{DIRECT, ENDED, HOST, HOST6, LOST, REFUSED};
 
 /// Kinds of DNS records.
 pub const ADDRESS: u16 = 1;
@@ -76,6 +76,14 @@ impl App {
             Ok(String::from_utf8_lossy(&answer).trim().to_owned())
         };
         ask().unwrap_or_else(describe)
+    }
+
+    /// Tries to reach a host for as long as Android would. Tells why that has ended.
+    pub fn waits_for(self, host: &str, port: u16) -> String {
+        let to = SocketAddr::new(host.parse().unwrap(), port);
+        App { patience: Duration::from_secs(20), ..self }
+            .socket(to, Type::STREAM)
+            .map_or_else(describe, |_| "open".into())
     }
 
     /// Asks a DNS server for the address of a name that only Xray knows.
@@ -162,6 +170,7 @@ pub fn describe(e: io::Error) -> String {
         | io::ErrorKind::HostUnreachable
         | io::ErrorKind::NetworkUnreachable => REFUSED.into(),
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => LOST.into(),
+        io::ErrorKind::ConnectionAborted => ENDED.into(),
         _ => e.to_string(),
     }
 }
@@ -174,6 +183,11 @@ impl Line {
         let mut line = Self(app.socket(SocketAddr::new(HOST.parse().unwrap(), port), kind));
         line.ask();
         line
+    }
+
+    /// The app does not say anything yet.
+    pub fn silent(app: App, port: u16) -> Self {
+        Self(app.socket(SocketAddr::new(HOST.parse().unwrap(), port), Type::STREAM))
     }
 
     pub fn ask(&mut self) -> String {

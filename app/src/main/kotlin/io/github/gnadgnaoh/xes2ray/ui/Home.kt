@@ -186,6 +186,17 @@ private val ticks = flow {
     }
 }
 
+/** What to do about a [problem] in the words of xes2rayd, if that is known. */
+@Composable
+private fun adviceOn(problem: String): String? = if ("ignores bpf2socks" in problem) {
+    t(
+        "The kernel of this phone ignores BPF2SOCKS. Start the phone again or use another mode.",
+        "Nhân của máy này đang bỏ qua BPF2SOCKS. Hãy khởi động lại máy hoặc dùng chế độ khác.",
+    )
+} else {
+    null
+}
+
 @Composable
 private fun Problems(model: Model, library: Library, state: ProxyState, go: (Place) -> Unit, useVpn: () -> Unit) {
     val problem = state.problem
@@ -215,6 +226,7 @@ private fun Problems(model: Model, library: Library, state: ProxyState, go: (Pla
                 if (state.isOn) t("The change was not applied", "Thay đổi chưa được áp dụng") else t("It could not be switched on", "Không bật được"),
                 listOfNotNull(
                     mistake?.what?.here?.let { "$it." },
+                    adviceOn(problem),
                     if (state.isOn) t("The proxy goes on as before.", "Proxy vẫn chạy như trước.") else null,
                 ).joinToString(" ").ifEmpty { null },
                 problem,
@@ -223,7 +235,8 @@ private fun Problems(model: Model, library: Library, state: ProxyState, go: (Pla
             )
         }
         status?.problem != null -> ProblemCard(
-            t("The proxy has stopped", "Proxy đã dừng"), t("It is tried again from time to time.", "App vẫn đang thử lại theo từng đợt."),
+            t("The proxy has stopped", "Proxy đã dừng"),
+            listOfNotNull(t("It is tried again from time to time.", "App vẫn đang thử lại theo từng đợt."), adviceOn(status.problem!!)).joinToString(" "),
             status.problem, showLog,
         )
     }
