@@ -118,7 +118,8 @@ impl Phone {
             run(&format!("ip -n {name} link set lo up"));
         }
         trust_addresses();
-        run("sysctl -qw net.ipv4.tcp_congestion_control=reno");
+        // Before Linux 4.15 this is the same for all networks, and BBR is not going to be the usual one.
+        let _ = fs::write("/proc/sys/net/ipv4/tcp_congestion_control", "reno");
         run("ip link set lo up");
         run("ip link add rmnet0 type veth peer name mobile netns internet");
         run("ip link add wlan0 type veth peer name wifi netns internet");

@@ -35,10 +35,13 @@ class ToggleTile : TileService() {
     }
 
     override fun onClick() {
-        val library = model.store.library.value ?: return
-        val on = model.proxy.state.value.wanted ?: library.on
-        // Only the app can explain what is missing.
-        if (on || isReady(library)) model.proxy.switch(!on) else open()
+        model.scope.launch {
+            // Android may have started the app just for this.
+            val library = model.store.loaded()
+            val on = model.proxy.state.value.wanted ?: library.on
+            // Only the app can explain what is missing.
+            if (on || isReady(library)) model.proxy.switch(!on) else open()
+        }
     }
 
     private fun isReady(library: Library): Boolean {

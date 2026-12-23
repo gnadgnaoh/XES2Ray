@@ -91,6 +91,9 @@ class SystemTest {
         ReflectionHelpers.setField(tile, "mService", system)
         val vpn = Settings(mode = Mode.Vpn)
         ShadowVpnService.setPrepareResult(Intent("ask"))
+        // Nothing has been read yet.
+        tile.onClick()
+        until("the app is open") { opened != null }
         for (library in listOf(Library(rooted = true), Library(listOf(server), "a"), Library(listOf(server), "a", settings = vpn))) {
             change { library }
             tile.onClick()
