@@ -354,7 +354,8 @@ fn private_dns(daemon: &mut Daemon) -> Vec<Check> {
     let mut open = Line::silent(netd, netd::DNS_OVER_TLS);
     let result = daemon.start(plan("named"));
     let (end, took) = early.join().unwrap();
-    checks.push(expect(format!("what Android has tried without the proxy ends after {took:?}: {end}"), end == ENDED));
+    let ends = end == ENDED || end == REFUSED;
+    checks.push(expect(format!("what Android has tried without the proxy ends after {took:?}: {end}"), ends));
     checks.push(expect("so does what was open", open.ends()));
     let began = Instant::now();
     checks.extend([

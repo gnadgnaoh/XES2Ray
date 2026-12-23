@@ -113,6 +113,29 @@ class ProxyTest {
     }
 
     @Test
+    fun `a mode that the kernel cannot do is replaced`() = test {
+        daemon.impossible = setOf("tproxy", "redirect")
+        switchOn()
+        assertEquals(Mode.Tproxy, proxy.state.value.replaced?.mode)
+        assertEquals(Mode.Tun, store.loaded().settings.mode)
+        delay(150)
+        assertEquals(listOf("start", "start", "start"), daemon.asked)
+
+        // Whoever picks one while the proxy is on keeps the one that works.
+        store.change { it.copy(settings = it.settings.copy(mode = Mode.Redirect)) }
+        until { it.problem != null }
+        assertTrue(proxy.state.value.isOn)
+        proxy.switch(false)
+        until { !it.isOn && it.wanted == null }
+
+        daemon.impossible += "tun"
+        proxy.switch(true)
+        val problem = until { it.problem != null && it.wanted == null }.problem!!
+        assertTrue(kernelLacks(problem))
+        assertEquals(Mode.Redirect, store.loaded().settings.mode)
+    }
+
+    @Test
     fun `it tells why there is no root`() = test {
         daemon.failure = "none"
         proxy.switch(true)

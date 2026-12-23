@@ -7,6 +7,7 @@
 - Chọn những mạng Wi-Fi không dùng proxy (các chế độ root).
 - Sao lưu và khôi phục máy chủ cùng cài đặt.
 - Nút dùng máy chủ nhanh nhất: thử tất cả rồi chọn.
+- Nhân của máy không chạy được chế độ đang chọn thì app tự đổi sang chế độ đơn giản hơn và nói rõ lý do.
 - Trang Giới thiệu kiểm tra được bản mới, và có toàn văn giấy phép của mọi thành phần.
 - Báo cáo lỗi luôn có phần nhật ký của Android, kể cả trên máy trước đây bị hết thời gian chờ.
 - Sửa lỗi vài gói tin đóng kết nối đi thẳng ra mạng bằng IPv6 thay vì quay về Xray.

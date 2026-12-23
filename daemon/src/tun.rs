@@ -36,7 +36,7 @@ impl Device {
                 Err(e) if e.raw_os_error() == Some(libc::EBUSY) && tries.next().is_some() => {
                     thread::sleep(Duration::from_millis(50));
                 }
-                result => return result.map(Self).context("cannot make a network device"),
+                result => return result.map(Self).context("the kernel cannot make a network device"),
             }
         }
     }

@@ -62,6 +62,12 @@ enum class Root {
 /** There is no daemon, and nobody has asked to start one. */
 class Nobody : IOException("the proxy does not run")
 
+/** Another mode is in use because the kernel cannot do this [mode]. The daemon says [why]. */
+data class Replaced(val mode: Mode, val why: String)
+
+/** Whether the daemon says in its [problem] that the kernel lacks something for the mode. */
+fun kernelLacks(problem: String): Boolean = problem.startsWith("the kernel ") || problem.startsWith("this kernel ")
+
 /** What the screens show about the proxy. */
 data class ProxyState(
     val root: Root = Root.Unknown,
@@ -71,6 +77,7 @@ data class ProxyState(
     val wanted: Boolean? = null,
     /** Why the last wish or change did not come true. */
     val problem: String? = null,
+    val replaced: Replaced? = null,
 ) {
     val isOn: Boolean get() = status != null && status.state != Status.State.Off
 }
@@ -145,16 +152,38 @@ class Proxy(
 
     private suspend fun turn(on: Boolean) {
         note("the proxy has to be ${if (on) "on" else "off"}")
-        current.update { it.copy(wanted = on, problem = null) }
+        current.update { it.copy(wanted = on, problem = null, replaced = null) }
         turns.withLock {
             attempt {
-                follow(if (on) planOf(store.loaded()) else null)
+                if (on) start() else follow(null)
                 // The answer comes before the news.
                 withTimeoutOrNull(calm) { state.first { it.isOn == on } }
             }
         }
         current.update { if (it.wanted == on) it.copy(wanted = null) else it }
     }
+
+    /** If the kernel cannot do the mode, one takes its place that needs less. */
+    private suspend fun start() {
+        val wanted = store.loaded().settings.mode
+        var why: IOException? = null
+        var mode: Mode? = wanted
+        while (mode != null) {
+            try {
+                follow(planOf(store.loaded()))
+                why?.let { reason -> current.update { it.copy(replaced = Replaced(wanted, reason.message.orEmpty())) } }
+                return
+            } catch (e: IOException) {
+                why = why ?: e
+                mode = mode.simpler.takeIf { e is Refusal && kernelLacks(e.message.orEmpty()) }
+                note("this does not work: ${e.message}. Next: $mode")
+                change(mode ?: wanted)
+            }
+        }
+        throw why!!
+    }
+
+    private suspend fun change(mode: Mode) = store.change { it.copy(settings = it.settings.copy(mode = mode)) }
 
     /**
      * Changes the mode, and switches the proxy on if it was on before or if [on] says so. With root and
@@ -173,13 +202,15 @@ class Proxy(
                 hangUp()
                 current.value = ProxyState()
             }
-            store.change { it.copy(settings = it.settings.copy(mode = mode)) }
+            change(mode)
             if (on || (moves && wasOn)) turn(true) else if (moves) look()
         }
     }
 
     /** The user has read about the problem. */
-    fun forget() = current.update { it.copy(problem = null, root = if (it.root == Root.Granted) it.root else Root.Unknown) }
+    fun forget() = current.update {
+        it.copy(problem = null, replaced = null, root = if (it.root == Root.Granted) it.root else Root.Unknown)
+    }
 
     /** What went through since the proxy was switched on, once a second. */
     val traffic: Flow<Traffic> = flow {

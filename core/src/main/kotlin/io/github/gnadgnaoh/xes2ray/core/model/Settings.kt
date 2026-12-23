@@ -25,6 +25,15 @@ enum class Mode {
     @SerialName("vpn") Vpn;
 
     val needsRoot get() = this != Vpn
+
+    /** What to take if the kernel lacks something for this one. */
+    val simpler: Mode?
+        get() = when (this) {
+            Bpf2socks -> Tproxy
+            Tproxy -> Redirect
+            Redirect -> Tun
+            Tun, Tun2socks, Vpn -> null
+        }
 }
 
 /** Networks on which the proxy is active. */

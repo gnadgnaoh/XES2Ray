@@ -29,6 +29,9 @@ class FakeDaemon {
     @Volatile var failure: String? = null
     @Volatile var refuses: String? = null
     @Volatile var refusesToStop = false
+
+    /** Those that the kernel cannot do. */
+    @Volatile var impossible = emptySet<String>()
     val asked = CopyOnWriteArrayList<String>()
 
     /** What a plan does not tell. */
@@ -103,6 +106,7 @@ class FakeDaemon {
         private fun start(plan: JsonObject): JsonObject {
             val name = plan.text("name")
             if (name == refuses) return json("error" to "no $name")
+            if (plan.text("mode") in impossible) return json("error" to "the kernel refuses the rules: no TPROXY")
             status = example.copy(plan = plan.text("id"), name = name)
             return json("result" to json())
         }

@@ -64,6 +64,7 @@ import io.github.gnadgnaoh.xes2ray.core.schema.problemsOf
 import io.github.gnadgnaoh.xes2ray.core.schema.summaryOf
 import io.github.gnadgnaoh.xes2ray.proxy.ProxyState
 import io.github.gnadgnaoh.xes2ray.proxy.Root
+import io.github.gnadgnaoh.xes2ray.proxy.kernelLacks
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -186,21 +187,28 @@ private val ticks = flow {
     }
 }
 
-/** What to do about a [problem] in the words of xes2rayd, if that is known. */
+/** Some kernels only do so until the next start. */
+private fun isIgnored(problem: String) = "ignores bpf2socks" in problem
+
+/** What to do about a [problem] with this [mode] in the words of xes2rayd, if that is known. */
 @Composable
-private fun adviceOn(problem: String): String? = if ("ignores bpf2socks" in problem) {
-    t(
+private fun adviceOn(problem: String, mode: Mode): String? = when {
+    isIgnored(problem) -> t(
         "The kernel of this phone ignores BPF2SOCKS. Start the phone again or use another mode.",
         "Nhân của máy này đang bỏ qua BPF2SOCKS. Hãy khởi động lại máy hoặc dùng chế độ khác.",
     )
-} else {
-    null
+    kernelLacks(problem) -> t(
+        "The kernel of this phone cannot do ${nameOf(mode)}. Use another mode.",
+        "Nhân của máy này không chạy được ${nameOf(mode)}. Hãy dùng chế độ khác.",
+    )
+    else -> null
 }
 
 @Composable
 private fun Problems(model: Model, library: Library, state: ProxyState, go: (Place) -> Unit, useVpn: () -> Unit) {
     val problem = state.problem
     val status = state.status
+    val mode = library.settings.mode
     val showLog = t("Open the log", "Mở nhật ký") to { go(Place.Log) }
     when {
         state.wanted != null -> {}
@@ -226,7 +234,7 @@ private fun Problems(model: Model, library: Library, state: ProxyState, go: (Pla
                 if (state.isOn) t("The change was not applied", "Thay đổi chưa được áp dụng") else t("It could not be switched on", "Không bật được"),
                 listOfNotNull(
                     mistake?.what?.here?.let { "$it." },
-                    adviceOn(problem),
+                    adviceOn(problem, mode),
                     if (state.isOn) t("The proxy goes on as before.", "Proxy vẫn chạy như trước.") else null,
                 ).joinToString(" ").ifEmpty { null },
                 problem,
@@ -234,10 +242,32 @@ private fun Problems(model: Model, library: Library, state: ProxyState, go: (Pla
                 model.proxy::forget,
             )
         }
-        status?.problem != null -> ProblemCard(
-            t("The proxy has stopped", "Proxy đã dừng"),
-            listOfNotNull(t("It is tried again from time to time.", "App vẫn đang thử lại theo từng đợt."), adviceOn(status.problem!!)).joinToString(" "),
-            status.problem, showLog,
+        status?.problem != null -> {
+            val why = status.problem!!
+            val simpler = mode.simpler?.takeIf { kernelLacks(why) }
+            ProblemCard(
+                t("The proxy has stopped", "Proxy đã dừng"),
+                listOfNotNull(t("It is tried again from time to time.", "App vẫn đang thử lại theo từng đợt."), adviceOn(why, mode)).joinToString(" "),
+                why,
+                if (simpler == null) showLog else t("Use ${nameOf(simpler)}", "Dùng ${nameOf(simpler)}") to { model.proxy.use(simpler, on = true) },
+            )
+        }
+    }
+    state.replaced?.let { (wanted, why) ->
+        ProblemCard(
+            t("${nameOf(mode)} is in use", "Đang dùng ${nameOf(mode)}"),
+            if (isIgnored(why)) {
+                t(
+                    "The kernel of this phone ignores BPF2SOCKS at the moment. You can choose it again after a restart of the phone.",
+                    "Nhân của máy này đang bỏ qua BPF2SOCKS. Khởi động lại máy rồi chọn lại BPF2SOCKS là dùng được.",
+                )
+            } else {
+                t(
+                    "The kernel of this phone cannot do ${nameOf(wanted)}, so the app has taken another mode.",
+                    "Nhân của máy này không chạy được ${nameOf(wanted)} nên app đã đổi chế độ.",
+                )
+            },
+            why, close = model.proxy::forget, serious = false,
         )
     }
     if (state.wanted == null && status?.state == Status.State.On && status.silentProvider != null) SilentProvider(status.silentProvider!!)

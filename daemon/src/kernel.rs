@@ -126,7 +126,7 @@ impl Kernel {
         }
         firewall::apply(family, Some((policy, network, self.generation))).with_context(|| match policy.entrance {
             Entrance::Tproxy { .. } | Entrance::Redirect { .. } => {
-                "the kernel refuses the rules, maybe because it lacks TPROXY. The modes TUN and TUN2SOCKS do not need it"
+                "the kernel refuses the rules, maybe because it lacks TPROXY"
             }
             _ => "the kernel refuses the rules",
         })

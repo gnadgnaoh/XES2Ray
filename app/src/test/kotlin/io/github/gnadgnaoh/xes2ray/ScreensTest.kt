@@ -168,6 +168,16 @@ class ScreensTest {
     }
 
     @Test
+    fun `home tells that the kernel needs another mode`() {
+        daemon.impossible = setOf("tproxy", "redirect")
+        show { it.withServers() }
+        compose.runOnUiThread { model.proxy.switch(true) }
+        until { model.proxy.state.value.run { wanted == null && replaced != null } }
+        compose.onNodeWithText("Đang dùng TUN").assertExists()
+        picture("home-other-mode")
+    }
+
+    @Test
     fun `settings without root`() {
         show { it.withServers().copy(settings = Settings(mode = Mode.Vpn, hotspot = true)) }
         open("Cài đặt")
