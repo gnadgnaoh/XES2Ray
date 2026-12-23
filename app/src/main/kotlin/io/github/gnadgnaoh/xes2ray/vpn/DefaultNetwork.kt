@@ -5,6 +5,8 @@ import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import io.github.gnadgnaoh.xes2ray.core.json
@@ -15,7 +17,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.json.JsonObject
 
-/** The network that Android gives to this app. It is never our own VPN, as the app is not in there. */
+/** The network that the phone would use without our VPN. Everything we send goes there. */
 class DefaultNetwork(context: Context) : ConnectivityManager.NetworkCallback(), Closeable {
     private val manager = context.getSystemService(ConnectivityManager::class.java)
     private val news = MutableStateFlow<JsonObject?>(null)
@@ -25,12 +27,19 @@ class DefaultNetwork(context: Context) : ConnectivityManager.NetworkCallback(), 
     val current: StateFlow<JsonObject?> = news.asStateFlow()
 
     init {
-        manager.registerDefaultNetworkCallback(this, Handler(Looper.getMainLooper()))
+        val handler = Handler(Looper.getMainLooper())
+        // What does not ask for a VPN gets something else. Of several networks it is the best one.
+        val request = NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build()
+        when {
+            Build.VERSION.SDK_INT >= 31 -> manager.registerBestMatchingNetworkCallback(request, this, handler)
+            // Since this version whoever has a VPN is told that this is their default network.
+            Build.VERSION.SDK_INT >= 28 -> manager.requestNetwork(request, this, handler)
+            else -> manager.registerDefaultNetworkCallback(this, handler)
+        }
     }
 
     override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
         kind = when {
-            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "vpn"
             capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
             capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "mobile"
             else -> "wired"
