@@ -55,19 +55,22 @@ jobs:
           path: xray/out/${{ matrix.abi }}/xray
           if-no-files-found: error
 
-  bpf2socks:
-    name: bpf2socks
+  helpers:
+    name: ${{ matrix.part }}
     runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        part: [bpf2socks, hev]
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
       - run: . ./versions.env && yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null
-      - run: for abi in host arm64-v8a armeabi-v7a x86_64 x86; do bpf2socks/build.sh $abi; done
+      - run: for abi in host arm64-v8a armeabi-v7a x86_64 x86; do ${{ matrix.part }}/build.sh $abi; done
       - uses: actions/upload-artifact@v7
         with:
-          name: bpf2socks-${{ env.VERSION }}
-          path: bpf2socks/out
+          name: ${{ matrix.part }}-${{ env.VERSION }}
+          path: ${{ matrix.part }}/out
           if-no-files-found: error
 
   core:
@@ -118,7 +121,7 @@ jobs:
 
   daemon-tests:
     name: Daemon tests
-    needs: [xray, bpf2socks]
+    needs: [xray, helpers]
     runs-on: ubuntu-24.04
     defaults:
       run:
@@ -144,7 +147,11 @@ jobs:
         with:
           name: bpf2socks-${{ env.VERSION }}
           path: bpf2socks/out
-      - run: chmod +x ../xray/out/host/xray ../bpf2socks/out/host/bpf2socks
+      - uses: actions/download-artifact@v8
+        with:
+          name: hev-${{ env.VERSION }}
+          path: hev/out
+      - run: chmod +x ../xray/out/host/xray ../bpf2socks/out/host/bpf2socks ../hev/out/host/hev
       - name: Phone simulator
         run: |
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E"
@@ -157,7 +164,7 @@ jobs:
 
   app:
     name: App
-    needs: [xray, bpf2socks, daemon]
+    needs: [xray, helpers, daemon]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -187,6 +194,10 @@ jobs:
           path: bpf2socks/out
       - uses: actions/download-artifact@v8
         with:
+          name: hev-${{ env.VERSION }}
+          path: hev/out
+      - uses: actions/download-artifact@v8
+        with:
           name: daemon-${{ env.VERSION }}
           path: daemon/out
       - name: Signing key
@@ -202,12 +213,18 @@ jobs:
       - name: Everything is in it
         run: |
           cd app/build/outputs/apk/release
-          test "$(unzip -l app-universal-release.apk | grep -c 'lib/.*/lib\(xray\|xes2rayd\|bpf2socks\)\.so')" = 12
+          test "$(unzip -l app-universal-release.apk | grep -c 'lib/.*/lib\(xray\|xes2rayd\|bpf2socks\|hev\)\.so')" = 16
           for apk in *.apk; do "$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)/zipalign" -c -P 16 4 "$apk"; done
       - uses: actions/upload-artifact@v7
         with:
           name: apk-${{ env.VERSION }}
           path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+      - run: module/build.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: module-${{ env.VERSION }}
+          path: module/out/XES2Ray-module.zip
           if-no-files-found: error
 
   fields:

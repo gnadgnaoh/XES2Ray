@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Uses the release package on an Android emulator with root, the way a person would.
 
-    test.py <package> <Xray for this machine> <directory for pictures and logs> <modes or private-dns>
+    test.py <package> <Xray for this machine> <directory for pictures and logs> <part>
 
 The proxy server runs on this machine. It knows a web server that nobody else can reach, so whoever
 gets an answer from there went through the proxy. It also is the only one that knows this web server
@@ -35,6 +35,8 @@ HIDDEN, ADDRESS = "hidden.alt", "203.0.113.80"
 KNOWN = "example.org"
 GREETING = "you came through the proxy"
 
+OTHERS = ("REDIRECT + TPROXY", "TUN", "TUN2SOCKS")
+
 # There is nothing at this address.
 NOBODY = "203.0.113.81"
 
@@ -42,6 +44,7 @@ NOBODY = "203.0.113.81"
 PROVIDER, OTHER, GOOGLE, SILENT = "dns.nextdns.io", "one.one.one.one", "dns.google", "example.org"
 
 PACKAGE, XRAY, RESULTS = (pathlib.Path(argument).resolve() for argument in sys.argv[1:4])
+MODULE = PACKAGE.with_name("XES2Ray-module.zip")
 ADB = pathlib.Path(os.environ["ANDROID_HOME"], "platform-tools", "adb")
 RESULTS.mkdir(parents=True, exist_ok=True)
 failed = []
@@ -277,12 +280,12 @@ def traces():
     ways = root("ip rule; ip -6 rule").splitlines()
     return [rule for rule in rules if re.search("XES_|xes2ray|bpf2socks", rule)] + [
         way for way in ways if 0 < int(way.split(":")[0]) < 10000
-    ] + root("ip route show table 100; ip -6 route show table 100").splitlines()
+    ] + root("ip route show table 100; ip -6 route show table 100; ip link | grep xes0").splitlines()
 
 
 def programs():
     """Those of the app that run right now, with their numbers."""
-    return re.findall(r"/proc/(\d+)/exe -> .*lib(xes2rayd|xray|bpf2socks)\.so", root("ls -l /proc/*/exe 2> /dev/null"))
+    return re.findall(r"/proc/(\d+)/exe -> .*lib(xes2rayd|xray|bpf2socks|hev)\.so", root("ls -l /proc/*/exe 2> /dev/null"))
 
 
 def running(name):
@@ -572,9 +575,99 @@ def with_bpf2socks():
         step("it can be switched off, too", until(lambda: not is_proxied()))
 
 
+def other_modes(link):
+    """Those for kernels without TPROXY, and everything that does without the screens."""
+    install("-g")
+    allow(True)
+    open_link(link)
+    step("the link becomes a server", find("Test server") is not None)
+    tap("Settings")
+    tap("Home")
+    for mode in OTHERS:
+        attempt(with_other, mode)
+    attempt(without_screens)
+    attempt(with_direct_wifi)
+
+
+def with_other(mode):
+    open_app()
+    choose("Mode", mode)
+    tap("Proxy")
+    if works(mode):
+        follows_networks()
+        tap_again("Proxy")
+        step("it can be switched off", until(lambda: not is_proxied()), situation)
+
+
+def without_screens():
+    """Android tells the app about its start before anyone can unlock the phone. The module does not even need
+    that, and has a button for the proxy."""
+    open_app()
+    choose("Mode", "TPROXY")
+    tap_again("Settings")
+    tap("Start with the phone")
+    tap_again("Home")
+    tap("Proxy")
+    step("TPROXY works", until(is_proxied), situation)
+
+    def crash():
+        # Both of its processes at once, so that nobody brings it back.
+        root("killall -9 libxes2rayd.so")
+        step("the daemon is gone", until(lambda: not programs()), programs)
+    crash()
+    root(f"am broadcast -f 32 -a android.intent.action.LOCKED_BOOT_COMPLETED -n {APP}/.system.EarlyReceiver")
+    step("it goes on before the phone is unlocked", until(is_proxied), situation)
+
+    adb("push", str(MODULE), "/data/local/tmp/module.zip")
+    print(root("magisk --install-module /data/local/tmp/module.zip"))
+    # Magisk only moves it when the phone starts again.
+    files = root("ls -d /data/adb/modules*/xes2ray/service.sh").strip().rpartition("/")[0]
+    if not step("the module can be installed", files, lambda: root("ls -R /data/adb/modules*")):
+        return
+    crash()
+    root(f"sh {files}/service.sh")
+    step("it goes on with the module", until(is_proxied), situation)
+    # The app has to hear about it.
+    is_on = lambda: '"on":true' in root(f"cat /data/data/{APP}/files/library.json")
+    print(root(f"sh {files}/action.sh"))
+    step("its button switches the proxy off", until(lambda: not is_proxied() and not is_on()), situation)
+    print(root(f"sh {files}/action.sh"))
+    step("and on again", until(lambda: is_proxied() and is_on()), situation)
+    root(f"rm -r {files}")
+
+
+def with_direct_wifi():
+    open_app()
+    tap("Proxy")
+    step("the proxy is on", until(is_proxied), situation)
+    tap_again("Settings")
+    tap("Wi-Fi without the proxy")
+    if find("Add ", 5) is None:
+        # Then nobody can choose it either.
+        print("the kernel does not know what this Wi-Fi is called")
+        return tap("Cancel")
+    tap("Add ")
+    tap("Save")
+    tap_again("Home")
+    step("it pauses on this Wi-Fi", until(lambda: not is_proxied()), situation)
+    picture("direct-wifi")
+    wifi("disable")
+    step("it goes on with mobile data", until(is_proxied), situation)
+    wifi("enable")
+    step("it pauses again", until(lambda: not is_proxied()), situation)
+
+
 def private_dns(link):
     """The user has a provider for private DNS. As on a SIM card without data, only the proxy gets through
     to it."""
+    private_dns_with(link, {"TPROXY": 45, "BPF2SOCKS": 5, "VPN": 15})
+
+
+def other_private_dns(link):
+    private_dns_with(link, dict.fromkeys(OTHERS, 15))
+
+
+def private_dns_with(link, modes):
     install("-g")
     allow(True)
     only_through_proxy()
@@ -587,7 +680,7 @@ def private_dns(link):
     picture("server")
     tap("Settings")
     tap("Home")
-    for mode, wait in (("TPROXY", 45), ("BPF2SOCKS", 5), ("VPN", 15)):
+    for mode, wait in modes.items():
         if mode != "BPF2SOCKS" or KERNEL >= (5, 2):
             attempt(with_private_dns, mode, VPN if mode == "VPN" else ROOT, wait)
 
@@ -706,11 +799,14 @@ def look_at_logs():
     # Up to there it is about the process. If all of Android goes, that is not about us.
     ours = [
         crash for crash in crashes
-        if re.search(r"(Process: |ANR in |Fatal signal).*(xes2ray|libxray|bpf2socks)", crash) and "DeadSystemException" not in crash
+        if re.search(r"(Process: |ANR in |Fatal signal).*(xes2ray|libxray|bpf2socks|libhev)", crash) and "DeadSystemException" not in crash
     ]
     step("nothing crashed", not ours, lambda: "\n".join(ours[:3]))
-    denied = sorted({re.sub(r".*(avc: +denied)", r"\1", line) for line in log.splitlines() if "avc: " in line and re.search(r"xes2ray|libxray|bpf2socks", line)})
+    denied = sorted({re.sub(r".*(avc: +denied)", r"\1", line) for line in log.splitlines() if "avc: " in line and re.search(r"xes2ray|libxray|bpf2socks|libhev", line)})
     print(f"{len(denied)} refusals by SELinux about us\n  " + "\n  ".join(denied[:20]))
+
+
+PARTS = {"modes": everything, "other-modes": other_modes, "private-dns": private_dns, "other-private-dns": other_private_dns}
 
 
 def main():
@@ -724,7 +820,7 @@ def main():
     # Android first uses the mobile network, as it is faster to be there.
     until(lambda: "wlan" in shell(f"ip route get {ADDRESS}"))
     try:
-        {"modes": everything, "private-dns": private_dns}[sys.argv[4]](
+        PARTS[sys.argv[4]](
             f"vless://{USER}@{SERVER}:{PORT}?encryption=none&type=xhttp&path=%2Fway"
             f"&security=tls&sni=proxy.alt&alpn=h2&pcs={fingerprint}#Test%20server",
         )

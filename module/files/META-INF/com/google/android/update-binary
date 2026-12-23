@@ -1,0 +1,15 @@
+#!/sbin/sh
+# Magisk calls this, and has everything that is needed to install a module. KernelSU and APatch do without it.
+umask 022
+OUTFD=$2
+ZIPFILE=$3
+helpers=/data/adb/magisk/util_functions.sh
+
+mount /data 2> /dev/null
+if [ ! -f "$helpers" ]; then
+    echo "! Cần Magisk 20.4 trở lên. This needs Magisk 20.4 or newer."
+    exit 1
+fi
+. "$helpers"
+install_module
+exit 0

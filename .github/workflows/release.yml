@@ -1,0 +1,59 @@
+name: Release
+
+# Publishes the version of the app for which a tag like v1.0.0 was made.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+    secrets: inherit
+
+  publish:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      # What everyone can see of our signing key. Android only lets a package with the same one replace the app.
+      CERTIFICATE: b223837a8734ea32181400e473313dd73b3fb74e543beb4650dc832a0e0bac9c
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: "{apk,module}-*"
+          merge-multiple: true
+          path: files
+      - name: They are what the tag says, and have our signature
+        run: |
+          echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          tools="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          for apk in files/*.apk; do
+            "$tools/aapt2" dump badging "$apk" | grep "versionName='${GITHUB_REF_NAME#v}'"
+            "$tools/apksigner" verify --print-certs "$apk" | grep "SHA-256 digest: $CERTIFICATE"
+          done
+      - name: Names for people
+        working-directory: files
+        run: |
+          for apk in app-*-release.apk; do
+            abi=${apk#app-}
+            mv "$apk" "XES2Ray-$VERSION-${abi%-release.apk}.apk"
+          done
+          mv XES2Ray-module.zip "XES2Ray-module-$VERSION.zip"
+          code=$(unzip -p "XES2Ray-module-$VERSION.zip" module.prop | sed -n 's/^versionCode=//p')
+          page="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
+          jq -n --arg version "$VERSION" --argjson code "$code" --arg zip "$page/XES2Ray-module-$VERSION.zip" \
+            --arg log "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_REF_NAME/CHANGELOG.md" \
+            '{ version: $version, versionCode: $code, zipUrl: $zip, changelog: $log }' > module.json
+          sha256sum XES2Ray-* > SHA256SUMS
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sed -n "/^## $VERSION\$/,/^## /p" CHANGELOG.md | sed '/^## /d' > notes.md
+          test -s notes.md
+          gh release create "$GITHUB_REF_NAME" files/* --verify-tag --title "XES2Ray $VERSION" --notes-file notes.md

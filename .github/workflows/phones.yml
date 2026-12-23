@@ -13,7 +13,7 @@ on:
         default: '["26", "30", "34", "37.2"]'
       parts:
         description: What to test on each of them
-        default: '["modes", "private-dns"]'
+        default: '["modes", "other-modes", "private-dns", "other-private-dns"]'
       options:
         description: More options for the emulator
 
@@ -35,11 +35,13 @@ jobs:
           # Android 8 does not have it.
           - api: "26"
             part: private-dns
+          - api: "26"
+            part: other-private-dns
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          pattern: "{apk,xray-host}-*"
+          pattern: "{apk,module,xray-host}-*"
           merge-multiple: true
           path: programs
           run-id: ${{ inputs.run }}

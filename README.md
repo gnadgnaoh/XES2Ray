@@ -2,21 +2,41 @@
 
 App Xray cho Android, viết mới hoàn toàn bằng Kotlin và Rust. App chạy [Xray-core](https://github.com/XTLS/Xray-core) nguyên bản, không fork và không vá.
 
-> Dự án đang được viết và chưa phát hành bản nào. Cả ba chế độ dưới đây đã chạy được trên máy ảo Android.
+> Dự án chưa phát hành bản chính thức. Cả sáu chế độ dưới đây đã chạy được trên máy ảo Android và đang được thử trên máy thật.
 
-## Ba chế độ
+## Sáu chế độ
 
-- **Root TPROXY** (mặc định): nhân Linux chuyển thẳng kết nối của app cho Xray, không qua TUN và không cần đổi địa chỉ. Dùng được trên nhân 3.18 trở lên với Magisk, KernelSU, KernelSU-Next và APatch.
-- **Root BPF2SOCKS:** chương trình eBPF của [bpf2socks](https://github.com/Asterisk4Magisk/bpf2socks) đổi hướng kết nối ngay lúc app mở nó, rồi chuyển cho Xray qua SOCKS5. Cần nhân 5.2 trở lên, hoặc nhân cũ hơn đã được thêm các hook cgroup này.
-- **VPN** cho máy không root: gói tin đi vào TUN có sẵn trong Xray. Không cần thông báo thường trực, và dùng được với tùy chọn VPN luôn bật của Android.
+| Chế độ | Kết nối tới Xray bằng cách nào | Nên dùng khi |
+| --- | --- | --- |
+| **TPROXY** (mặc định) | Nhân Linux giao thẳng kết nối của app cho Xray, không qua card ảo và không đổi địa chỉ | Hầu hết máy đã root, nhân 3.18 trở lên |
+| **REDIRECT + TPROXY** | TCP được đổi đích đến bằng luật `REDIRECT`, phần còn lại dùng TPROXY | TPROXY làm rớt kết nối TCP |
+| **TUN** | Gói tin đi qua một card mạng ảo tới TUN có sẵn trong Xray | Nhân không có TPROXY |
+| **TUN2SOCKS** | Như TUN, nhưng [hev-socks5-tunnel](https://github.com/heiher/hev-socks5-tunnel) đọc card ảo rồi chuyển cho Xray qua SOCKS5 | Nhân không có TPROXY và hay tải nhiều |
+| **BPF2SOCKS** | Chương trình eBPF của [bpf2socks](https://github.com/Asterisk4Magisk/bpf2socks) đổi hướng ngay lúc app mở kết nối | Nhân 5.2 trở lên, hoặc nhân cũ đã được thêm các hook cgroup này |
+| **VPN** | `VpnService` của Android và TUN có sẵn trong Xray | Máy không root |
+
+Năm chế độ đầu cần root bằng Magisk, KernelSU, KernelSU-Next hoặc APatch. Cả sáu chế độ dùng chung một cấu hình, nên đổi qua lại không phải thiết lập lại.
 
 ## Đặc điểm
 
 - **Đỡ pin:** mọi thứ chạy theo sự kiện. Khi tắt màn hình, app không tự đánh thức máy.
 - **Chạy cùng DNS riêng tư của Android,** kể cả khi bạn điền tên nhà cung cấp như `one.one.one.one`. Câu hỏi tên miền vẫn mã hóa và đi qua proxy.
-- **Chọn app, chọn mạng:** loại trừ từng app hoặc chỉ cho vài app đi qua proxy; chạy trên mọi mạng, chỉ Wi-Fi hoặc chỉ mạng di động. Hai chế độ root còn cho máy khác dùng chung qua điểm phát sóng và USB.
+- **Chọn app, chọn mạng:** loại trừ từng app hoặc chỉ cho vài app đi qua proxy; chạy trên mọi mạng, chỉ Wi-Fi hoặc chỉ mạng di động. Các chế độ root còn bỏ qua được từng mạng Wi-Fi theo tên, và cho máy khác dùng chung proxy qua điểm phát sóng và USB.
 - **Tùy chỉnh đủ mọi trường của server VLESS**, có giải thích và kiểm lỗi. Bộ test so kết quả kiểm lỗi của app với Xray thật.
+- **Thử máy chủ có lý do rõ ràng:** đo độ trễ từng máy, chọn máy nhanh nhất, và nói bằng tiếng Việt vì sao một máy không dùng được.
+- **Sao lưu và khôi phục** máy chủ cùng cài đặt bằng một tệp.
 - Android 8.0 trở lên, đủ 4 kiến trúc: `arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`.
+
+## Module
+
+App tự bật lại proxy sau khi khởi động, kể cả lúc máy chưa mở khóa. Một số ROM (HyperOS, MIUI, ColorOS…) không cho app tự khởi chạy; khi đó hãy cài thêm module cho Magisk, KernelSU hoặc APatch. Module chỉ gọi chương trình có sẵn trong app, không sửa hệ thống, và cần bật mục **Tự bật khi khởi động** trong app.
+
+Nút **Hành động** (Action) của module dùng để bật hoặc tắt proxy. Tasker, MacroDroid và các app tương tự có thể chạy cùng lệnh đó bằng root:
+
+```sh
+sh /data/adb/modules/xes2ray/action.sh          # bật nếu đang tắt, tắt nếu đang bật
+sh /data/adb/modules/xes2ray/action.sh start    # hoặc stop
+```
 
 ## Cấu trúc
 
@@ -27,6 +47,8 @@ App Xray cho Android, viết mới hoàn toàn bằng Kotlin và Rust. App chạ
 | `daemon/` | `xes2rayd`, chương trình Rust dẫn kết nối của máy vào Xray. Chạy bằng quyền root, hoặc bằng quyền của app trong chế độ VPN |
 | `xray/` | Script build Xray từ mã nguồn gốc |
 | `bpf2socks/` | Script build [bpf2socks](https://github.com/Asterisk4Magisk/bpf2socks) từ mã nguồn gốc |
+| `hev/` | Script build [hev-socks5-tunnel](https://github.com/heiher/hev-socks5-tunnel) từ mã nguồn gốc |
+| `module/` | Module bật proxy cùng máy |
 | `emulator/` | Dùng thử bản phát hành trên máy ảo Android có root, như một người dùng |
 
 ## Build
@@ -36,33 +58,43 @@ Cần JDK 21, Android SDK 37, Go theo `go.mod` của Xray, Rust theo `daemon/rus
 ```sh
 xray/build.sh host          # Xray cho máy tính, dùng khi chạy test
 ./gradlew :core:test -PxrayBin="$PWD/xray/out/host/xray"
-xray/build.sh arm64-v8a     # ba chương trình chạy trên điện thoại
+xray/build.sh arm64-v8a     # bốn chương trình chạy trên điện thoại
 bpf2socks/build.sh arm64-v8a
+hev/build.sh arm64-v8a
 daemon/build.sh arm64-v8a
 ./gradlew :app:assembleRelease
+module/build.sh             # đóng gói module
 ```
 
-Test của daemon dựng một điện thoại giả bằng network namespace: có mạng di động, Wi-Fi, điểm phát sóng, luật định tuyến như của Android và một "Internet" riêng. Daemon, Xray và bpf2socks chạy thật trong đó, mỗi chế độ một điện thoại. Test này cần quyền root và `iptables`:
+Test của daemon dựng một điện thoại giả bằng network namespace: có mạng di động, Wi-Fi, điểm phát sóng, luật định tuyến như của Android và một "Internet" riêng. Daemon, Xray, bpf2socks và hev-socks5-tunnel chạy thật trong đó, mỗi chế độ một điện thoại. Test này cần quyền root và `iptables`:
 
 ```sh
 bpf2socks/build.sh host
+hev/build.sh host
 cd daemon
 cargo test --bins
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E" cargo test --test phone
 ```
 
-Workflow `Phones` cài bản do `Build` tạo ra lên các máy ảo Android có Magisk, rồi bấm trên màn hình như người dùng: thêm server bằng link, bật từng chế độ, đổi mạng, cho máy ngủ, cập nhật app, bật DNS riêng tư.
+Workflow `Phones` cài bản do `Build` tạo ra lên các máy ảo Android có Magisk, rồi bấm trên màn hình như người dùng: thêm server bằng link, bật từng chế độ, đổi mạng, cho máy ngủ, cập nhật app, bật DNS riêng tư, cài module.
 
 ## Tự cập nhật
 
-Mỗi ngày một lần, GitHub Actions xem [Xray-core](https://github.com/XTLS/Xray-core) và [bpf2socks](https://github.com/Asterisk4Magisk/bpf2socks) có bản mới không. Nếu có, nó build bản đó, chạy mọi bài thử của `Build` và chỉ đưa vào nhánh `main` khi đạt hết. Không có ai đọc các thay đổi trước đó.
+Mỗi ngày một lần, GitHub Actions xem [Xray-core](https://github.com/XTLS/Xray-core), [bpf2socks](https://github.com/Asterisk4Magisk/bpf2socks) và [hev-socks5-tunnel](https://github.com/heiher/hev-socks5-tunnel) có bản mới không. Nếu có, nó build bản đó, chạy mọi bài thử của `Build` và chỉ đưa vào nhánh `main` khi đạt hết. Không có ai đọc các thay đổi trước đó.
+
+## Phát hành
+
+Đẩy một tag trùng với `versionName`, ví dụ `v1.0.0`. Workflow `Release` build lại từ đầu, kiểm tra chữ ký, rồi đăng APK của từng kiến trúc cùng module kèm mã SHA-256. Workflow cần khóa ký trong hai secret `SIGNING_KEY` và `SIGNING_PASSWORD`.
 
 ## Giới hạn đã biết
 
-- Chế độ VPN không chia sẻ được proxy cho máy khác qua điểm phát sóng, vì Android không cho kết nối của chúng vào VPN của app.
+- Chế độ VPN không chia sẻ được proxy cho máy khác qua điểm phát sóng, vì Android không cho kết nối của chúng vào VPN của app. Chế độ này cũng không biết tên Wi-Fi.
+- App tải gói đăng ký và thử máy chủ bằng kết nối thẳng. SIM hết dung lượng thì cần Wi-Fi để cập nhật gói đăng ký.
+- Wi-Fi có trang đăng nhập: hãy đăng nhập trước. Android tự kiểm tra Wi-Fi bằng kết nối thẳng, nên trang đó vẫn hiện ra được.
 - Từ Android 17, app chỉ kết nối được tới server nằm trong mạng nội bộ khi có thêm quyền. Server trên Internet không bị ảnh hưởng.
-- Trong chế độ BPF2SOCKS, kết nối QUIC bị chặn sẽ mất khoảng 3 giây để app chuyển sang TCP. Chế độ TPROXY báo cho app ngay.
+- Trong chế độ BPF2SOCKS, kết nối QUIC bị chặn sẽ mất khoảng 3 giây để app chuyển sang TCP. Các chế độ root khác báo cho app ngay.
+- Vài ROM của OPPO, OnePlus và realme tự chặn mạng của app Google bằng luật riêng. Proxy không gỡ được luật đó.
 
 ## Giấy phép
 
-[GPL-3.0](LICENSE). Xray-core dùng giấy phép [MPL-2.0](https://github.com/XTLS/Xray-core/blob/main/LICENSE), bpf2socks dùng [GPL-3.0](https://github.com/Asterisk4Magisk/bpf2socks/blob/main/LICENSE).
+[GPL-3.0](LICENSE). Xray-core dùng giấy phép [MPL-2.0](https://github.com/XTLS/Xray-core/blob/main/LICENSE), bpf2socks dùng [GPL-3.0](https://github.com/Asterisk4Magisk/bpf2socks/blob/main/LICENSE), hev-socks5-tunnel dùng [MIT](https://github.com/heiher/hev-socks5-tunnel/blob/main/License).

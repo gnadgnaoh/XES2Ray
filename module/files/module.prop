@@ -1,0 +1,7 @@
+id=xes2ray
+name=XES2Ray
+version=@VERSION@
+versionCode=@CODE@
+author=gnadgnaoh
+description=Bật lại proxy của app XES2Ray ngay khi máy khởi động, không chờ mở khóa. Nút Hành động dùng để bật hoặc tắt proxy. | Has the proxy of the app XES2Ray start with the phone. Its action button switches the proxy.
+updateJson=https://github.com/gnadgnaoh/XES2Ray/releases/latest/download/module.json
