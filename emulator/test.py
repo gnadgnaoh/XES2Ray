@@ -62,6 +62,11 @@ def root(command, **options):
     return shell("/system/xbin/su 0 sh -c " + shlex.quote(command), **options)
 
 
+def wifi(change):
+    """After a restart of Android 8 only root may do that."""
+    root(f"svc wifi {change}")
+
+
 def version():
     """The API level of Android, which may need a moment before it answers at all."""
     while not (answer := shell("getprop ro.build.version.sdk").strip()).isdigit():
@@ -227,19 +232,20 @@ def is_proxied():
 
 def situation():
     """What helps to find out why there is no way through the proxy."""
-    return "\n".join([
-        fetch("tcp", HIDDEN), fetch("tcp", ADDRESS), str(programs()),
-        log(ROOT), log(VPN), root("iptables-save -c -t mangle; ip rule; ip route show table all | grep tun"),
-        shell(f"dumpsys activity services {APP}")[:3000],
-    ])
+    situation.count += 1
+    file = RESULTS / f"report-{situation.count:02}.txt"
+    fetched = [fetch("tcp", HIDDEN), fetch("tcp", ADDRESS), str(programs())]
+    package = shell(f"pm path {APP}").strip().removeprefix("package:").rpartition("/")[0]
+    file.write_text(root(f"{package}/lib/x86_64/libxes2rayd.so report {VPN}", limit=300))
+    lines = [line for line in file.read_text().splitlines() if re.search(r"\[(Info|Warning|Error)] daemon/", line)]
+    return "\n".join([*fetched, *lines[-30:], f"There is more in {file.name}"])
+
+
+situation.count = 0
 
 
 # Where the daemon lives, and where it does so without root.
 ROOT, VPN = "/data/adb/xes2ray", f"/data/data/{APP}/files/vpn"
-
-
-def log(directory):
-    return root(f"{FETCH} log {directory}/ctl.sock").replace("\\n", "\n")[-3000:]
 
 
 def silent_provider(directory):
@@ -420,10 +426,33 @@ def works(mode, limit=30):
     return True
 
 
+def reports(mode, *more):
+    """The user sends everything to whoever has to find a mistake."""
+    tap("Log")
+    picture("log")
+    tap("Report a problem")
+    tap("Share")
+    text = lambda: root(f"cat /data/data/{APP}/cache/reports/*.txt", limit=300)
+    # xes2rayd ends with its log.
+    parts = ["Settings(", "===== ip -s address", "===== logcat", "daemon/engine: ", "accepted tcp:", *more]
+    missing = lambda: [part for part in parts if part not in text()]
+    step("there is a report with everything", until(lambda: not missing(), 90), missing)
+    (RESULTS / f"report-{mode}.txt").write_text(text())
+    step("nobody can use the server with it", USER not in text())
+    picture("share")
+
+    def is_back():
+        shell("input keyevent BACK")
+        time.sleep(2)
+        return APP in shell("dumpsys window | grep mCurrentFocus")
+    until(is_back)
+    shell("input keyevent BACK")
+
+
 def follows_networks():
-    shell("svc wifi disable")
+    wifi("disable")
     step("it follows to the mobile network", until(is_proxied), situation)
-    shell("svc wifi enable")
+    wifi("enable")
     time.sleep(8)
     step("it follows back to Wi-Fi", until(is_proxied), situation)
 
@@ -439,6 +468,7 @@ def without_root():
     agree()
     if not works("VPN"):
         return
+    reports("VPN")
     notifications = [line for line in shell("dumpsys notification").splitlines() if f"pkg={APP}" in line]
     step("it needs no notification", not notifications, lambda: "\n".join(notifications))
     root(f"kill -9 $(pidof {APP})")
@@ -474,20 +504,20 @@ def without_root():
 
     open_app()
     choose("Networks", "Only Wi-Fi")
-    shell("svc wifi disable")
+    wifi("disable")
     step("it pauses on the mobile network", until(lambda: not is_proxied()), situation)
     picture("paused")
-    shell("svc wifi enable")
+    wifi("enable")
     step("it resumes on Wi-Fi", until(is_proxied), situation)
 
     choose("Networks", "Only mobile data")
     step("it pauses on Wi-Fi", until(lambda: not is_proxied()), situation)
-    shell("svc wifi disable")
+    wifi("disable")
     step("it resumes on the mobile network", until(is_proxied), situation)
     before = tunnels()
     time.sleep(15)
     step("it does not take its own VPN for another network", before and tunnels() == before, lambda: f"{before} {tunnels()} {situation()}")
-    shell("svc wifi enable")
+    wifi("enable")
     step("it pauses on Wi-Fi again", until(lambda: not is_proxied()), situation)
     choose("Networks", "All networks")
     step("it resumes on every network", until(is_proxied), situation)
@@ -502,6 +532,7 @@ def with_tproxy():
     tap("Proxy")
     if not works("TPROXY"):
         return
+    reports("TPROXY", "-A XES_OUT", "NetworkAgentInfo")
     before = running("xray")
     shell(f"am force-stop {APP}")
     time.sleep(2)
@@ -581,9 +612,9 @@ def with_private_dns(mode, directory, wait):
     # In a VPN, Android 9 does without private DNS.
     is_used = mode != "VPN" or API > 28
     step("the provider gets the questions", (":853" in server_log()[before:]) == is_used)
-    shell("svc wifi disable")
+    wifi("disable")
     finds_names_soon("names are found on the mobile network")
-    shell("svc wifi enable")
+    wifi("enable")
     time.sleep(8)
     finds_names_soon("names are found on Wi-Fi")
 
@@ -666,6 +697,7 @@ def record_traffic():
 
 
 def look_at_logs():
+    situation()
     root(f"killall tcpdump; chmod 644 {TRAFFIC}")
     adb("pull", TRAFFIC, str(RESULTS), limit=120)
     log = adb("logcat", "-d", limit=120)

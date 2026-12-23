@@ -15,8 +15,8 @@ public class Fetch {
     private static final int LIMIT = 5000;
 
     /**
-     * Arguments: tcp or udp, a host and a port. Or name and a host, for its address. Or log, status or stop,
-     * and where xes2rayd listens.
+     * Arguments: tcp or udp, a host and a port. Or name and a host, for its address. Or status or stop, and
+     * where xes2rayd listens.
      */
     public static void main(String[] arguments) {
         try {
@@ -29,7 +29,6 @@ public class Fetch {
 
     private static String answer(String[] arguments) throws IOException {
         switch (arguments[0]) {
-            case "log": return hear("log", arguments[1], "\"id\":1");
             case "status": return hear("log", arguments[1], "\"event\":\"status\"");
             case "stop": return hear("stop", arguments[1], "\"id\":1");
         }
