@@ -1,4 +1,8 @@
+import android.net.LocalSocket;
+import android.net.LocalSocketAddress;
 import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
@@ -10,9 +14,13 @@ import java.net.Socket;
 public class Fetch {
     private static final int LIMIT = 5000;
 
-    /** Arguments: tcp or udp, a host and a port. */
+    /** Arguments: tcp or udp, a host and a port. Or log, and where xes2rayd listens. */
     public static void main(String[] arguments) {
         try {
+            if (arguments[0].equals("log")) {
+                System.out.println(log(arguments[1]));
+                System.exit(0);
+            }
             InetAddress address = InetAddress.getByName(arguments[1]);
             int port = Integer.parseInt(arguments[2]);
             byte[] question = ("GET / HTTP/1.0\r\nHost: " + arguments[1] + "\r\n\r\n").getBytes();
@@ -22,6 +30,24 @@ public class Fetch {
             System.out.println("failed: " + e);
         }
         System.exit(0);
+    }
+
+    /** Everything that happened, in the form of JSON. */
+    private static String log(String door) throws IOException {
+        try (LocalSocket socket = new LocalSocket()) {
+            socket.connect(new LocalSocketAddress(door, LocalSocketAddress.Namespace.FILESYSTEM));
+            byte[] question = "{\"id\":1,\"method\":\"log\"}".getBytes();
+            DataOutputStream output = new DataOutputStream(socket.getOutputStream());
+            output.writeInt(question.length);
+            output.write(question);
+            DataInputStream input = new DataInputStream(socket.getInputStream());
+            while (true) {
+                byte[] answer = new byte[input.readInt()];
+                input.readFully(answer);
+                // There may be news in between.
+                if (new String(answer).contains("\"id\":1")) return new String(answer);
+            }
+        }
     }
 
     private static byte[] tcp(InetAddress address, int port, byte[] question) throws IOException {
