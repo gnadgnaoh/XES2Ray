@@ -118,7 +118,7 @@ fun EditRule(model: Model, library: Library, index: Int?, back: () -> Unit) {
 fun EditDns(model: Model, library: Library, back: () -> Unit) {
     val draft = rememberDraft { AppJson.encodeToJsonElement(library.settings.dns).jsonObject }
     val context = LocalContext.current
-    val provider = remember { context.network?.provider }
+    val provider = remember { context.network?.let(context::provider) }
     val note = provider?.let {
         t(
             "Private DNS is on in Android. Apps therefore ask $it for names, also through the proxy. These settings are for the few that do not.",

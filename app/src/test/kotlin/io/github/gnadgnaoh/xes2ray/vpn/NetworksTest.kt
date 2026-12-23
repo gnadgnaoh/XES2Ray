@@ -5,9 +5,11 @@ import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.provider.Settings
 import androidx.test.core.app.ApplicationProvider
 import io.github.gnadgnaoh.xes2ray.core.json
 import io.github.gnadgnaoh.xes2ray.system.network
+import io.github.gnadgnaoh.xes2ray.system.provider
 import io.github.gnadgnaoh.xes2ray.system.resolvers
 import java.net.InetAddress
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -51,9 +53,17 @@ class NetworksTest {
     @Test
     fun `the servers of the network are asked if android does not do that`() {
         val servers = arrayOf("192.168.1.1", "fe80::1", "fd00::53")
-        assertEquals(emptyList<String>(), properties(null, *servers).resolvers)
+        val expected = listOf("192.168.1.1", "fd00:0:0:0:0:0:0:53")
         val strict = properties("dns.example.com", *servers)
-        assertEquals(listOf("192.168.1.1", "fd00:0:0:0:0:0:0:53"), strict.resolvers)
+        assertEquals(expected, phone.resolvers(strict))
+        val automatic = properties(null, *servers)
+        assertEquals(emptyList<String>(), phone.resolvers(automatic))
+        // The network has only just come, but the user has chosen a provider long ago.
+        Settings.Global.putString(phone.contentResolver, "private_dns_specifier", "dns.example.com")
+        assertNull(phone.provider(automatic))
+        Settings.Global.putString(phone.contentResolver, "private_dns_mode", "hostname")
+        assertEquals("dns.example.com", phone.provider(automatic))
+        assertEquals(expected, phone.resolvers(automatic))
 
         val network = DefaultNetwork(phone)
         assertNull(network.current.value)
@@ -61,7 +71,7 @@ class NetworksTest {
         network.onCapabilitiesChanged(wifi, capabilities(NetworkCapabilities.TRANSPORT_WIFI))
         network.onLinkPropertiesChanged(wifi, strict)
         val id = wifi.networkHandle ushr 32
-        assertEquals(json("interface" to "wlan0", "kind" to "wifi", "id" to id, "dns" to strict.resolvers), network.current.value)
+        assertEquals(json("interface" to "wlan0", "kind" to "wifi", "id" to id, "dns" to expected), network.current.value)
         network.close()
 
         shadowOf(manager).setLinkProperties(manager.activeNetwork, strict)

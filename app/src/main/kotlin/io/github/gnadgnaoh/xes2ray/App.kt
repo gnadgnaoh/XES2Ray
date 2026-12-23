@@ -23,7 +23,7 @@ import kotlinx.coroutines.launch
 open class App : Application() {
     /** Everything behind the screens. The process of the VPN does without it. */
     val model by lazy {
-        Model(filesDir, cacheDir, XrayProgram(File(programs, "libxray.so")), MainScope(), { network?.resolvers.orEmpty() }, ::vpn, ::daemon)
+        Model(filesDir, cacheDir, XrayProgram(File(programs, "libxray.so")), MainScope(), { network?.let(::resolvers).orEmpty() }, ::vpn, ::daemon)
     }
 
     // Android only unpacks programs that look like libraries.

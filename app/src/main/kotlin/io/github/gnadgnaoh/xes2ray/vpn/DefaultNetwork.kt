@@ -18,7 +18,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.json.JsonObject
 
 /** The network that the phone would use without our VPN. Everything we send goes there. */
-class DefaultNetwork(context: Context) : ConnectivityManager.NetworkCallback(), Closeable {
+class DefaultNetwork(private val context: Context) : ConnectivityManager.NetworkCallback(), Closeable {
     private val manager = context.getSystemService(ConnectivityManager::class.java)
     private val news = MutableStateFlow<JsonObject?>(null)
     private var kind = ""
@@ -51,7 +51,7 @@ class DefaultNetwork(context: Context) : ConnectivityManager.NetworkCallback(), 
         news.value = json(
             "interface" to properties.interfaceName, "kind" to kind,
             // The upper half is the number that also netd uses.
-            "id" to (network.networkHandle ushr 32), "dns" to properties.resolvers,
+            "id" to (network.networkHandle ushr 32), "dns" to context.resolvers(properties),
         )
     }
 

@@ -22,7 +22,7 @@ import kotlinx.coroutines.withTimeoutOrNull
  * Our VPN, about which Android tells its owner, too. If the user has chosen a provider for private DNS,
  * the VPN counts as valid once this one has answered there. Until then apps find no names.
  */
-class OwnNetwork(context: Context) : ConnectivityManager.NetworkCallback(), Closeable {
+class OwnNetwork(private val context: Context) : ConnectivityManager.NetworkCallback(), Closeable {
     private val manager = context.getSystemService(ConnectivityManager::class.java)
     private val exists = MutableStateFlow(false)
     private var newest: Network? = null
@@ -74,7 +74,7 @@ class OwnNetwork(context: Context) : ConnectivityManager.NetworkCallback(), Clos
         valid = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }
 
-    override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) = update(network) { provider = properties.provider }
+    override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) = update(network) { provider = context.provider(properties) }
 
     override fun onLost(network: Network) = update(network) {
         provider = null
