@@ -1,0 +1,26 @@
+[package]
+name = "xes2ray-core"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+anyhow = "1"
+brotli-decompressor = { version = "6", default-features = false, features = ["std"] }
+libc = "0.2"
+ml-kem = { version = "0.3", default-features = false }
+regex-lite = "0.1"
+ring = "0.17"
+rustls-pki-types = { version = "1", features = ["std"] }
+rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
+serde_json = "1"
+socket2 = { version = "0.6", features = ["all"] }
+x25519-dalek = "3"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,351 @@
+//! Thin wrappers around system calls. Whatever would have to wait returns `None`.
+
+use std::io;
+use std::mem::{self, MaybeUninit};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::time::Duration;
+
+pub const IN: u32 = (libc::EPOLLIN | libc::EPOLLRDHUP | libc::EPOLLET) as u32;
+pub const OUT: u32 = libc::EPOLLOUT as u32;
+/// Tells each time that there is something, not only when more has come.
+pub const WHILE_IN: u32 = libc::EPOLLIN as u32;
+pub const HANGUP: u32 = (libc::EPOLLRDHUP | libc::EPOLLHUP | libc::EPOLLERR) as u32;
+pub const ERROR: u32 = libc::EPOLLERR as u32;
+
+const IP_TRANSPARENT: i32 = 19;
+const IPV6_TRANSPARENT: i32 = 75;
+const IP_ORIGINAL: i32 = 20;
+const IPV6_ORIGINAL: i32 = 74;
+const SO_ORIGINAL_DST: i32 = 80;
+
+fn check(mut call: impl FnMut() -> libc::ssize_t) -> io::Result<Option<usize>> {
+    loop {
+        let result = call();
+        if result >= 0 {
+            return Ok(Some(result as usize));
+        }
+        let error = io::Error::last_os_error();
+        match error.kind() {
+            io::ErrorKind::Interrupted => {}
+            io::ErrorKind::WouldBlock => return Ok(None),
+            _ => return Err(error),
+        }
+    }
+}
+
+pub fn part(data: &[u8]) -> libc::iovec {
+    libc::iovec { iov_base: data.as_ptr().cast_mut().cast(), iov_len: data.len() }
+}
+
+pub fn size(parts: &[libc::iovec]) -> usize {
+    parts.iter().map(|part| part.iov_len).sum()
+}
+
+/// # Safety
+/// The part must still be there.
+pub unsafe fn slice<'a>(part: &libc::iovec) -> &'a [u8] {
+    unsafe { std::slice::from_raw_parts(part.iov_base.cast(), part.iov_len) }
+}
+
+/// Reads into several places. `Some(0)` is the end.
+///
+/// # Safety
+/// The parts must be writable.
+pub unsafe fn read(from: &impl AsRawFd, parts: &[libc::iovec]) -> io::Result<Option<usize>> {
+    check(|| unsafe { libc::readv(from.as_raw_fd(), parts.as_ptr(), parts.len() as i32) })
+}
+
+pub fn receive(from: &impl AsRawFd, room: &mut [u8]) -> io::Result<Option<usize>> {
+    unsafe { read(from, &[part(room)]) }
+}
+
+/// Looks at what has come in, and leaves it there.
+pub fn peek(from: &impl AsRawFd, room: &mut [u8]) -> io::Result<Option<usize>> {
+    let (room, size) = (room.as_mut_ptr(), room.len());
+    check(|| unsafe { libc::recv(from.as_raw_fd(), room.cast(), size, libc::MSG_PEEK) })
+}
+
+/// Leaves out what was [seen](peek).
+pub fn skip(from: &impl AsRawFd, mut count: usize) -> io::Result<()> {
+    let mut room = [0; 600];
+    while count > 0 {
+        let size = count.min(room.len());
+        match receive(from, &mut room[..size])? {
+            None | Some(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Some(done) => count -= done,
+        }
+    }
+    Ok(())
+}
+
+/// # Safety
+/// The parts must be readable.
+pub unsafe fn send(to: &impl AsRawFd, parts: &[libc::iovec], flags: i32) -> io::Result<Option<usize>> {
+    let mut message: libc::msghdr = unsafe { mem::zeroed() };
+    message.msg_iov = parts.as_ptr().cast_mut();
+    message.msg_iovlen = parts.len().min(libc::UIO_MAXIOV as usize) as _;
+    check(|| unsafe { libc::sendmsg(to.as_raw_fd(), &message, flags | libc::MSG_NOSIGNAL) })
+}
+
+pub fn accept(from: &impl AsRawFd) -> io::Result<Option<OwnedFd>> {
+    let flags = libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+    let nobody = std::ptr::null_mut();
+    let socket = check(|| unsafe { libc::accept4(from.as_raw_fd(), nobody, nobody.cast(), flags) as _ })?;
+    Ok(socket.map(|fd| unsafe { OwnedFd::from_raw_fd(fd as i32) }))
+}
+
+/// Sets an option of a socket.
+pub fn set<T>(socket: &impl AsRawFd, level: i32, name: i32, value: &T) -> io::Result<()> {
+    set_bytes(socket, level, name, unsafe { std::slice::from_raw_parts((&raw const *value).cast(), size_of::<T>()) })
+}
+
+pub fn set_bytes(socket: &impl AsRawFd, level: i32, name: i32, value: &[u8]) -> io::Result<()> {
+    let size = value.len() as libc::socklen_t;
+    let result = unsafe { libc::setsockopt(socket.as_raw_fd(), level, name, value.as_ptr().cast(), size) };
+    if result < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// Wakes us only when at least this much has come in.
+pub fn least(socket: &impl AsRawFd, count: i32) {
+    let _ = set(socket, libc::SOL_SOCKET, libc::SO_RCVLOWAT, &count);
+}
+
+/// Lets a socket have any address, and with `original` tell where each datagram wanted to go.
+pub fn transparent(socket: &impl AsRawFd, v6: bool, original: bool) -> io::Result<()> {
+    let (level, transparent, destination) = if v6 {
+        (libc::SOL_IPV6, IPV6_TRANSPARENT, IPV6_ORIGINAL)
+    } else {
+        (libc::SOL_IP, IP_TRANSPARENT, IP_ORIGINAL)
+    };
+    set(socket, level, transparent, &1i32)?;
+    if original { set(socket, level, destination, &1i32) } else { Ok(()) }
+}
+
+/// Where a connection wanted to go before the firewall gave it another destination.
+pub fn redirected(socket: &impl AsRawFd) -> io::Result<SocketAddr> {
+    let mut found: libc::sockaddr_storage = unsafe { mem::zeroed() };
+    let mut size = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    let result = unsafe {
+        libc::getsockopt(socket.as_raw_fd(), libc::SOL_IP, SO_ORIGINAL_DST, (&raw mut found).cast(), &mut size)
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    address(&found).ok_or_else(|| io::ErrorKind::AddrNotAvailable.into())
+}
+
+fn address(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
+    let from = (&raw const *storage).cast::<libc::c_void>();
+    match i32::from(storage.ss_family) {
+        libc::AF_INET => {
+            let found = unsafe { &*from.cast::<libc::sockaddr_in>() };
+            let ip = Ipv4Addr::from(u32::from_be(found.sin_addr.s_addr));
+            Some(SocketAddrV4::new(ip, u16::from_be(found.sin_port)).into())
+        }
+        libc::AF_INET6 => {
+            let found = unsafe { &*from.cast::<libc::sockaddr_in6>() };
+            let ip = Ipv6Addr::from(found.sin6_addr.s6_addr);
+            Some(SocketAddrV6::new(ip, u16::from_be(found.sin6_port), 0, found.sin6_scope_id).into())
+        }
+        _ => None,
+    }
+}
+
+/// Datagrams that are read at once, and the most that one of them carries. Xray takes no larger ones.
+pub const BATCH: usize = 32;
+pub const SLOT: usize = 8192;
+
+/// Room for what the kernel says about each datagram.
+pub struct Batch {
+    heads: [libc::mmsghdr; BATCH],
+    parts: [libc::iovec; BATCH],
+    froms: [libc::sockaddr_storage; BATCH],
+    controls: [[u64; 8]; BATCH],
+}
+
+pub struct Datagram {
+    pub from: SocketAddr,
+    /// Where it wanted to go, if the socket [knows](transparent) that.
+    pub to: Option<SocketAddr>,
+    pub size: usize,
+}
+
+impl Batch {
+    pub fn new() -> Box<Self> {
+        unsafe { Box::<Self>::new_zeroed().assume_init() }
+    }
+
+    /// Reads what has come in, each datagram into a [`SLOT`] of `room`.
+    pub fn receive(&mut self, from: &impl AsRawFd, room: &mut [u8]) -> io::Result<usize> {
+        for (at, slot) in room.as_chunks_mut::<SLOT>().0.iter_mut().take(BATCH).enumerate() {
+            self.parts[at] = part(slot);
+            let head = &mut self.heads[at].msg_hdr;
+            head.msg_name = (&raw mut self.froms[at]).cast();
+            head.msg_namelen = size_of::<libc::sockaddr_storage>() as _;
+            head.msg_iov = &mut self.parts[at];
+            head.msg_iovlen = 1;
+            head.msg_control = self.controls[at].as_mut_ptr().cast();
+            head.msg_controllen = size_of::<[u64; 8]>() as _;
+            head.msg_flags = 0;
+        }
+        let count = (room.len() / SLOT).min(BATCH) as u32;
+        let nobody = std::ptr::null_mut();
+        let flags = libc::MSG_DONTWAIT as _;
+        let count =
+            check(|| unsafe { libc::recvmmsg(from.as_raw_fd(), self.heads.as_mut_ptr(), count, flags, nobody) as _ })?;
+        Ok(count.unwrap_or(0))
+    }
+
+    /// None if it was cut, or comes from nowhere.
+    pub fn get(&self, at: usize) -> Option<Datagram> {
+        let head = &self.heads[at];
+        if head.msg_hdr.msg_flags & libc::MSG_TRUNC != 0 {
+            return None;
+        }
+        let mut to = None;
+        let mut control = unsafe { libc::CMSG_FIRSTHDR(&head.msg_hdr) };
+        while let Some(found) = unsafe { control.as_ref() } {
+            if matches!(
+                (found.cmsg_level, found.cmsg_type),
+                (libc::SOL_IP, IP_ORIGINAL) | (libc::SOL_IPV6, IPV6_ORIGINAL)
+            ) {
+                let mut storage: libc::sockaddr_storage = unsafe { mem::zeroed() };
+                let size = if found.cmsg_level == libc::SOL_IP {
+                    size_of::<libc::sockaddr_in>()
+                } else {
+                    size_of::<libc::sockaddr_in6>()
+                };
+                unsafe { std::ptr::copy_nonoverlapping(libc::CMSG_DATA(control), (&raw mut storage).cast(), size) };
+                to = address(&storage);
+            }
+            control = unsafe { libc::CMSG_NXTHDR(&head.msg_hdr, control) };
+        }
+        Some(Datagram { from: address(&self.froms[at])?, to, size: head.msg_len as usize })
+    }
+}
+
+/// Sends datagrams to one address, each put together from two parts. What the kernel has no room for is
+/// lost, as anywhere else on the way.
+///
+/// # Safety
+/// The parts must be readable.
+pub unsafe fn send_datagrams(from: &impl AsRawFd, to: SocketAddr, datagrams: &[[libc::iovec; 2]]) -> io::Result<()> {
+    let to = socket2::SockAddr::from(to);
+    let mut heads: [MaybeUninit<libc::mmsghdr>; BATCH] = [const { MaybeUninit::zeroed() }; BATCH];
+    for datagrams in datagrams.chunks(BATCH) {
+        for (head, parts) in heads.iter_mut().zip(datagrams) {
+            let head = unsafe { &mut head.assume_init_mut().msg_hdr };
+            head.msg_name = to.as_ptr().cast_mut().cast();
+            head.msg_namelen = to.len();
+            head.msg_iov = parts.as_ptr().cast_mut();
+            head.msg_iovlen = 2;
+        }
+        let mut done = 0;
+        while done < datagrams.len() {
+            let first = heads[done..].as_mut_ptr().cast();
+            let count = (datagrams.len() - done) as u32;
+            let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+            match check(|| unsafe { libc::sendmmsg(from.as_raw_fd(), first, count, flags as _) as _ })? {
+                None | Some(0) => return Ok(()),
+                Some(count) => done += count,
+            }
+        }
+    }
+    Ok(())
+}
+
+/// How much has come in that nobody has read yet.
+pub fn available(socket: &impl AsRawFd) -> usize {
+    let mut count: libc::c_int = 0;
+    unsafe { libc::ioctl(socket.as_raw_fd(), libc::FIONREAD as _, &raw mut count) };
+    count.max(0) as usize
+}
+
+/// Has the kernel take no more than that before it is on its way, so that what is urgent has not to wait.
+pub fn limit_unsent(socket: &impl AsRawFd, count: u32) {
+    const TCP_NOTSENT_LOWAT: i32 = 25;
+    let _ = set(socket, libc::IPPROTO_TCP, TCP_NOTSENT_LOWAT, &count);
+}
+
+/// Milliseconds since the other end of a connection has confirmed something.
+pub fn last_sign(socket: &impl AsRawFd) -> Option<u64> {
+    // It is the 13th number behind eight bytes.
+    let mut about = [0u32; 26];
+    let mut size = size_of_val(&about) as libc::socklen_t;
+    let result = unsafe {
+        libc::getsockopt(socket.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_INFO, about.as_mut_ptr().cast(), &mut size)
+    };
+    (result == 0 && size as usize >= 15 * size_of::<u32>()).then(|| about[14].into())
+}
+
+/// Gives memory back to the kernel. After that there are zeros in it.
+pub fn give_back(room: &mut [u8]) {
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+    let start = room.as_mut_ptr().align_offset(page);
+    if room.len() > start + page {
+        let size = (room.len() - start) / page * page;
+        unsafe { libc::madvise(room[start..].as_mut_ptr().cast(), size, libc::MADV_DONTNEED) };
+    }
+}
+
+/// Lets this process have as many open files as it may.
+pub fn allow_many_files() {
+    unsafe {
+        let mut limit: libc::rlimit = mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < limit.rlim_max {
+            limit.rlim_cur = limit.rlim_max;
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+        }
+    }
+}
+
+fn clock(kind: libc::clockid_t) -> u64 {
+    let mut now: libc::timespec = unsafe { mem::zeroed() };
+    unsafe { libc::clock_gettime(kind, &mut now) };
+    now.tv_sec as u64 * 1000 + now.tv_nsec as u64 / 1_000_000
+}
+
+/// Milliseconds since the start of the phone, also while it slept.
+pub fn time() -> u64 {
+    clock(libc::CLOCK_BOOTTIME)
+}
+
+/// How long the phone has slept since its start. Then timers do not go on.
+pub fn asleep() -> u64 {
+    time().saturating_sub(clock(libc::CLOCK_MONOTONIC))
+}
+
+pub struct Epoll(OwnedFd);
+
+impl Epoll {
+    pub fn new() -> io::Result<Self> {
+        let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        if fd < 0 { Err(io::Error::last_os_error()) } else { Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) })) }
+    }
+
+    fn control(&self, action: i32, socket: &impl AsRawFd, events: u32, data: u64) -> io::Result<()> {
+        let mut event = libc::epoll_event { events, u64: data };
+        let result = unsafe { libc::epoll_ctl(self.0.as_raw_fd(), action, socket.as_raw_fd(), &mut event) };
+        if result < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    }
+
+    pub fn add(&self, socket: &impl AsRawFd, events: u32, data: u64) -> io::Result<()> {
+        self.control(libc::EPOLL_CTL_ADD, socket, events, data)
+    }
+
+    pub fn change(&self, socket: &impl AsRawFd, events: u32, data: u64) -> io::Result<()> {
+        self.control(libc::EPOLL_CTL_MOD, socket, events, data)
+    }
+
+    pub fn wait(&self, events: &mut [libc::epoll_event], limit: Option<Duration>) -> io::Result<usize> {
+        // Not a little too early, or the timer would not be due yet.
+        let limit = limit.map_or(-1, |limit| limit.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32);
+        let count = unsafe { libc::epoll_wait(self.0.as_raw_fd(), events.as_mut_ptr(), events.len() as i32, limit) };
+        if count >= 0 {
+            return Ok(count as usize);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted { Ok(0) } else { Err(error) }
+    }
+}

@@ -19,3 +19,5 @@ local.properties
 .idea/
 *.iml
 /module/out/
+/xes2ray-core/target/
+/xes2ray-core/out/

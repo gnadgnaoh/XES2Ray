@@ -1,0 +1,83 @@
+//! XES2Ray Core: VLESS over TLS 1.3 or REALITY, with XTLS Vision, XHTTP, gRPC, WebSocket or HTTPUpgrade. It
+//! reads the configuration that the app makes for Xray, and says so if it needs something that only Xray
+//! can do.
+
+mod api;
+mod config;
+mod conn;
+mod core;
+mod dns;
+mod download;
+mod flow;
+mod grpc;
+mod h2;
+mod handshake;
+mod hpack;
+mod log;
+mod names;
+mod pipe;
+mod route;
+mod session;
+mod slab;
+mod sniff;
+mod sys;
+mod tables;
+mod tls;
+mod upload;
+mod vision;
+mod ws;
+
+use std::env;
+use std::fs;
+use std::io::{self, Read};
+use std::process::ExitCode;
+
+use anyhow::{Context, Result, bail};
+
+pub const NAME: &str = "XES2Ray Core";
+
+fn run(arguments: &[String]) -> Result<()> {
+    let at = arguments
+        .iter()
+        .position(|argument| argument == "-c" || argument == "-config")
+        .context("there is no config")?;
+    let mut text = Vec::new();
+    match arguments.get(at + 1).map(String::as_str) {
+        Some("stdin:") => io::stdin().read_to_end(&mut text).map(drop)?,
+        Some(path) => text = fs::read(path).with_context(|| path.to_owned())?,
+        None => bail!("there is no config"),
+    }
+    let config = config::read(&text)?;
+    if arguments.iter().any(|argument| argument == "-test") {
+        println!("Configuration OK.");
+        return Ok(());
+    }
+    drop(text);
+    log::prepare();
+    log::set(config.level, config.access);
+    sys::allow_many_files();
+    core::Core::new(config)?.run()
+}
+
+fn main() -> ExitCode {
+    let arguments: Vec<String> = env::args().skip(1).collect();
+    let result = match arguments.first().map(String::as_str) {
+        Some("run") => run(&arguments[1..]),
+        Some("api") => api::call(&arguments[1..]),
+        Some("version") => {
+            println!("{NAME} {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        _ => Err(anyhow::anyhow!(
+            "usage: xes2ray-core run [-test] -c <file|stdin:> | api <command> -s unix:<socket> | version"
+        )),
+    };
+    log::flush();
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            println!("Failed to start: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}

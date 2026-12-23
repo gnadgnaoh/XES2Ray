@@ -1,0 +1,666 @@
+//! One thread that moves everything: what the apps write goes to the server, and the answers back.
+//!
+//! What comes in is decrypted in one buffer that all connections share, and written to the app from there.
+//! What an app writes is read straight into the place in the record where it is encrypted. A connection
+//! holds memory only for a record that is not complete yet, and for what an app does not take.
+
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
+use std::fmt::Display;
+use std::fs::{self, Permissions};
+use std::mem;
+use std::net::SocketAddr;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+use std::path::Path;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow};
+use ring::rand::{SecureRandom, SystemRandom};
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+
+use crate::api::Caller;
+use crate::config::{Config, Counter, Inbound, Kind, Options, Place, Server};
+use crate::conn::Conn;
+use crate::flow::{Flow, Near, Stage};
+use crate::names::{Ask, Lookup, Names, Origin};
+use crate::pipe::Pipe;
+use crate::route::{Rules, Target, Way};
+use crate::session::{Back, Relay, Session, Voice};
+use crate::slab::{Slab, Token};
+use crate::sys::{self, Batch, Epoll};
+use crate::upload::WIRE;
+use crate::{log, note};
+
+/// Room for what one connection sends us at once.
+const INBOX: usize = 256 << 10;
+
+// What an event is about.
+pub const DOOR: u64 = 0;
+pub const FLOW: u64 = 1;
+pub const CONN: u64 = 2;
+/// Both ends of a connection that does not go through a server.
+pub const APP: u64 = 3;
+pub const PEER: u64 = 4;
+/// Datagrams that do not go through a server, by the version of IP.
+pub const SESSION4: u64 = 5;
+pub const SESSION6: u64 = 6;
+pub const RELAY: u64 = 7;
+pub const ASK: u64 = 8;
+pub const CALLER: u64 = 9;
+pub const LOOKUP: u64 = 10;
+const SWEEP: u64 = 11;
+
+/// Milliseconds between two looks at what nobody uses any more.
+const SWEEP_TIME: u64 = 60_000;
+/// How long a connection may be quiet.
+const QUIET: u64 = 1_800_000;
+/// The same after one side has said everything.
+const QUIET_HALF: u64 = 60_000;
+/// How long to leave connections alone when there is no room for them.
+const NO_ROOM: u64 = 500;
+/// So often datagrams are read at a door before others have their turn.
+const BATCHES: usize = 4;
+/// What all apps together may leave to us.
+const MOST_HELD: usize = 64 << 20;
+
+/// When something has to happen, in milliseconds. 0 means never.
+#[derive(Default)]
+pub struct Timer {
+    pub wake: u64,
+    pub deadline: u64,
+    armed: u64,
+}
+
+impl Timer {
+    pub fn until(deadline: u64) -> Self {
+        Self { deadline, ..Self::default() }
+    }
+
+    fn next(&self) -> Option<u64> {
+        [self.wake, self.deadline].into_iter().filter(|time| *time != 0).min()
+    }
+}
+
+/// Where connections come in.
+pub struct Door {
+    pub tag: Rc<str>,
+    pub kind: Kind,
+    pub sniffs: bool,
+    pub accounts: Vec<(String, String)>,
+    socket: OwnedFd,
+    /// Whether datagrams come in here.
+    datagrams: bool,
+    /// Commands come in here.
+    is_api: bool,
+    address: Option<SocketAddr>,
+    pub options: Options,
+}
+
+impl AsRawFd for Door {
+    fn as_raw_fd(&self) -> RawFd {
+        self.socket.as_raw_fd()
+    }
+}
+
+pub struct Core {
+    pub epoll: Epoll,
+    pub doors: Vec<Door>,
+    pub rules: Rules,
+    pub names: Names,
+    /// Old servers stay until the daemon says that they can go.
+    pub servers: Vec<Rc<Server>>,
+    pub chosen: Option<Rc<Server>>,
+    /// Also those of servers that are gone.
+    pub counters: Vec<(String, Rc<Counter>)>,
+    pub direct: Rc<Counter>,
+    pub direct_options: Options,
+
+    pub flows: Slab<Flow>,
+    pub conns: Slab<Conn>,
+    pub pipes: Slab<Pipe>,
+    pub sessions: Slab<Session>,
+    pub relays: Slab<Relay>,
+    pub asks: Slab<Ask>,
+    pub lookups: Slab<Lookup>,
+    pub callers: Slab<Caller>,
+    /// Sessions by where their datagrams come from.
+    pub clients: HashMap<(Token, SocketAddr), Token>,
+    /// Sockets that speak for others.
+    pub voices: HashMap<SocketAddr, Voice>,
+
+    /// What still has something to do after its turn.
+    pub again: Vec<(u64, Token)>,
+    pub dirty: Vec<Token>,
+    /// What DNS servers have answered through the proxy, and those whose connection has ended.
+    pub heard: Vec<(usize, Vec<u8>)>,
+    pub cut_off: Vec<usize>,
+    /// What apps want to know from us over connections.
+    pub questions: Vec<(Origin, Option<SocketAddr>, Vec<u8>)>,
+    timers: BinaryHeap<Reverse<(u64, u64, Token)>>,
+    sweeps: bool,
+    start: Instant,
+    /// Milliseconds for which this process was awake, and for which the phone has slept.
+    pub now: u64,
+    pub asleep: u64,
+
+    pub inbox: Vec<u8>,
+    pub batch: Option<Box<Batch>>,
+    pub wire: Vec<u8>,
+    pub front: Vec<u8>,
+    /// What the flow `receiver` gets, in `inbox` or in the tail of a connection.
+    pub parts: Vec<libc::iovec>,
+    pub receiver: Token,
+    /// The same without what is around the data.
+    pub found: Vec<libc::iovec>,
+    /// Bytes that apps have not taken yet.
+    pub held: usize,
+    pub random: SystemRandom,
+    seed: u64,
+}
+
+fn listener(inbound: &Inbound, address: SocketAddr, kind: Type) -> Result<Socket> {
+    let socket = Socket::new(Domain::for_address(address), kind.nonblocking().cloexec(), None)?;
+    socket.set_reuse_address(true)?;
+    // The next process starts to listen before this one ends.
+    let _ = socket.set_reuse_port(true);
+    if address.is_ipv6() {
+        socket.set_only_v6(true)?;
+    }
+    if matches!(inbound.kind, Kind::Tproxy { .. }) {
+        sys::transparent(&socket, address.is_ipv6(), kind == Type::DGRAM).context("a transparent socket")?;
+    }
+    inbound.options.mark(&socket)?;
+    if kind == Type::DGRAM {
+        let _ = socket.set_recv_buffer_size(2 << 20);
+    }
+    socket.bind(&address.into())?;
+    if kind == Type::STREAM {
+        socket.listen(1024)?;
+    }
+    Ok(socket)
+}
+
+fn listener_at(path: &Path, rights: u32) -> Result<UnixListener> {
+    let _ = fs::remove_file(path);
+    let listener = UnixListener::bind(path)?;
+    fs::set_permissions(path, Permissions::from_mode(rights))?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+fn doors(config: &Config) -> Result<Vec<Door>> {
+    let mut doors = Vec::new();
+    if let Some((path, rights)) = &config.api {
+        let socket = listener_at(path, *rights).with_context(|| format!("listening at {}", path.display()))?;
+        let (kind, options) = (Kind::Metrics, Options::default());
+        let (tag, socket) = ("api".into(), socket.into());
+        doors.push(Door {
+            tag,
+            kind,
+            sniffs: false,
+            accounts: Vec::new(),
+            socket,
+            datagrams: false,
+            is_api: true,
+            address: None,
+            options,
+        });
+    }
+    for inbound in &config.inbounds {
+        let mut open = |socket: OwnedFd, datagrams, address| {
+            let (tag, kind, sniffs) = (inbound.tag.clone(), inbound.kind, inbound.sniffs);
+            let (accounts, options) = (inbound.accounts.clone(), inbound.options.clone());
+            doors.push(Door { tag, kind, sniffs, accounts, socket, datagrams, is_api: false, address, options });
+        };
+        match &inbound.place {
+            Place::File(path, rights) => {
+                open(
+                    listener_at(path, *rights).with_context(|| format!("listening at {}", path.display()))?.into(),
+                    false,
+                    None,
+                );
+            }
+            Place::Port(address) => {
+                let (stream, datagrams) =
+                    if let Kind::Tproxy { tcp, udp } = inbound.kind { (tcp, udp) } else { (true, false) };
+                for (wanted, kind) in [(stream, Type::STREAM), (datagrams, Type::DGRAM)] {
+                    if wanted {
+                        let socket = listener(inbound, *address, kind)
+                            .with_context(|| format!("{} listening at {address}", inbound.tag))?;
+                        open(socket.into(), kind == Type::DGRAM, Some(*address));
+                    }
+                }
+            }
+        }
+    }
+    Ok(doors)
+}
+
+impl Core {
+    pub fn new(config: Config) -> Result<Self> {
+        let doors = doors(&config)?;
+        let epoll = Epoll::new()?;
+        for (at, door) in doors.iter().enumerate() {
+            epoll.add(door, sys::WHILE_IN, Token::fixed(at).pack(DOOR))?;
+        }
+        let random = SystemRandom::new();
+        let mut seed = [0; 8];
+        random.fill(&mut seed).ok().context("no random numbers")?;
+        let servers: Vec<_> = config.servers.into_iter().map(Rc::new).collect();
+        Ok(Self {
+            epoll,
+            doors,
+            names: Names::new(config.dns, &config.rules, config.log_names),
+            rules: config.rules,
+            chosen: servers.first().cloned(),
+            counters: servers.iter().map(|server| (server.tag.clone(), server.counter.clone())).collect(),
+            servers,
+            direct: Rc::default(),
+            direct_options: config.direct,
+            flows: Slab::default(),
+            conns: Slab::default(),
+            pipes: Slab::default(),
+            sessions: Slab::default(),
+            relays: Slab::default(),
+            asks: Slab::default(),
+            lookups: Slab::default(),
+            callers: Slab::default(),
+            clients: HashMap::new(),
+            voices: HashMap::new(),
+            again: Vec::new(),
+            dirty: Vec::new(),
+            heard: Vec::new(),
+            cut_off: Vec::new(),
+            questions: Vec::new(),
+            timers: BinaryHeap::new(),
+            sweeps: false,
+            start: Instant::now(),
+            now: 1,
+            asleep: 0,
+            inbox: vec![0; INBOX],
+            batch: None,
+            wire: vec![0; WIRE],
+            front: Vec::new(),
+            parts: Vec::new(),
+            receiver: Token::default(),
+            found: Vec::new(),
+            held: 0,
+            random,
+            seed: u64::from_ne_bytes(seed) | 1,
+        })
+    }
+
+    pub fn run(mut self) -> Result<()> {
+        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
+        let mut again = Vec::new();
+        note!(Warning, "{} {} started", crate::NAME, env!("CARGO_PKG_VERSION"));
+        loop {
+            log::flush();
+            let limit = match self.timers.peek() {
+                _ if !self.again.is_empty() => Some(Duration::ZERO),
+                Some(Reverse((at, ..))) => {
+                    Some((self.start + Duration::from_millis(*at)).saturating_duration_since(Instant::now()))
+                }
+                None => None,
+            };
+            let count = self.epoll.wait(&mut events, limit)?;
+            self.now = self.start.elapsed().as_millis() as u64 + 1;
+            self.asleep = sys::asleep();
+            for event in &events[..count] {
+                self.event(event.u64, event.events);
+            }
+            mem::swap(&mut again, &mut self.again);
+            for (kind, token) in again.drain(..) {
+                self.ready(kind, token);
+            }
+            self.due();
+            // Each of these may lead to more of the others.
+            while !(self.questions.is_empty() && self.heard.is_empty() && self.cut_off.is_empty()) {
+                for (origin, server, message) in mem::take(&mut self.questions) {
+                    self.question(origin, server, message);
+                }
+                for (server, message) in mem::take(&mut self.heard) {
+                    self.hear(server, &message);
+                }
+                for server in mem::take(&mut self.cut_off) {
+                    self.ask_others(server);
+                }
+            }
+            while self.held > MOST_HELD {
+                self.relieve();
+            }
+            while let Some(token) = self.dirty.pop() {
+                self.flush(token);
+            }
+        }
+    }
+
+    fn event(&mut self, data: u64, events: u32) {
+        let (kind, token) = Token::unpack(data);
+        let (readable, writable, hangup) =
+            (events & (sys::IN | sys::HANGUP) != 0, events & sys::OUT != 0, events & sys::HANGUP != 0);
+        match kind {
+            DOOR => return self.knock(token.index as usize),
+            FLOW => {
+                let Some(flow) = self.flows.get(token) else { return };
+                flow.readable |= readable;
+                flow.writable |= writable;
+                flow.hangup |= hangup;
+                if events & sys::ERROR != 0 {
+                    return self.abandon(token);
+                }
+            }
+            CONN => {
+                let Some(conn) = self.conns.get(token) else { return };
+                conn.readable |= readable;
+                conn.writable |= writable;
+                conn.hangup |= hangup;
+                conn.failed |= events & sys::ERROR != 0;
+            }
+            APP | PEER => {
+                let Some(pipe) = self.pipes.get(token) else { return };
+                pipe.notice(kind == PEER, readable, writable, hangup);
+            }
+            _ => {}
+        }
+        self.ready(kind, token);
+    }
+
+    fn ready(&mut self, kind: u64, token: Token) {
+        match kind {
+            FLOW => self.flow_ready(token),
+            CONN => self.on(token, Self::advance),
+            APP | PEER => self.pump(token),
+            SESSION4 | SESSION6 => self.answered_directly(token, kind == SESSION6),
+            RELAY => self.relay(token),
+            ASK => self.ask_ready(token),
+            CALLER => self.serve_caller(token),
+            _ => {}
+        }
+    }
+
+    // Time
+
+    /// Has something happen when `timer` says so.
+    pub fn arm(&mut self, timer: &mut Timer, kind: u64, token: Token) {
+        let Some(at) = timer.next() else { return };
+        if timer.armed == 0 || at < timer.armed {
+            timer.armed = at;
+            self.timers.push(Reverse((at, kind, token)));
+        }
+    }
+
+    fn due(&mut self) {
+        while let Some(&Reverse((at, kind, token))) = self.timers.peek() {
+            if at > self.now {
+                return;
+            }
+            self.timers.pop();
+            let timer = match kind {
+                SWEEP => {
+                    self.sweep();
+                    continue;
+                }
+                DOOR => {
+                    let door = &self.doors[token.index as usize];
+                    let _ = self.epoll.change(door, sys::WHILE_IN, token.pack(DOOR));
+                    continue;
+                }
+                FLOW => self.flows.get(token).map(|flow| &mut flow.timer),
+                CONN => self.conns.get(token).map(|conn| &mut conn.timer),
+                SESSION4 => self.sessions.get(token).map(|session| &mut session.timer),
+                ASK => self.asks.get(token).map(|ask| &mut ask.timer),
+                LOOKUP => self.lookups.get(token).map(|lookup| &mut lookup.timer),
+                _ => None,
+            };
+            // Something else may have become more urgent since.
+            let Some(timer) = timer.filter(|timer| timer.armed == at) else { continue };
+            timer.armed = 0;
+            let over = timer.deadline != 0 && timer.deadline <= self.now;
+            let wakes = timer.wake != 0 && timer.wake <= self.now;
+            if wakes {
+                timer.wake = 0;
+            }
+            if let Some(next) = timer.next().filter(|_| !over) {
+                timer.armed = next;
+                self.timers.push(Reverse((next, kind, token)));
+            }
+            match (kind, over) {
+                (FLOW, true) => self.is_late(token),
+                (CONN, true) => self.on(token, Self::too_late),
+                (ASK, true) => self.asks.release(token),
+                (FLOW, _) if wakes => self.flow_ready(token),
+                (CONN, _) if wakes => self.on(token, Self::advance),
+                (SESSION4, _) if wakes => self.stop_looking(token),
+                (LOOKUP, _) if wakes => self.ask_next(token),
+                _ => {}
+            }
+        }
+    }
+
+    /// From now on this process looks from time to time at what nobody uses any more.
+    pub fn keep_clean(&mut self) {
+        if !self.sweeps {
+            self.sweeps = true;
+            self.timers.push(Reverse((self.now + SWEEP_TIME, SWEEP, Token::default())));
+        }
+    }
+
+    fn sweep(&mut self) {
+        let now = self.now;
+        for token in self.flows.tokens() {
+            let is_old = self.flows.get(token).is_some_and(|flow| {
+                matches!(flow.near, Near::App(_)) && !matches!(flow.stage, Stage::Relay(_)) && now - flow.last > QUIET
+            });
+            if is_old {
+                self.finish(token, "it was quiet for too long");
+            }
+        }
+        for token in self.pipes.tokens() {
+            let is_old = self
+                .pipes
+                .get(token)
+                .is_some_and(|pipe| now - pipe.last > if pipe.is_half() { QUIET_HALF } else { QUIET });
+            if is_old {
+                self.close_pipe(token, "it was quiet for too long");
+            }
+        }
+        self.sweep_sessions();
+        self.sweep_names();
+        self.sweeps = false;
+        if self.flows.len() + self.pipes.len() + self.sessions.len() + self.voices.len() > 0 || self.has_names() {
+            self.keep_clean();
+        }
+        // The kernel gets back what a busy time has needed.
+        self.clients.shrink_to(64);
+        self.batch = None;
+        sys::give_back(&mut self.inbox);
+        sys::give_back(&mut self.wire);
+        unsafe { trim() };
+    }
+
+    // Doors
+
+    fn knock(&mut self, at: usize) {
+        let door = &self.doors[at];
+        if door.datagrams {
+            return self.collect(at);
+        }
+        for _ in 0..64 {
+            let door = &self.doors[at];
+            match sys::accept(door) {
+                Ok(Some(socket)) => {
+                    let result = if matches!(door.kind, Kind::Metrics) {
+                        self.receive_caller(socket, door.is_api)
+                    } else {
+                        self.welcome(at, socket)
+                    };
+                    if let Err(error) = result {
+                        note!(Info, "a connection at {} is refused: {error:#}", self.doors[at].tag);
+                    }
+                }
+                Ok(None) => return,
+                Err(error)
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+                    ) =>
+                {
+                    note!(Error, "no room for more connections: {error}");
+                    let token = Token::fixed(at);
+                    let _ = self.epoll.change(door, 0, token.pack(DOOR));
+                    self.timers.push(Reverse((self.now + NO_ROOM, DOOR, token)));
+                    return;
+                }
+                // It was closed before we got to it.
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// A connection of an app has come in.
+    fn welcome(&mut self, at: usize, socket: OwnedFd) -> Result<()> {
+        let door = &self.doors[at];
+        let own = socket2::SockRef::from(&socket);
+        let client = own.peer_addr()?.as_socket().context("from nowhere")?;
+        let (address, stage) = match door.kind {
+            Kind::Tproxy { .. } => (own.local_addr()?.as_socket(), Stage::Look),
+            Kind::Redirect => (Some(sys::redirected(&socket)?), Stage::Look),
+            _ => (None, Stage::Greeting),
+        };
+        // Someone who comes here directly would only find himself.
+        anyhow::ensure!(address.is_none() || !is_here(door, address), "{client} wants to talk with this process");
+        let _ = own.set_tcp_nodelay(true);
+        let target = Target {
+            ip: address.map(|address| address.ip()),
+            name: None,
+            port: address.map_or(0, |address| address.port()),
+        };
+        let token = self.flows.reserve();
+        if let Err(error) = self.epoll.add(&socket, sys::IN, token.pack(FLOW)) {
+            self.flows.release(token);
+            return Err(anyhow!(error));
+        }
+        let mut flow = Flow::new(token, Near::App(socket), at, client, target, self.now);
+        flow.stage = stage;
+        self.flows.put(token, Box::new(flow));
+        self.keep_clean();
+        if stage == Stage::Look {
+            self.flow_ready(token);
+        }
+        Ok(())
+    }
+
+    /// Reads the datagrams that have come in at a door.
+    fn collect(&mut self, at: usize) {
+        let mut inbox = mem::take(&mut self.inbox);
+        let mut batch = self.take_batch();
+        for _ in 0..BATCHES {
+            let count = batch.receive(&self.doors[at], &mut inbox).unwrap_or_else(|error| {
+                note!(Info, "datagrams: {error}");
+                0
+            });
+            for slot in 0..count {
+                let Some(datagram) = batch.get(slot) else { continue };
+                let door = &self.doors[at];
+                let Some(to) = datagram.to.filter(|to| !is_here(door, Some(*to))) else { continue };
+                let target = Target { ip: Some(to.ip()), name: None, port: to.port() };
+                let back = Back::Voice(door.options.mark);
+                self.datagram(at, back, datagram.from, target, &inbox[slot * sys::SLOT..][..datagram.size]);
+            }
+            if count < sys::BATCH {
+                break;
+            }
+        }
+        self.batch = Some(batch);
+        self.inbox = inbox;
+    }
+
+    /// Only those who read datagrams need this.
+    pub fn take_batch(&mut self) -> Box<Batch> {
+        self.batch.take().unwrap_or_else(Batch::new)
+    }
+
+    /// Numbers that need not be secret.
+    pub fn dice(&mut self) -> u64 {
+        self.seed ^= self.seed << 13;
+        self.seed ^= self.seed >> 7;
+        self.seed ^= self.seed << 17;
+        self.seed.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 16
+    }
+
+    /// The line that tells about a connection.
+    pub fn tell(&self, network: &str, client: SocketAddr, target: &Target, door: usize, way: Way) {
+        if log::shows_access() {
+            let to: &dyn Display = match (&self.chosen, way) {
+                (Some(server), Way::Proxy) => &server.tag,
+                (None, Way::Proxy) => &"nobody",
+                (_, Way::Direct) => &"direct",
+                (_, Way::Names) => &"dns",
+                (_, Way::Metrics) => &"metrics",
+                (_, Way::Block | Way::Silence) => &"block",
+            };
+            log::write(
+                None,
+                format_args!("from {network}:{client} accepted {network}:{target} [{} -> {to}]", self.doors[door].tag),
+            );
+        }
+    }
+}
+
+fn is_here(door: &Door, address: Option<SocketAddr>) -> bool {
+    door.address == address
+}
+
+/// Binds a socket for datagrams that go out on their own.
+pub fn datagram_socket(v6: bool, options: &Options) -> Result<Socket> {
+    let domain = if v6 { Domain::IPV6 } else { Domain::IPV4 };
+    let socket = Socket::new(domain, Type::DGRAM.nonblocking().cloexec(), Some(Protocol::UDP))?;
+    if v6 {
+        socket.set_only_v6(true)?;
+    }
+    options.mark(&socket)?;
+    Ok(socket)
+}
+
+/// Starts a connection. Whether it works shows later.
+pub fn connect(address: SocketAddr, options: &Options) -> Result<Socket> {
+    connect_fast(address, options, false).map(|made| made.0)
+}
+
+/// The same. If this is the only try and the server is known, our first words may go out together with the
+/// request for the connection, which then counts as open at once.
+pub fn connect_fast(address: SocketAddr, options: &Options, is_only: bool) -> Result<(Socket, bool)> {
+    let open = |protocol| -> Result<Socket> {
+        let socket = Socket::new(Domain::for_address(address), Type::STREAM.nonblocking().cloexec(), Some(protocol))?;
+        options.apply(&socket)?;
+        Ok(socket)
+    };
+    let several = if options.several { open(Protocol::from(libc::IPPROTO_MPTCP)).ok() } else { None };
+    let socket = several.map_or_else(|| open(Protocol::TCP), Ok)?;
+    let is_fast =
+        options.fast && is_only && sys::set(&socket, libc::IPPROTO_TCP, libc::TCP_FASTOPEN_CONNECT, &1i32).is_ok();
+    match socket.connect(&SockAddr::from(address)) {
+        Ok(()) => Ok((socket, is_fast)),
+        Err(error) if error.raw_os_error() == Some(libc::EINPROGRESS) => Ok((socket, false)),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Gives memory that is not in use back to the kernel.
+#[cfg(target_os = "android")]
+unsafe fn trim() {
+    unsafe extern "C" {
+        fn mallopt(option: libc::c_int, value: libc::c_int) -> libc::c_int;
+    }
+    // M_PURGE. Android 8 does not know it, and ignores it.
+    unsafe { mallopt(-101, 0) };
+}
+
+#[cfg(not(target_os = "android"))]
+unsafe fn trim() {
+    unsafe { libc::malloc_trim(0) };
+}
