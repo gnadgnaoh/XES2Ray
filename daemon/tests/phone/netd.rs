@@ -38,9 +38,17 @@ case \"$1 $2 $3\" in
 esac
 ";
 
-/// The program in our app claims that the network works.
+/// The last version in which programs compile the package that they are from, if they may.
+const GETPROP: &str = "#!/bin/sh
+[ \"$*\" = ro.build.version.sdk ] && echo 28
+";
+
+/// The program in our app claims that the network works. Then it crashes, about which the shell complains.
 const APP_PROCESS: &str = "#!/bin/sh
-[ \"$CLASSPATH $*\" = '/data/app/base.apk / io.github.gnadgnaoh.xes2ray.system.Recheck' ] && echo > /data/claim
+[ \"$CLASSPATH $*\" = '/data/app/base.apk -Xnodex2oat / io.github.gnadgnaoh.xes2ray.system.Recheck' ] &&
+    echo > /data/claim
+sleep 0.2
+kill -ABRT $$
 ";
 
 const CLAIM: &str = "/data/claim";
@@ -124,7 +132,7 @@ pub fn serve() {
     for directory in [PROGRAMS, SETTINGS, "/dev/socket"] {
         fs::create_dir_all(directory).unwrap();
     }
-    for (name, script) in [("cmd", CMD), ("app_process", APP_PROCESS)] {
+    for (name, script) in [("cmd", CMD), ("getprop", GETPROP), ("app_process", APP_PROCESS)] {
         let program = format!("{PROGRAMS}/{name}");
         fs::write(&program, script).unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();

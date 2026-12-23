@@ -48,10 +48,12 @@ recheck() {
 
 const RECHECK: &str = "recheck";
 
-/// Whatever happens to us, private DNS has to come back. So this does not depend on us. If the user has
-/// changed something in between, that stays. Android only finds out again where the provider is after it
-/// has looked at the network, and it takes the shortest time to do that while private DNS is off.
+/// Whatever happens to us, private DNS has to come back. So this does not depend on us, not even on
+/// somebody who reads what it prints. If the user has changed something in between, that stays. Android
+/// only finds out again where the provider is after it has looked at the network, and it takes the shortest
+/// time to do that while private DNS is off.
 const START_OVER: &str = "
+trap '' PIPE
 before=$(mode)
 case $before in
     hostname | opportunistic) back=\"put global private_dns_mode $before\" ;;
