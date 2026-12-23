@@ -157,6 +157,7 @@ fn serve(
                     }
                 }
                 engine::XRAY => engine.hear_xray(),
+                engine::OLD_XRAY => engine.hear_old_xray(),
                 server::DOOR => {
                     if let Err(e) = server.accept() {
                         warn!("cannot take a client: {e}");

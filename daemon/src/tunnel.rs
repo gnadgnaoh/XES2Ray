@@ -32,7 +32,7 @@ impl Tunnel {
         sys::pass_on(&mut command, device.as_raw_fd());
         // It needs no rights at all. Without ambient capabilities the firewall knows Xray as root.
         let user = if process::ambient_capabilities() { GROUP } else { 0 };
-        let rights = Rights { user: Some(user), capabilities: &[], last_signal: libc::SIGKILL };
+        let rights = Rights { user: Some(user), capabilities: &[], last_signal: libc::SIGKILL, shares_ports: true };
         Ok(Self { process: Process::start(program, command, &[], rights)?, socks })
     }
 }

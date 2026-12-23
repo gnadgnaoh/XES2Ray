@@ -58,6 +58,8 @@ pub struct Rights {
     pub capabilities: &'static [u32],
     /// What it gets when the daemon is gone.
     pub last_signal: libc::c_int,
+    /// Whether the kernel may give it a port twice, if it asks for that in the usual way.
+    pub shares_ports: bool,
 }
 
 pub struct Process {
@@ -77,6 +79,7 @@ impl AsRawFd for Process {
 impl Drop for Process {
     fn drop(&mut self) {
         self.stop();
+        self.note();
     }
 }
 
@@ -123,8 +126,16 @@ impl Process {
         }
     }
 
+    /// Writes down what the process has printed. Returns whether there can be more.
+    fn note(&self) -> bool {
+        let mut printed = Vec::new();
+        let alive = self.read_output(&mut printed);
+        journal::add(&printed);
+        alive
+    }
+
     /// Returns whether there can be more. The output ends together with the process.
-    pub fn read_output(&self, into: &mut Vec<u8>) -> bool {
+    fn read_output(&self, into: &mut Vec<u8>) -> bool {
         match sys::read_available(&self.output, into) {
             Ok(count) => count > 0,
             Err(e) => e.kind() == io::ErrorKind::WouldBlock,
@@ -159,10 +170,7 @@ impl Process {
 
 /// Writes down what `process` has printed. Once it is gone this returns how it ended.
 pub fn hear(process: &mut Process) -> Option<String> {
-    let mut printed = Vec::new();
-    let alive = process.read_output(&mut printed);
-    journal::add(&printed);
-    (!alive).then(|| process.stop())
+    (!process.note()).then(|| process.stop())
 }
 
 /// The last thing a program said, without what Xray puts in front of its errors.
@@ -248,6 +256,10 @@ fn confine(rights: Rights, memory: u64, parent: u32) -> io::Result<()> {
             // Not everyone may raise a limit. The programs work with less, too.
             libc::setrlimit(limit, &value);
         }
+        if !rights.shares_ports {
+            // Not every kernel can do this. Then a few connections do not work.
+            let _ = forbid_sharing_ports();
+        }
         if let Some(user) = rights.user {
             become_user(user, rights.capabilities)?;
         }
@@ -258,6 +270,32 @@ fn confine(rights: Rights, memory: u64, parent: u32) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Lets SO_REUSEPORT do nothing if its value is as long as a number, although it seems to work.
+fn forbid_sharing_ports() -> io::Result<()> {
+    /// The instructions, which all need one number.
+    const LOAD: u16 = 0x20;
+    const UNLESS_EQUAL: u16 = 0x15;
+    const RETURN: u16 = 0x06;
+    /// Where `struct seccomp_data` has what, and what that has to be.
+    const CHECKS: [(u32, u32); 4] = [
+        (0, libc::SYS_setsockopt as u32),
+        (24, libc::SOL_SOCKET as u32),
+        (32, libc::SO_REUSEPORT as u32),
+        (48, size_of::<libc::c_int>() as u32),
+    ];
+    const LAST: usize = 2 * CHECKS.len() + 1;
+    let step = |code, k, skipped: usize| libc::sock_filter { code, jt: 0, jf: skipped as u8, k };
+    let mut steps = [step(RETURN, libc::SECCOMP_RET_ALLOW, 0); LAST + 1];
+    for (number, (at, value)) in CHECKS.into_iter().enumerate() {
+        let next = 2 * number + 2;
+        steps[next - 2] = step(LOAD, at, 0);
+        steps[next - 1] = step(UNLESS_EQUAL, value, LAST - next);
+    }
+    steps[LAST - 1] = step(RETURN, libc::SECCOMP_RET_ERRNO, 0);
+    let program = libc::sock_fprog { len: steps.len() as u16, filter: steps.as_mut_ptr() };
+    check(unsafe { libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program) }).map(drop)
 }
 
 /// Gives up being root, but for `capabilities`.

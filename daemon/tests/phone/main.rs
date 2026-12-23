@@ -18,7 +18,7 @@ mod netd;
 mod vpn;
 mod world;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -198,6 +198,7 @@ fn everything(test: &mut Test) {
         test.section("apps come and go", apps_come_and_go);
         test.section("netd restarts", netd_restarts);
     }
+    test.section("many calls at once", |_| many_calls());
     test.section("only some apps", only_some_apps);
     test.section("without QUIC and IPv6", without_quic_and_ipv6);
     test.section("another server", another_server);
@@ -510,6 +511,21 @@ fn apps_close_connections(daemon: &mut Daemon) -> Vec<Check> {
         expect(format!("nothing has gone straight to the host: {:?}", sniffer.strays()), sniffer.strays().is_empty()),
     ]);
     checks
+}
+
+/// None of them gets what belongs to another one.
+fn many_calls() -> Vec<Check> {
+    const PORTS: &str = "/proc/sys/net/ipv4/ip_local_port_range";
+    let usual = fs::read_to_string(PORTS).unwrap();
+    // With so few of them the kernel would often pick the same one twice, if somebody allowed that.
+    fs::write(PORTS, "40000 40511").unwrap();
+    let mut calls: Vec<_> = (0..100).map(|_| Line::open(BROWSER, 4000, Type::DGRAM)).collect();
+    let mut ways = BTreeMap::<_, usize>::new();
+    for call in &mut calls {
+        *ways.entry(call.ask()).or_default() += 1;
+    }
+    fs::write(PORTS, usual).unwrap();
+    vec![expect(format!("they go this way: {ways:?}"), ways.keys().eq([A]))]
 }
 
 fn only_some_apps(daemon: &mut Daemon) -> Vec<Check> {
@@ -927,11 +943,11 @@ fn log_tells_everything(daemon: &mut Daemon) -> Vec<Check> {
     let home = Path::new(if in_vpn() { vpn::HOME } else { "/data/adb/xes2ray" });
     let files = || ["log.old.txt", "log.txt"].map(|name| fs::read_to_string(home.join(name)).unwrap_or_default());
     let text = files().concat();
-    let starts = text.matches("daemon/daemon: xes2rayd").count();
-    let report = Command::new(env!("CARGO_BIN_EXE_xes2rayd")).args(["report", vpn::HOME]).output().unwrap();
+    let before = text.rsplit_once("daemon/daemon: xes2rayd").map_or("", |(before, _)| before);
+    let report = Command::new(daemon::daemon()).args(["report", vpn::HOME]).output().unwrap();
     let report = String::from_utf8_lossy(&report.stdout);
     let mut checks = vec![
-        expect(format!("{starts} daemons have written into it"), starts > 1),
+        expect("what was before the crash is still there", before.contains("proxy/vless")),
         expect("it tells what Xray does", text.contains("proxy/vless/outbound")),
         expect("it is a part of the report", report.contains(&text)),
         expect("so are the rules", in_vpn() || bridge() || report.contains("-A XES_OUT")),

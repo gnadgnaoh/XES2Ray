@@ -22,6 +22,8 @@ use crate::xray::{HIDDEN_ADDRESS, Inlet, Traffic, Xray};
 
 /// Number of the output of Xray in [`Poll`].
 pub const XRAY: u64 = 1;
+/// The same for the one that has been replaced.
+pub const OLD_XRAY: u64 = 7;
 
 /// Many things change when the phone moves to another network. They are looked at once nothing has
 /// happened for this long.
@@ -278,7 +280,7 @@ impl Engine {
         }
         let new = self.launch(plan)?;
         if let Some(old) = self.xray.replace(new) {
-            self.poll.remove(&old.process)?;
+            self.poll.renumber(&old.process, OLD_XRAY)?;
             if old.has_device {
                 self.end(old);
             } else {
@@ -343,6 +345,15 @@ impl Engine {
         if let Some(end) = hear(&mut xray.process) {
             self.xray = None;
             self.fail(end);
+        }
+    }
+
+    /// The same for the one that has been replaced.
+    pub fn hear_old_xray(&mut self) {
+        if let Some((Old::Process(xray), _)) = &mut self.old
+            && hear(&mut xray.process).is_some()
+        {
+            self.old = None;
         }
     }
 

@@ -53,7 +53,9 @@ pub struct Root {
     users: Vec<(u32, u32)>,
     /// The mode in which connections have proven to arrive at Xray.
     tested: Option<Mode>,
-    /// The network on which Android gets its answers about names through the proxy.
+    /// The network on which connections go through the proxy.
+    leads: Option<u32>,
+    /// The network on which Android has asked for names through the proxy with this plan.
     asks: Option<u32>,
     /// None once apps find names there, and Android knows that the network works.
     watch: Option<Watch>,
@@ -73,6 +75,7 @@ impl Root {
             names: None,
             users: Vec::new(),
             tested: None,
+            leads: None,
             asks: None,
             watch: None,
         })
@@ -195,11 +198,12 @@ impl Root {
         if now.plan.is_some_and(|plan| !plan.mode.uses_device()) {
             self.device = None;
         }
-        let asks = if now.plan.is_some() && now.xray.is_some() { now.network.id } else { None };
-        if let Some(policy) = policy.filter(|_| asks.is_some() && asks != self.asks) {
+        let leads = if now.plan.is_some() && now.xray.is_some() { now.network.id } else { None };
+        let led = std::mem::replace(&mut self.leads, leads);
+        if let Some(policy) = policy.filter(|_| leads.is_some() && leads != led) {
             end_attempts(&policy);
         }
-        self.renew_names(asks)
+        self.renew_names(leads)
     }
 
     /// Android remembers names, and those it could not find for up to a day. What it has learned
@@ -337,6 +341,7 @@ impl Root {
         self.tunnel = None;
         self.device = None;
         self.names = None;
+        self.leads = None;
         let _ = self.renew_names(None);
         kernel::restore(&mut state.settings);
         set_hardware_offload(true, state);

@@ -28,13 +28,17 @@ impl Poll {
     }
 
     pub fn add(&self, fd: &impl AsRawFd, number: u64) -> io::Result<()> {
-        let mut event = libc::epoll_event { events: libc::EPOLLIN as u32, u64: number };
-        check(unsafe { libc::epoll_ctl(self.0.as_raw_fd(), libc::EPOLL_CTL_ADD, fd.as_raw_fd(), &mut event) }).map(drop)
+        self.set(libc::EPOLL_CTL_ADD, fd, number)
     }
 
-    pub fn remove(&self, fd: &impl AsRawFd) -> io::Result<()> {
-        let nothing = std::ptr::null_mut();
-        check(unsafe { libc::epoll_ctl(self.0.as_raw_fd(), libc::EPOLL_CTL_DEL, fd.as_raw_fd(), nothing) }).map(drop)
+    /// Gives something that has been added another number.
+    pub fn renumber(&self, fd: &impl AsRawFd, number: u64) -> io::Result<()> {
+        self.set(libc::EPOLL_CTL_MOD, fd, number)
+    }
+
+    fn set(&self, operation: libc::c_int, fd: &impl AsRawFd, number: u64) -> io::Result<()> {
+        let mut event = libc::epoll_event { events: libc::EPOLLIN as u32, u64: number };
+        check(unsafe { libc::epoll_ctl(self.0.as_raw_fd(), operation, fd.as_raw_fd(), &mut event) }).map(drop)
     }
 
     /// Waits until something can be read or `deadline` has passed. The clock behind it stands still

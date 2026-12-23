@@ -118,12 +118,13 @@ impl Xray {
         prepare_outbounds(&mut complete, user.is_some(), congestion_control());
         prepare_names(&mut complete, &resolvers);
         let ipv6 = process::has_ipv6();
-        let (mut port, mut has_device) = (0, false);
+        let (mut port, mut has_device, mut shares_ports) = (0, false, true);
         match inlet {
             Inlet::Ports(taken) => {
                 port = taken.map_or_else(|| free_port(ipv6), Ok)?;
                 prepare_ports(&mut complete, port, ipv6);
                 prepare_test(&mut complete);
+                shares_ports = !keep_ports_apart(&mut complete);
                 // Those that come later join the group of the first one.
                 if listeners("tcp", port) == 0 {
                     lead_to_newest(&mut complete, &mut command);
@@ -144,7 +145,7 @@ impl Xray {
                 // Nothing shows that it reads from a device, but its inbounds start right after one another.
                 && UnixStream::connect(directory.join(METRICS)).is_ok()
         };
-        let rights = Rights { user, capabilities: &CAPABILITIES, last_signal: libc::SIGKILL };
+        let rights = Rights { user, capabilities: &CAPABILITIES, last_signal: libc::SIGKILL, shares_ports };
         let mut process = Process::start(program, command, &serde_json::to_vec(&complete)?, rights)?;
         process.wait_until(ready)?;
 
@@ -391,6 +392,20 @@ fn congestion_control() -> Option<&'static str> {
     (offered && !usual.starts_with(BBR.as_bytes()) && sys::kernel_version() >= vec![4, 13]).then_some(BBR)
 }
 
+/// With SOCKS each UDP connection of an app gets its own port, which the kernel picks. Xray allows it to
+/// take one that is in use, and then two connections lose packets to each other. [`Rights`] can take that
+/// permission away, but a new process still has to share the ports in the config with the old one. A value
+/// that is longer than needed gets through. Returns whether there is SOCKS.
+fn keep_ports_apart(config: &mut Value) -> bool {
+    let Some(inbounds) = config["inbounds"].as_array_mut() else { return false };
+    let has_socks = inbounds.iter().any(|inbound| tag(inbound) == SOCKS);
+    for inbound in inbounds.iter_mut().filter(|inbound| has_socks && inbound["port"].is_number()) {
+        let shared = socket_option(libc::SO_REUSEPORT, "str", "\u{1}\0\0\0\0");
+        inbound["streamSettings"]["sockopt"]["customSockopt"] = json!([shared]);
+    }
+    has_socks
+}
+
 /// Lets a new process take over from an old one at the port for SOCKS. As long as both listen there,
 /// the kernel leads new connections to the one that came last.
 fn lead_to_newest(config: &mut Value, command: &mut Command) {
@@ -400,13 +415,14 @@ fn lead_to_newest(config: &mut Value, command: &mut Command) {
     // The kernel counts them from 0, and makes its own choice if there is no second one. Without
     // programs bpf2socks does not work either, and can say what is missing.
     let Ok(second) = bpf::always(Question::Socket, 1) else { return };
-    let option = |name: libc::c_int, value: libc::c_int| {
-        let [level, name, value] = [libc::SOL_SOCKET, name, value].map(|number| number.to_string());
-        json!({ "network": "tcp", "level": level, "opt": name, "value": value, "type": "int" })
-    };
-    socks["streamSettings"]["sockopt"]["customSockopt"] =
-        json!([option(libc::SO_REUSEPORT, 1), option(SO_ATTACH_REUSEPORT_EBPF, second.as_raw_fd())]);
-    sys::pass_on(command, second);
+    if let Some(options) = socks["streamSettings"]["sockopt"]["customSockopt"].as_array_mut() {
+        options.push(socket_option(SO_ATTACH_REUSEPORT_EBPF, "int", &second.as_raw_fd().to_string()));
+        sys::pass_on(command, second);
+    }
+}
+
+fn socket_option(name: libc::c_int, kind: &str, value: &str) -> Value {
+    json!({ "level": libc::SOL_SOCKET.to_string(), "opt": name.to_string(), "type": kind, "value": value })
 }
 
 /// The protocols and ports at which Xray takes connections, and how many sockets it has there.
