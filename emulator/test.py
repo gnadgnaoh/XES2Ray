@@ -139,13 +139,14 @@ def is_proxied():
 def situation():
     """What helps to find out why there is no way through the proxy."""
     return "\n".join([
-        fetch("tcp", HIDDEN), fetch("tcp", ADDRESS), " ".join(programs()), daemon_log()[-3000:],
+        fetch("tcp", HIDDEN), fetch("tcp", ADDRESS), str(programs()), daemon_log()[-3000:],
         root("iptables-save -c -t mangle; ip rule"),
     ])
 
 
 def daemon_log():
-    daemon = shell(f"pm path {APP}").split("package:")[-1].split("base.apk")[0] + "lib/x86_64/libxes2rayd.so"
+    # Android may be too busy with itself to tell where the app is.
+    daemon = root(f"ls -d /data/app/{APP}-*/lib /data/app/*/{APP}-*/lib 2> /dev/null").split("\n")[0] + "/x86_64/libxes2rayd.so"
     question = json.dumps({"id": 1, "method": "log"}).replace(" ", "")
     ask = f"(printf '\\000\\000\\000\\{len(question):03o}%s' '{question}'; sleep 1) | {daemon} ctl"
     return root(ask).replace("\\n", "\n")
@@ -161,14 +162,22 @@ def until(condition, limit=30):
 
 
 def traces():
-    """What the proxy could leave behind, among all that is Android's own."""
-    text = root("iptables-save; ip6tables-save; ip rule; ip -6 rule; ip route show table 100; ip -6 route show table 100")
-    return {re.sub(r"\[\d+:\d+\]", "", line) for line in text.splitlines() if not line.startswith("#")}
+    """What there is of the proxy in the kernel."""
+    rules = root("iptables-save; ip6tables-save; ls /sys/fs/bpf").splitlines()
+    # Android's own rules start at 10000, except for the first one.
+    ways = root("ip rule; ip -6 rule").splitlines()
+    return [rule for rule in rules if re.search("XES_|xes2ray|bpf2socks", rule)] + [
+        way for way in ways if 0 < int(way.split(":")[0]) < 10000
+    ] + root("ip route show table 100; ip -6 route show table 100").splitlines()
 
 
 def programs():
-    """Those of the app that run right now."""
-    return re.findall(r"lib(xes2rayd|xray|bpf2socks)\.so", root("ls -l /proc/*/exe 2> /dev/null"))
+    """Those of the app that run right now, with their numbers."""
+    return re.findall(r"/proc/(\d+)/exe -> .*lib(xes2rayd|xray|bpf2socks)\.so", root("ls -l /proc/*/exe 2> /dev/null"))
+
+
+def running(name):
+    return [number for number, program in programs() if program == name]
 
 
 # This machine
@@ -249,7 +258,6 @@ def step(name, good, details=lambda: ""):
 def everything(link):
     # Android first uses the mobile network, as it is faster to be there.
     until(lambda: "wlan" in shell(f"ip route get {ADDRESS}"))
-    before = traces()
     step("without the proxy the hidden host cannot be reached", GREETING not in fetch("tcp", HIDDEN))
     fetch("udp", KNOWN, 9)
 
@@ -277,9 +285,15 @@ def everything(link):
     time.sleep(2)
     picture("on")
 
+    before = running("xray")
     shell(f"am force-stop {APP}")
     time.sleep(2)
-    step("it goes on without the app", is_proxied(), situation)
+    # Android 17 for emulators crashes when an app closes, as it cannot keep a picture of it.
+    step("it goes on without the app", until(is_proxied, 60 if API == 37 else 0), situation)
+    root("killall system_server")
+    step("it goes on when Android starts again", until(is_proxied, 90), situation)
+    step("all of that with the same Xray", running("xray") == before, programs)
+    until(lambda: shell("getprop sys.boot_completed; service check package").count("not found") == 0)
 
     shell("svc wifi disable")
     step("it follows to the mobile network", until(is_proxied), situation)
@@ -300,9 +314,8 @@ def everything(link):
     picture("after-update")
     press(button)
     step("it can be switched off", until(lambda: not is_proxied()))
-    step("Xray ends", until(lambda: "xray" not in programs()), programs)
-    after = traces()
-    step("nothing is left behind", after == before, lambda: difference(before, after))
+    step("Xray ends", until(lambda: not running("xray")), programs)
+    step("nothing is left behind", not traces(), lambda: "\n".join(traces()))
     picture("off")
 
     tap("Settings")
@@ -310,7 +323,7 @@ def everything(link):
     tap("Mode")
     tap("BPF2SOCKS")
     tap("Home")
-    press(button)
+    tap("Proxy")
     works = until(is_proxied)
     picture("bpf2socks")
     step("BPF2SOCKS works", works or KERNEL < (5, 2), situation)
@@ -324,14 +337,6 @@ def everything(link):
 def allow(user, good):
     """Answers for the owner of the phone whether the app gets root."""
     root(f"magisk --sqlite 'REPLACE INTO policies (uid,policy,until,logging,notification) VALUES({user},{2 if good else 1},0,1,1)'")
-
-
-def texts():
-    return [text for node in nodes() for text in node.names if text]
-
-
-def difference(before, after):
-    return "\n".join([f"- {line}" for line in sorted(before - after)] + [f"+ {line}" for line in sorted(after - before)])
 
 
 def look_at_logs():
