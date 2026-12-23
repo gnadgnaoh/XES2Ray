@@ -80,6 +80,7 @@ impl Daemon {
     pub fn connect_without_network() -> Self {
         let mut command = Command::new(program("xes2rayd", daemon()));
         program("xray", xray());
+        program("xes2ray-core", ours());
         program("bpf2socks", bpf2socks());
         program("hev", hev());
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
@@ -223,6 +224,13 @@ pub fn daemon() -> PathBuf {
 pub fn xray() -> PathBuf {
     std::env::var_os("XRAY")
         .map_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../xray/out/host/xray").into(), PathBuf::from)
+}
+
+pub fn ours() -> PathBuf {
+    std::env::var_os("XES2RAY_CORE").map_or_else(
+        || concat!(env!("CARGO_MANIFEST_DIR"), "/../xes2ray-core/out/host/xes2ray-core").into(),
+        PathBuf::from,
+    )
 }
 
 pub fn bpf2socks() -> PathBuf {

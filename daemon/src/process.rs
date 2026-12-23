@@ -12,9 +12,9 @@ use std::{env, io};
 use anyhow::{Context, Result, bail};
 use log::{debug, info};
 
-use crate::journal;
+use crate::core::dns_port;
+use crate::journal::Journal;
 use crate::sys::{self, check};
-use crate::xray::dns_port;
 
 /// Group of all processes that carry traffic for the proxy. Android gives this number to nobody.
 pub const GROUP: u32 = 8642;
@@ -29,14 +29,16 @@ const OPEN_FILES: u64 = 65536;
 pub struct Program {
     name: &'static str,
     file: File,
+    /// Where it is written down what it prints.
+    journal: &'static Journal,
 }
 
 impl Program {
     /// The files are named like libraries, because Android only unpacks those.
-    pub fn open(directory: &Path, name: &'static str) -> Result<Self> {
+    pub fn open(directory: &Path, name: &'static str, journal: &'static Journal) -> Result<Self> {
         let path = directory.join(format!("lib{name}.so"));
         let file = File::open(&path).with_context(|| format!("cannot open {}", path.display()))?;
-        Ok(Self { name, file })
+        Ok(Self { name, file, journal })
     }
 
     pub fn command(&self) -> Command {
@@ -66,7 +68,10 @@ pub struct Process {
     name: &'static str,
     child: Child,
     output: OwnedFd,
+    journal: &'static Journal,
     started: Instant,
+    /// What went wrong in the program itself, although it goes on.
+    pub mistake: Option<String>,
 }
 
 impl AsRawFd for Process {
@@ -102,7 +107,8 @@ impl Process {
         let _ = child.stdin.take().unwrap().write_all(input);
         // The command holds the other end of the pipe, and would keep us from noticing that the
         // process is gone. It is dropped here.
-        Ok(Self { name: program.name, child, output, started: Instant::now() })
+        let (name, journal) = (program.name, program.journal);
+        Ok(Self { name, child, output, journal, started: Instant::now(), mistake: None })
     }
 
     /// Waits until `ready` is true.
@@ -113,7 +119,7 @@ impl Process {
             let ready = ready();
             let before = printed.len();
             let alive = self.read_output(&mut printed);
-            journal::add(&printed[before..]);
+            self.journal.add(&printed[before..]);
             if ready && alive {
                 info!("{} is ready after {:?}", self.name, self.started.elapsed());
                 return Ok(());
@@ -127,10 +133,11 @@ impl Process {
     }
 
     /// Writes down what the process has printed. Returns whether there can be more.
-    fn note(&self) -> bool {
+    fn note(&mut self) -> bool {
         let mut printed = Vec::new();
         let alive = self.read_output(&mut printed);
-        journal::add(&printed);
+        self.journal.add(&printed);
+        self.mistake = mistake(&printed).or(self.mistake.take());
         alive
     }
 
@@ -170,7 +177,22 @@ impl Process {
 
 /// Writes down what `process` has printed. Once it is gone this returns how it ended.
 pub fn hear(process: &mut Process) -> Option<String> {
-    (!process.note()).then(|| process.stop())
+    if process.note() {
+        return None;
+    }
+    let mut end = process.stop();
+    if let Some(mistake) = &process.mistake {
+        end = format!("{end}: {mistake}");
+    }
+    process.journal.tell(&end);
+    Some(end)
+}
+
+/// What our core says about itself if it had to give something up that must never happen.
+fn mistake(printed: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(printed);
+    let found = text.lines().rev().find_map(|line| line.split_once("[Error] mistake: "));
+    found.map(|(_, mistake)| mistake.to_owned())
 }
 
 /// The last thing a program said, without what Xray puts in front of its errors.
@@ -355,6 +377,13 @@ mod tests {
         let printed = b"Xray 26\nFailed to start: main: no port\n\n";
         assert_eq!(last_line(printed).unwrap(), "main: no port");
         assert_eq!(last_line(b"\n"), None);
+    }
+
+    #[test]
+    fn mistakes_are_noticed() {
+        let printed = b"2026/12/23 10:00:00.000001 [Error] no network\n2026/12/23 10:00:00.000002 [Error] mistake: src/a.rs:1: b\nx\n";
+        assert_eq!(mistake(printed).unwrap(), "src/a.rs:1: b");
+        assert_eq!(mistake(b"[Warning] mistake: no\n"), None);
     }
 
     #[test]

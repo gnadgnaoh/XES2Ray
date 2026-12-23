@@ -10,20 +10,22 @@ use log::{debug, error, info, warn};
 use serde::Serialize;
 
 use crate::android;
+use crate::core::{Core, Cores, HIDDEN_ADDRESS, Traffic};
 use crate::journal;
 use crate::network::{Kind, Network};
-use crate::plan::{Mode, Plan};
-use crate::process::{Program, hear};
+use crate::plan::{Make, Mode, Plan};
+use crate::process::hear;
 use crate::root::{Root, Situation};
 use crate::state::{self, State};
 use crate::sys::Poll;
 use crate::vpn::Vpn;
-use crate::xray::{HIDDEN_ADDRESS, Inlet, Traffic, Xray};
 
-/// Number of the output of Xray in [`Poll`].
-pub const XRAY: u64 = 1;
+/// Number of the output of the core in [`Poll`].
+pub const CORE: u64 = 1;
 /// The same for the one that has been replaced.
-pub const OLD_XRAY: u64 = 7;
+pub const OLD_CORE: u64 = 7;
+/// The same for bpf2socks or hev.
+pub const BRIDGE: u64 = 5;
 
 /// Many things change when the phone moves to another network. They are looked at once nothing has
 /// happened for this long.
@@ -55,6 +57,11 @@ pub struct Status<'a> {
     kind: Option<Kind>,
     wifi: Option<&'a str>,
     tethered: &'a [String],
+    /// The one that works, and what is in the way of the one that should.
+    core: Option<Make>,
+    stand_in: Option<&'a str>,
+    /// What went wrong in the core, although it goes on.
+    mistake: Option<&'a str>,
     /// Why there is no proxy right now.
     problem: Option<&'a str>,
     without_ipv6: Option<&'a str>,
@@ -64,7 +71,7 @@ pub struct Status<'a> {
 
 /// What has been replaced, but still has connections.
 enum Old {
-    Process(Xray),
+    Process(Box<Core>),
     /// A server, by the names that the current process has for it.
     Server(Vec<String>),
 }
@@ -77,10 +84,10 @@ impl Old {
     }
 }
 
-/// How traffic gets into Xray.
+/// How traffic gets into the core.
 pub enum Way {
     Root(Box<Root>),
-    Vpn(Vpn),
+    Vpn(Box<Vpn>),
 }
 
 impl Way {
@@ -94,15 +101,17 @@ impl Way {
 
 pub struct Engine {
     poll: Rc<Poll>,
-    program: Program,
+    cores: Cores,
     way: Way,
     state: State,
     since: Option<u64>,
     network: Network,
-    xray: Option<Xray>,
+    core: Option<Core>,
+    /// Why Xray does the work of our core.
+    stand_in: Option<String>,
     /// What was there before, and until when it may finish what it has begun.
     old: Option<(Old, Instant)>,
-    /// Which of two directories the next Xray gets. While it takes over there are two of them.
+    /// Which of two directories the next core gets. While it takes over there are two of them.
     turn: bool,
     failures: u32,
     /// Since when everything works.
@@ -116,19 +125,20 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// `programs` is the directory with Xray.
+    /// `programs` is the directory with the cores.
     pub fn new(poll: Rc<Poll>, programs: &Path, way: Way, state: State) -> Result<Self> {
         if let Some(plan) = &state.plan {
             journal::limit(plan.log_level());
         }
         Ok(Self {
             poll,
-            program: Program::open(programs, "xray")?,
+            cores: Cores::open(programs)?,
             way,
             state,
             since: None,
             network: Network::default(),
-            xray: None,
+            core: None,
+            stand_in: None,
             old: None,
             turn: false,
             failures: 0,
@@ -174,11 +184,11 @@ impl Engine {
         journal::limit(plan.log_level());
         info!("{plan:?}");
         if let Way::Root(root) = &mut self.way
-            && self.xray.is_none()
+            && self.core.is_none()
         {
             self.network = root.network()?;
         }
-        if self.needs_xray(&plan) {
+        if self.needs_core(&plan) {
             self.open_way(&plan)?;
             self.use_config(&plan)?;
         }
@@ -214,7 +224,7 @@ impl Engine {
         let strict = self.state.on && self.state.plan.as_ref().is_some_and(|plan| plan.strict);
         if strict && matches!(self.way, Way::Root(_)) {
             info!("the rules stay, so apps have no network without the proxy");
-            self.end_xray();
+            self.end_core();
             let _ = self.follow();
         } else {
             self.clear();
@@ -227,7 +237,7 @@ impl Engine {
             Way::Root(root) => root.clear(&mut self.state),
             Way::Vpn(vpn) => vpn.close(),
         }
-        self.end_xray();
+        self.end_core();
         self.since = None;
         self.retry = None;
         self.problem = None;
@@ -242,12 +252,12 @@ impl Engine {
         }
     }
 
-    /// Whether there is something to do for Xray. With root it is kept ready also for other networks.
-    fn needs_xray(&self, plan: &Plan) -> bool {
+    /// Whether there is something to do for the core. With root it is kept ready also for other networks.
+    fn needs_core(&self, plan: &Plan) -> bool {
         matches!(self.way, Way::Root(_)) || self.way.is_for(&self.network, plan)
     }
 
-    /// A VPN has to be there before Xray starts, and Xray cannot move to another one.
+    /// A VPN has to be there before the core starts, and Xray cannot move to another one.
     fn open_way(&mut self, plan: &Plan) -> Result<()> {
         // If the provider for private DNS did not answer, Android soon asks it only once in an hour. In
         // another VPN it does so at once.
@@ -257,20 +267,31 @@ impl Engine {
         {
             vpn.open(plan)?;
             self.network.silent = None;
-            self.end_xray();
+            self.end_core();
         }
         Ok(())
     }
 
-    /// Makes Xray work with the config in `plan`.
+    /// Which core works for `plan`. If that is not the one the user has chosen, everyone gets to know why.
+    fn choose(&mut self, plan: &Plan) -> Result<Make> {
+        let (make, reason) = self.cores.choose(plan)?;
+        if let Some(reason) = &reason {
+            warn!("{} works in place of {}: {reason}", make, plan.core);
+        }
+        self.stand_in = reason;
+        Ok(make)
+    }
+
+    /// Makes the core work with the config in `plan`.
     fn use_config(&mut self, plan: &Plan) -> Result<()> {
         let config = &plan.config;
-        if self.xray.as_ref().is_some_and(|xray| xray.is(config)) {
+        let make = self.choose(plan)?;
+        if self.core.as_ref().is_some_and(|core| core.make == make && core.is(config)) {
             return Ok(());
         }
         self.end_old();
-        if let Some(xray) = self.xray.as_mut().filter(|xray| xray.can_become(config)) {
-            match xray.change_server(&self.program, config) {
+        if let Some(core) = self.core.as_mut().filter(|core| core.make == make && core.can_become(config)) {
+            match core.change_server(config) {
                 Ok(old) => {
                     self.replaced(Old::Server(old));
                     return Ok(());
@@ -278,13 +299,14 @@ impl Engine {
                 Err(e) => warn!("cannot change the server in place: {e:#}"),
             }
         }
-        let new = self.launch(plan)?;
-        if let Some(old) = self.xray.replace(new) {
-            self.poll.renumber(&old.process, OLD_XRAY)?;
-            if old.has_device {
+        let new = self.launch(plan, make)?;
+        if let Some(old) = self.core.replace(new) {
+            self.poll.renumber(&old.process, OLD_CORE)?;
+            // In a VPN the kernel would lead some of the new connections to the old one.
+            if old.has_device || matches!(self.way, Way::Vpn(_)) {
                 self.end(old);
             } else {
-                self.replaced(Old::Process(old));
+                self.replaced(Old::Process(Box::new(old)));
             }
         }
         Ok(())
@@ -295,36 +317,36 @@ impl Engine {
         self.old = Some((old, until));
     }
 
-    fn launch(&mut self, plan: &Plan) -> Result<Xray> {
+    fn launch(&mut self, plan: &Plan, make: Make) -> Result<Core> {
         self.end_old();
-        if matches!(self.way, Way::Vpn(_)) || plan.mode == Mode::Tun {
+        if make == Make::Xray && matches!(plan.mode, Mode::Tun | Mode::Vpn) {
             // Two of them would share the packets of the device.
-            self.end_xray();
+            self.end_core();
         }
         let (resolvers, inlet) = match &mut self.way {
-            Way::Root(root) => (vec![root.resolver()?], root.inlet(plan.mode)?),
-            Way::Vpn(vpn) => (self.network.resolvers(), Inlet::Vpn(vpn.device().context("there is no VPN")?)),
+            Way::Root(root) => (vec![root.resolver()?], root.inlet(plan.mode, make)?),
+            Way::Vpn(vpn) => (self.network.resolvers(), vpn.inlet(make)?),
         };
         let directory = PathBuf::from(if self.turn { "run-1" } else { "run-0" });
-        let xray = Xray::start(&self.program, &plan.config, directory, inlet, resolvers)?;
-        self.poll.add(&xray.process, XRAY)?;
+        let core = Core::start(&self.cores, make, &plan.config, directory, inlet, resolvers)?;
+        self.poll.add(&core.process, CORE)?;
         self.turn = !self.turn;
-        Ok(xray)
+        Ok(core)
     }
 
-    fn end_xray(&mut self) {
-        if let Some(xray) = self.xray.take() {
-            self.end(xray);
+    fn end_core(&mut self) {
+        if let Some(core) = self.core.take() {
+            self.end(core);
         }
         self.end_old();
     }
 
     fn end_old(&mut self) {
         match self.old.take() {
-            Some((Old::Process(xray), _)) => self.end(xray),
+            Some((Old::Process(core), _)) => self.end(*core),
             Some((Old::Server(old), _)) => {
-                if let Some(xray) = &self.xray
-                    && let Err(e) = xray.forget(&self.program, &old)
+                if let Some(core) = &self.core
+                    && let Err(e) = core.forget(&old)
                 {
                     warn!("the old server may still be in use: {e:#}");
                 }
@@ -333,35 +355,37 @@ impl Engine {
         }
     }
 
-    fn end(&mut self, xray: Xray) {
-        if let Ok(traffic) = xray.traffic() {
+    fn end(&mut self, core: Core) {
+        if let Ok(traffic) = core.traffic() {
             self.traffic += traffic;
         }
     }
 
-    /// Xray has printed something, or it is gone.
-    pub fn hear_xray(&mut self) {
-        let Some(xray) = &mut self.xray else { return };
-        if let Some(end) = hear(&mut xray.process) {
-            self.xray = None;
+    /// The core has printed something, or it is gone.
+    pub fn hear_core(&mut self) {
+        let Some(core) = &mut self.core else { return };
+        if let Some(end) = hear(&mut core.process) {
+            self.core = None;
             self.fail(end);
         }
     }
 
     /// The same for the one that has been replaced.
-    pub fn hear_old_xray(&mut self) {
-        if let Some((Old::Process(xray), _)) = &mut self.old
-            && hear(&mut xray.process).is_some()
+    pub fn hear_old_core(&mut self) {
+        if let Some((Old::Process(core), _)) = &mut self.old
+            && hear(&mut core.process).is_some()
         {
             self.old = None;
         }
     }
 
-    /// The same for the program between the kernel and Xray.
+    /// The same for the program between the kernel and the core.
     pub fn hear_bridge(&mut self) {
-        if let Way::Root(root) = &mut self.way
-            && let Some(end) = root.hear()
-        {
+        let end = match &mut self.way {
+            Way::Root(root) => root.hear(),
+            Way::Vpn(vpn) => vpn.hear(),
+        };
+        if let Some(end) = end {
             self.fail(end);
         }
     }
@@ -412,16 +436,17 @@ impl Engine {
     /// Starts what is missing.
     fn restart(&mut self) -> Result<()> {
         let Some(plan) = self.state.plan.clone() else { return Ok(()) };
-        if self.xray.is_none() && self.needs_xray(&plan) {
+        if self.core.is_none() && self.needs_core(&plan) {
             self.open_way(&plan)?;
-            self.xray = Some(self.launch(&plan)?);
+            let make = self.choose(&plan)?;
+            self.core = Some(self.launch(&plan, make)?);
         }
         self.lead()
     }
 
-    /// Leads connections to Xray, and makes sure that they arrive.
+    /// Leads connections to the core, and makes sure that they arrive.
     fn lead(&mut self) -> Result<()> {
-        let now = situation(&self.way, &self.state, &self.network, &self.xray, self.retry);
+        let now = situation(&self.way, &self.state, &self.network, &self.core, self.retry);
         match &mut self.way {
             Way::Root(root) => root.lead(&now),
             Way::Vpn(_) => self.follow(),
@@ -430,18 +455,21 @@ impl Engine {
 
     /// Makes the way fit the situation.
     fn follow(&mut self) -> Result<()> {
-        let now = situation(&self.way, &self.state, &self.network, &self.xray, self.retry);
-        let wanted = now.plan.is_some_and(|plan| now.xray.is_some() || plan.strict);
+        let now = situation(&self.way, &self.state, &self.network, &self.core, self.retry);
+        let wanted = now.plan.is_some_and(|plan| now.core.is_some() || plan.strict);
         match &mut self.way {
             Way::Root(root) => root.follow(&now)?,
-            Way::Vpn(_) if wanted => {}
-            // Nobody can tell yet whether the one of an earlier daemon is still good for something.
-            Way::Vpn(Vpn::Unknown) if self.network.kind.is_none() => {}
+            Way::Vpn(vpn) if wanted => {
+                if let Some(core) = now.core {
+                    vpn.follow(core, &self.poll, BRIDGE)?;
+                }
+            }
+            Way::Vpn(vpn) if vpn.is_unknown() && self.network.kind.is_none() => {}
             // A VPN that leads nowhere would leave apps without a network.
             Way::Vpn(vpn) => {
                 info!("there is no VPN, as the proxy is not wanted here or does not work");
                 vpn.close();
-                self.end_xray();
+                self.end_core();
             }
         }
         Ok(())
@@ -471,12 +499,12 @@ impl Engine {
             left.push(HIDDEN_ADDRESS.into());
         }
         if !left.is_empty()
-            && let Some(xray) = &self.xray
-            && let Err(e) = xray.close_connections(&left)
+            && let Some(core) = &self.core
+            && let Err(e) = core.close_connections(&left)
         {
             // Not every kernel can do that, but a new process does not have any.
-            info!("Xray starts again, as its old connections cannot be closed: {e}");
-            self.end_xray();
+            info!("the core starts again, as its old connections cannot be closed: {e}");
+            self.end_core();
             return self.restart();
         }
         self.lead()
@@ -489,13 +517,22 @@ impl Engine {
         }
         let Some(old) = self.move_to(network).filter(|_| self.state.on && self.retry.is_none()) else { return };
         // Connections may never leave the old network, and without root nobody can close them one by one.
-        // When Xray ends, apps notice at once, and what they send waits for the next one.
+        // When the core ends, apps notice at once.
         let moved = old.id.is_some_and(|id| self.network.id != Some(id));
-        if moved || self.xray.as_ref().is_some_and(|xray| xray.is_cut_off(&self.network.resolvers())) {
-            info!("Xray starts again for this network");
-            self.end_xray();
+        let resolvers = self.network.resolvers();
+        let mut old = self.core.take_if(|core| moved || core.is_cut_off(&resolvers));
+        if old.is_some() {
+            info!("the core starts again for this network");
         }
-        if let Err(e) = self.restart() {
+        // What apps send waits in the device for the next one. Without a device this one has to be there until then.
+        if let Some(core) = old.take_if(|core| core.has_device) {
+            self.end(core);
+        }
+        let result = self.restart();
+        if let Some(core) = old {
+            self.end(core);
+        }
+        if let Err(e) = result {
             self.fail(format!("{e:#}"));
         }
     }
@@ -556,7 +593,7 @@ impl Engine {
             state: match plan {
                 None => "off",
                 Some(plan) if !self.way.is_for(&self.network, plan) => "paused",
-                Some(_) if self.xray.is_none() || self.problem.is_some() => "down",
+                Some(_) if self.core.is_none() || self.problem.is_some() => "down",
                 Some(_) => "on",
             },
             plan: plan.map(|plan| plan.id.as_str()),
@@ -566,6 +603,9 @@ impl Engine {
             kind: self.network.kind,
             wifi: self.network.wifi.as_deref(),
             tethered: &self.network.tethered,
+            core: self.core.as_ref().map(|core| core.make),
+            stand_in: self.stand_in.as_deref().filter(|_| self.core.is_some()),
+            mistake: self.core.as_ref().and_then(|core| core.process.mistake.as_deref()),
             problem: self.problem.as_deref(),
             without_ipv6: if let Way::Root(root) = &self.way { root.without_ipv6() } else { None },
             silent_provider: match &self.way {
@@ -577,9 +617,9 @@ impl Engine {
 
     /// What went through the proxy and past it since the daemon started.
     pub fn traffic(&self) -> Result<Traffic> {
-        let xray = self.xray.as_ref().context("Xray does not run")?;
+        let core = self.core.as_ref().context("the core does not run")?;
         let mut sum = self.traffic;
-        sum += xray.traffic()?;
+        sum += core.traffic()?;
         if let Some((Old::Process(old), _)) = &self.old {
             sum += old.traffic()?;
         }
@@ -593,17 +633,17 @@ impl Engine {
     }
 }
 
-/// After too many failures it takes a break. Until then nothing goes to Xray, whether it runs or not.
+/// After too many failures it takes a break. Until then nothing goes to the core, whether it runs or not.
 fn situation<'a>(
     way: &Way,
     state: &'a State,
     network: &'a Network,
-    xray: &'a Option<Xray>,
+    core: &'a Option<Core>,
     retry: Option<Instant>,
 ) -> Situation<'a> {
     Situation {
         plan: state.plan.as_ref().filter(|plan| state.on && way.is_for(network, plan)),
-        xray: xray.as_ref().filter(|_| retry.is_none()),
+        core: core.as_ref().filter(|_| retry.is_none()),
         network,
     }
 }

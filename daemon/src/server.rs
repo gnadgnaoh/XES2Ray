@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::engine::Engine;
-use crate::journal;
+use crate::journal::{self, Journal};
 use crate::sys::{self, Poll};
 
 /// Number of the listening socket in [`Poll`]. Those of clients are higher.
@@ -48,6 +48,7 @@ struct Client {
     /// Bytes of a message that is not complete.
     unread: Vec<u8>,
     follows_log: bool,
+    follows_core: bool,
 }
 
 #[derive(Deserialize)]
@@ -94,7 +95,7 @@ impl Server {
         sys::set_nonblocking(&input)?;
         sys::set_nonblocking(&output)?;
         self.poll.add(&input, number)?;
-        let mut client = Client { input, output, unread: Vec::new(), follows_log: false };
+        let mut client = Client { input, output, unread: Vec::new(), follows_log: false, follows_core: false };
         client.send(&json!({ "event": "status", "data": self.status }))?;
         self.clients.insert(number, client);
         Ok(())
@@ -118,9 +119,15 @@ impl Server {
             self.send(&json!({ "event": "status", "data": status }), |_| true);
             self.status = status;
         }
-        let news = journal::news();
-        if !news.is_empty() && self.clients.values().any(|client| client.follows_log) {
-            self.send(&json!({ "event": "log", "data": news }), |client| client.follows_log);
+        self.pass_on("log", &journal::DAEMON, |client| client.follows_log);
+        self.pass_on("core", &journal::CORE, |client| client.follows_core);
+    }
+
+    /// Sends what is new in a journal to those who follow it.
+    fn pass_on(&mut self, event: &str, journal: &Journal, follows: fn(&Client) -> bool) {
+        let news = journal.news();
+        if !news.is_empty() && self.clients.values().any(follows) {
+            self.send(&json!({ "event": event, "data": news }), follows);
         }
     }
 
@@ -166,7 +173,12 @@ impl Client {
             // Answers with everything so far. What comes later is sent as events.
             "log" => {
                 self.follows_log = params["follow"] == true;
-                Ok(journal::all().into())
+                Ok(journal::DAEMON.all().into())
+            }
+            // The same for what the core tells.
+            "core" => {
+                self.follows_core = params["follow"] == true;
+                Ok(journal::CORE.all().into())
             }
             _ => bail!("unknown method {method}"),
         }
@@ -224,7 +236,8 @@ mod tests {
         let (ours, mut theirs) = UnixStream::pair().unwrap();
         ours.set_nonblocking(true).unwrap();
         let input = ours.try_clone().unwrap().into();
-        let mut client = Client { input, output: ours.into(), unread: Vec::new(), follows_log: false };
+        let mut client =
+            Client { input, output: ours.into(), unread: Vec::new(), follows_log: false, follows_core: false };
         let message = json!("x".repeat(3 << 20));
         let reader = thread::spawn(move || {
             let mut bytes = vec![0; 4 + (3 << 20) + 2];

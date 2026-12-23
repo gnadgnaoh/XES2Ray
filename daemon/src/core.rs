@@ -1,8 +1,8 @@
-//! The Xray process and its control sockets.
+//! The process that carries the connections, which is our own core or Xray, and its control sockets.
 
 use std::collections::BTreeMap;
-use std::fs::{self, Permissions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::fs::{self, File, Permissions};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::AddAssign;
 use std::os::fd::{AsRawFd, BorrowedFd};
@@ -10,6 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -19,11 +20,13 @@ use serde_json::{Value, json};
 
 use crate::bpf::{self, Question};
 use crate::firewall::FROM_PROXY;
+use crate::journal;
+use crate::plan::{Make, Plan};
 use crate::process::{self, GROUP, Process, Program, Rights, free_port, listeners};
 use crate::route::Family;
 use crate::{diag, probe, sys};
 
-/// User of the Xray process. Android keeps no firewall rules for it because it is below 10000, and
+/// User of the process. Android keeps no firewall rules for it because it is below 10000, and
 /// does not count it as part of an app.
 pub const USER: u32 = GROUP;
 
@@ -47,7 +50,7 @@ pub const fn dns_port(port: u16) -> u16 {
     port + 1
 }
 
-/// Where Xray talks SOCKS, and where we answer its questions. An address of its own lets the firewall
+/// Where the core talks SOCKS, and where we answer its questions. An address of its own lets the firewall
 /// tell what goes there, also the packets for ports that are opened later. To everyone else it is closed.
 pub const HIDDEN_ADDRESS: Ipv4Addr = Ipv4Addr::new(127, 86, 0, 1);
 
@@ -60,25 +63,77 @@ const DOWNLOAD: &str = "/streamSettings/xhttpSettings/downloadSettings";
 /// Balancer that everything for the proxy goes to.
 const BALANCER: &str = "proxy";
 
-/// How connections get into Xray.
-#[derive(Clone, Copy)]
+/// What our core says if something in the config is not for it.
+const NOT_OURS: &str = "needs Xray";
+
+/// The programs that can do this work.
+pub struct Cores {
+    xes2ray: Rc<Program>,
+    xray: Rc<Program>,
+}
+
+impl Cores {
+    pub fn open(directory: &Path) -> Result<Self> {
+        let open = |name| Program::open(directory, name, &journal::CORE).map(Rc::new);
+        Ok(Self { xes2ray: open("xes2ray-core")?, xray: open("xray")? })
+    }
+
+    pub fn program(&self, make: Make) -> Rc<Program> {
+        if make == Make::Xes2ray { self.xes2ray.clone() } else { self.xray.clone() }
+    }
+
+    /// Which one works for `plan`. That is the one the user has chosen, or Xray if ours says that it cannot do
+    /// something yet. Then there is also the reason.
+    pub fn choose(&self, plan: &Plan) -> Result<(Make, Option<String>)> {
+        if plan.core == Make::Xray {
+            return Ok((Make::Xray, None));
+        }
+        let mut config = plan.config.clone();
+        replace_device(&mut config);
+        let mut command = self.xes2ray.command();
+        command.args(["run", "-test", "-c", "stdin:"]);
+        let Err(e) = sys::run(&mut command, &serde_json::to_vec(&config)?, Duration::from_secs(10)) else {
+            return Ok((Make::Xes2ray, None));
+        };
+        let text = format!("{e:#}");
+        let reason = text.rsplit_once("Failed to start: ").map_or(text.as_str(), |(_, reason)| reason);
+        if !reason.contains(NOT_OURS) {
+            bail!("{}: {reason}", Make::Xes2ray);
+        }
+        Ok((Make::Xray, Some(reason.to_owned())))
+    }
+}
+
+/// How connections get into the core.
 pub enum Inlet<'a> {
     /// At this port on loopback, next to a process that is there already, or at any that is free.
     Ports(Option<u16>),
+    /// The same for those who know the password. There is no root then, and nothing else keeps others out.
+    Login(Option<(u16, Login)>),
     /// As packets from a device.
     Device(BorrowedFd<'a>),
-    /// As packets from the device of a VPN. There is no root then.
+    /// As packets from the device of a VPN, without root.
     Vpn(BorrowedFd<'a>),
 }
 
-pub struct Xray {
+/// What someone who wants to use the core has to say.
+#[derive(Clone, PartialEq)]
+pub struct Login {
+    pub user: String,
+    pub password: String,
+}
+
+pub struct Core {
+    pub make: Make,
+    program: Rc<Program>,
     pub process: Process,
     /// None if it has no rights at all.
-    user: Option<u32>,
+    pub user: Option<u32>,
     /// Working directory, the only place it can write to.
     directory: PathBuf,
     /// Where it takes connections, unless they come from a device.
     pub port: u16,
+    pub login: Option<Login>,
     /// Whether it reads packets from a device. What another one reads from there is lost for it.
     pub has_device: bool,
     /// Without IPv6 support in the kernel it only listens on IPv4.
@@ -91,12 +146,13 @@ pub struct Xray {
     changes: u32,
 }
 
-impl Xray {
-    /// Starts Xray and waits until it takes connections. If there is another one at the same port, all
+impl Core {
+    /// Starts a core and waits until it takes connections. If there is another one at the same port, all
     /// new ones go to this one from then on. It asks `resolvers` where the config wants it to ask
     /// Android, unless there are none.
     pub fn start(
-        program: &Program,
+        cores: &Cores,
+        make: Make,
         config: &Value,
         directory: PathBuf,
         inlet: Inlet,
@@ -105,30 +161,43 @@ impl Xray {
         let user = match inlet {
             // Without ambient capabilities only root can use transparent sockets.
             Inlet::Ports(_) | Inlet::Device(_) => Some(if process::ambient_capabilities() { USER } else { 0 }),
-            Inlet::Vpn(_) => None,
+            Inlet::Login(_) | Inlet::Vpn(_) => None,
         };
         make_private(&directory, user)?;
 
+        let program = cores.program(make);
         let mut command = program.command();
         command.args(["run", "-c", "stdin:"]).current_dir(&directory);
         for variable in ["HOME", "TMPDIR", "XRAY_LOCATION_ASSET"] {
             command.env(variable, HERE);
         }
+        let is_ours = make == Make::Xes2ray;
         let mut complete = config.clone();
+        if is_ours {
+            replace_device(&mut complete);
+        }
         prepare_outbounds(&mut complete, user.is_some(), congestion_control());
         prepare_names(&mut complete, &resolvers);
         let ipv6 = process::has_ipv6();
-        let (mut port, mut has_device, mut shares_ports) = (0, false, true);
+        let (mut port, mut login, mut has_device, mut shares_ports) = (0, None, false, true);
         match inlet {
             Inlet::Ports(taken) => {
                 port = taken.map_or_else(|| free_port(ipv6), Ok)?;
                 prepare_ports(&mut complete, port, ipv6);
                 prepare_test(&mut complete);
-                shares_ports = !keep_ports_apart(&mut complete);
+                // Ours does not take a port twice unless the config says so.
+                shares_ports = !keep_ports_apart(&mut complete) || is_ours;
                 // Those that come later join the group of the first one.
                 if listeners("tcp", port) == 0 {
                     lead_to_newest(&mut complete, &mut command);
                 }
+            }
+            Inlet::Login(known) => {
+                let (at, known) = known.map_or_else(|| Ok((free_port(ipv6)?, Login::new()?)), anyhow::Ok)?;
+                port = at;
+                prepare_ports(&mut complete, port, ipv6);
+                protect(&mut complete, &known)?;
+                login = Some(known);
             }
             Inlet::Device(device) | Inlet::Vpn(device) => {
                 has_device = true;
@@ -138,26 +207,32 @@ impl Xray {
 
         // Sockets for every address may be in the list for IPv6, although they also take IPv4.
         let waiting = |(protocol, port)| listeners(protocol, port) + listeners(&format!("{protocol}6"), port);
-        let entrances: Vec<_> =
-            entrances(&complete, port).into_iter().map(|(at, sockets)| (at, waiting(at) + sockets)).collect();
+        // Ours opens the last socket when all others are there. Without root nobody can see those.
+        let mut entrances = if is_ours { BTreeMap::new() } else { entrances(&complete, port) };
+        for (at, sockets) in &mut entrances {
+            *sockets += waiting(*at);
+        }
         let ready = || {
-            entrances.iter().all(|&(at, sockets)| waiting(at) >= sockets)
+            entrances.iter().all(|(at, sockets)| waiting(*at) >= *sockets)
                 // Nothing shows that it reads from a device, but its inbounds start right after one another.
                 && UnixStream::connect(directory.join(METRICS)).is_ok()
         };
         let rights = Rights { user, capabilities: &CAPABILITIES, last_signal: libc::SIGKILL, shares_ports };
-        let mut process = Process::start(program, command, &serde_json::to_vec(&complete)?, rights)?;
+        let mut process = Process::start(&program, command, &serde_json::to_vec(&complete)?, rights)?;
         process.wait_until(ready)?;
 
         let server = tags(&complete);
         info!(
-            "Xray takes connections at port {port}, with IPv6: {ipv6}. It asks {resolvers:?} for names, and uses {server:?}"
+            "{make} takes connections at port {port}, with IPv6: {ipv6}. It asks {resolvers:?} for names, and uses {server:?}"
         );
         Ok(Self {
+            make,
+            program,
             process,
             user,
             directory,
             port,
+            login,
             has_device,
             ipv6,
             config: config.clone(),
@@ -183,7 +258,7 @@ impl Xray {
 
     /// Moves new connections to the server in `config`. Open ones stay with the old one until
     /// [`Self::forget`] gets what this returns.
-    pub fn change_server(&mut self, program: &Program, config: &Value) -> Result<Vec<String>> {
+    pub fn change_server(&mut self, config: &Value) -> Result<Vec<String>> {
         self.changes += 1;
         let mut complete = config.clone();
         prepare_outbounds(&mut complete, self.user.is_some(), congestion_control());
@@ -194,18 +269,18 @@ impl Xray {
         let outbounds: Vec<_> =
             outbounds(&complete).filter(|outbound| new.iter().any(|name| tag(outbound) == name)).collect();
 
-        info!("Xray gets another server: {new:?} instead of {:?}", self.server);
-        self.api(program, "ado", &[], &serde_json::to_vec(&json!({ "outbounds": outbounds }))?)?;
-        self.api(program, "bo", &["-b", BALANCER, &first], &[])?;
+        info!("{} gets another server: {new:?} instead of {:?}", self.make, self.server);
+        self.api("ado", &[], &serde_json::to_vec(&json!({ "outbounds": outbounds }))?)?;
+        self.api("bo", &["-b", BALANCER, &first], &[])?;
         self.config = config.clone();
         Ok(std::mem::replace(&mut self.server, new))
     }
 
     /// Closes everything that still goes through an old server.
-    pub fn forget(&self, program: &Program, old: &[String]) -> Result<()> {
+    pub fn forget(&self, old: &[String]) -> Result<()> {
         debug!("connections through {old:?} end");
         let tags: Vec<_> = old.iter().map(String::as_str).collect();
-        self.api(program, "rmo", &tags, &[])
+        self.api("rmo", &tags, &[])
     }
 
     /// Closes connections that start from one of `addresses`.
@@ -217,9 +292,9 @@ impl Xray {
         }
     }
 
-    fn api(&self, program: &Program, action: &str, arguments: &[&str], input: &[u8]) -> Result<()> {
+    fn api(&self, action: &str, arguments: &[&str], input: &[u8]) -> Result<()> {
         let socket = format!("unix:{}", self.directory.join(API).display());
-        let mut command = program.command();
+        let mut command = self.program.command();
         command.args(["api", action, "-s", &socket]).args(arguments);
         sys::run(&mut command, input, Duration::from_secs(10)).map(drop)
     }
@@ -233,10 +308,10 @@ impl Xray {
         while line != "\r\n" {
             line.clear();
             if answer.read_line(&mut line)? == 0 {
-                bail!("Xray gave no answer");
+                bail!("{} gave no answer", self.make);
             }
         }
-        // Xray keeps the connection open for a while, so the end of the answer is where the JSON ends.
+        // The connection may stay open for a while, so the end of the answer is where the JSON ends.
         let numbers = Value::deserialize(&mut serde_json::Deserializer::from_reader(answer))?;
         Ok(Traffic::of(&numbers["stats"]["outbound"]))
     }
@@ -286,7 +361,7 @@ const HERE: &str = "/proc/self/cwd";
 const API: &str = "api.sock";
 const METRICS: &str = "metrics.sock";
 
-/// Has Xray listen at `port`. Its packets to apps carry the mark that keeps them out of the proxy.
+/// Has the core listen at `port`. Its packets to apps carry the mark that keeps them out of the proxy.
 fn prepare_ports(config: &mut Value, port: u16, ipv6: bool) {
     let Some(inbounds) = config["inbounds"].as_array_mut() else { return };
     inbounds.retain(|inbound| ipv6 || inbound["listen"] != "::1");
@@ -305,7 +380,41 @@ fn prepare_ports(config: &mut Value, port: u16, ipv6: bool) {
     }
 }
 
-/// Has Xray also answer the test for UDP at a port that is not the one of DNS.
+/// Our core does not read packets. Another program does that, and passes them on as SOCKS.
+fn replace_device(config: &mut Value) {
+    let mut inbounds = config["inbounds"].as_array_mut().into_iter().flatten();
+    if let Some(tunnel) = inbounds.find(|inbound| tag(inbound) == TUN) {
+        *tunnel = json!({
+            "tag": SOCKS,
+            "listen": HIDDEN_ADDRESS.to_string(),
+            "port": 1,
+            "protocol": "socks",
+            "settings": { "auth": "noauth", "udp": true },
+            "sniffing": tunnel["sniffing"],
+        });
+    }
+}
+
+impl Login {
+    /// One that nobody knows yet.
+    fn new() -> Result<Self> {
+        let mut secret = [0; 16];
+        File::open("/dev/urandom")?.read_exact(&mut secret)?;
+        let password = secret.iter().map(|byte| format!("{byte:02x}")).collect();
+        Ok(Self { user: "xes2ray".to_owned(), password })
+    }
+}
+
+/// Lets only those talk SOCKS with the core who know `login`.
+fn protect(config: &mut Value, login: &Login) -> Result<()> {
+    let mut inbounds = config["inbounds"].as_array_mut().into_iter().flatten();
+    let socks = inbounds.find(|inbound| tag(inbound) == SOCKS).context("the config has no way in")?;
+    let account = json!({ "user": login.user, "pass": login.password });
+    socks["settings"] = json!({ "auth": "password", "accounts": [account], "udp": true });
+    Ok(())
+}
+
+/// Has the core also answer the test for UDP at a port that is not the one of DNS.
 fn prepare_test(config: &mut Value) {
     let addresses = Family::BOTH.map(|family| probe::address(family).to_string());
     if let Some(rules) = config["routing"]["rules"].as_array_mut() {
@@ -313,12 +422,12 @@ fn prepare_test(config: &mut Value) {
     }
 }
 
-/// Has Xray ask `resolvers`, one after the other, instead of Android. For apps Android may only know a
+/// Has the core ask `resolvers`, one after the other, instead of Android. For apps Android may only know a
 /// private DNS provider, which cannot help to find the server that leads to it.
 fn prepare_names(config: &mut Value, resolvers: &[SocketAddr]) {
     let Some(servers) = config["dns"]["servers"].as_array_mut().filter(|_| !resolvers.is_empty()) else { return };
     let ours = resolvers.iter().all(|resolver| resolver.ip() == HIDDEN_ADDRESS);
-    // Answers may get lost. Android then asks again by itself, but Xray sends each question only once.
+    // Answers may get lost. Android then asks again by itself, but the core sends each question only once.
     let rounds: &[u64] = if ours { &[8000] } else { &[1500, 4000] };
     for server in std::mem::take(servers) {
         if server["address"] != "localhost" {
@@ -337,7 +446,7 @@ fn prepare_names(config: &mut Value, resolvers: &[SocketAddr]) {
                 servers.push(server);
             }
         }
-        // After this one Xray gives up.
+        // After this one the core gives up.
         servers.last_mut().unwrap()["finalQuery"] = true.into();
     }
 }
@@ -352,7 +461,7 @@ fn use_device(config: &mut Value, command: &mut Command, device: BorrowedFd) -> 
     Ok(())
 }
 
-/// Gives Xray's own connections the mark that keeps them out of the proxy, which takes root, and those
+/// Gives the core's own connections the mark that keeps them out of the proxy, which takes root, and those
 /// to the server what the kernel has to offer.
 fn prepare_outbounds(config: &mut Value, marked: bool, congestion: Option<&str>) {
     for outbound in config["outbounds"].as_array_mut().into_iter().flatten() {
@@ -425,7 +534,7 @@ fn socket_option(name: libc::c_int, kind: &str, value: &str) -> Value {
     json!({ "level": libc::SOL_SOCKET.to_string(), "opt": name.to_string(), "type": kind, "value": value })
 }
 
-/// The protocols and ports at which Xray takes connections, and how many sockets it has there.
+/// The protocols and ports at which the core takes connections, and how many sockets it has there.
 fn entrances(config: &Value, port: u16) -> BTreeMap<(&'static str, u16), usize> {
     let of = |inbound: &Value| match tag(inbound) {
         TPROXY4 if inbound["settings"]["allowedNetwork"] == "udp" => vec![("udp", port)],
@@ -588,6 +697,26 @@ mod tests {
         assert_eq!(stream["sockopt"]["dialerProxy"], "hop-x~2");
         assert_eq!(stream["xhttpSettings"]["downloadSettings"]["sockopt"]["dialerProxy"], "hop-x~2");
         assert_eq!(config["outbounds"][2]["tag"], "direct");
+    }
+
+    #[test]
+    fn our_core_gets_connections_instead_of_packets() {
+        let sniffing = json!({ "enabled": true });
+        let mut config = json!({ "inbounds": [
+            { "tag": "tun", "protocol": "tun", "settings": { "name": "tun0" }, "sniffing": sniffing }, { "tag": "metrics" },
+        ] });
+        replace_device(&mut config);
+        prepare_ports(&mut config, 12345, true);
+        let login = Login::new().unwrap();
+        assert_eq!(login.password.len(), 32);
+        protect(&mut config, &login).unwrap();
+        let account = json!({ "user": "xes2ray", "pass": login.password });
+        let settings = json!({ "auth": "password", "accounts": [account], "udp": true });
+        let socks = json!({
+            "tag": "socks", "listen": "127.86.0.1", "port": 12345, "protocol": "socks", "settings": settings, "sniffing": sniffing,
+        });
+        assert_eq!(config["inbounds"], json!([socks, { "tag": "metrics" }]));
+        assert_ne!(Login::new().unwrap().password, login.password);
     }
 
     #[test]

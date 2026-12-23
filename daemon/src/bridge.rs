@@ -15,10 +15,10 @@ use anyhow::{Context, Result, bail};
 use log::debug;
 use serde_json::{Value, json};
 
+use crate::core::HIDDEN_ADDRESS;
 use crate::network::{self, Network, Range};
 use crate::process::{self, Process, Program, Rights, free_port, listeners};
 use crate::route::Family;
-use crate::xray::HIDDEN_ADDRESS;
 use crate::{android, bpf, state, sys};
 
 /// Where its programs and tables have names.

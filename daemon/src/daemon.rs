@@ -89,7 +89,6 @@ pub fn work(last: Option<String>) -> Result<()> {
                     return Ok(false);
                 }
             }
-            root::BRIDGE => engine.hear_bridge(),
             root::PRIVATE_DNS => engine.hear_private_dns(),
             _ => {}
         }
@@ -105,7 +104,8 @@ pub fn vpn() -> Result<()> {
     lock.lock()?;
 
     let app = (io::stdin().as_fd().try_clone_to_owned()?, io::stdout().as_fd().try_clone_to_owned()?);
-    serve(Rc::new(Poll::new()?), Way::Vpn(Vpn::default()), State::default(), Some(app), |_, _| Ok(true))
+    let way = Way::Vpn(Box::new(Vpn::new(&programs()?)?));
+    serve(Rc::new(Poll::new()?), way, State::default(), Some(app), |_, _| Ok(true))
 }
 
 /// The directory with all programs of the app.
@@ -156,8 +156,9 @@ fn serve(
                         return Ok(());
                     }
                 }
-                engine::XRAY => engine.hear_xray(),
-                engine::OLD_XRAY => engine.hear_old_xray(),
+                engine::CORE => engine.hear_core(),
+                engine::OLD_CORE => engine.hear_old_core(),
+                engine::BRIDGE => engine.hear_bridge(),
                 server::DOOR => {
                     if let Err(e) = server.accept() {
                         warn!("cannot take a client: {e}");

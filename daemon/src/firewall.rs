@@ -13,12 +13,12 @@ use anyhow::{Result, bail};
 use log::{debug, warn};
 
 use crate::bridge::tokens;
+use crate::core::{HIDDEN_ADDRESS, dns_port};
 use crate::network::{Kind, Network};
 use crate::process::GROUP;
 use crate::route::{EXPLICIT, Family, NET_ID, TO_PROXY};
 use crate::sys;
 use crate::tun::DEVICE;
-use crate::xray::{HIDDEN_ADDRESS, dns_port};
 
 /// Mark of every packet Xray sends. Its sockets carry it until the very last packet, also after
 /// Xray has closed them and nothing else tells whose they are.

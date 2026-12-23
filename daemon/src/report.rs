@@ -94,6 +94,7 @@ pub fn write(places: impl Iterator<Item = String>) -> Result<()> {
     ask(LATEST)?;
     for place in home.into_iter().chain(places) {
         ask(&format!("cd '{place}' && ls -l && cat log.old.txt log.txt"))?;
+        ask(&format!("cd '{place}' && cat core.old.txt core.txt"))?;
     }
     Ok(())
 }

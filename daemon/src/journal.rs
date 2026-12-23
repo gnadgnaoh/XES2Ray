@@ -1,6 +1,6 @@
-//! Everything that happens, for whoever has to find a mistake: what Xray and bpf2socks print, and what
-//! the daemon does. The last part of it is kept in memory. With the highest level of detail there are
-//! files, too, which outlive the daemon.
+//! Everything that happens, for whoever has to find a mistake: one journal about what the daemon does and
+//! what its helpers print, and another one that belongs to the core. The last part of each is kept in
+//! memory. With the highest level of detail there are files, too, which outlive the daemon.
 
 use std::fmt::Display;
 use std::fs::{self, File};
@@ -10,19 +10,21 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
-/// How much there is in memory.
+/// How much of each there is in memory.
 const LIMIT: usize = 256 * 1024;
-
-/// In the directory where the daemon works. When the first file is full it takes the place of the second.
-const FILES: [&str; 2] = ["log.txt", "log.old.txt"];
 const FILE_LIMIT: usize = 4 << 20;
 
-static JOURNAL: Journal = Journal(Mutex::new(Pages::new()));
+/// The one of the daemon. It takes what the macros `error!` to `debug!` get.
+pub static DAEMON: Journal = Journal::new(["log.txt", "log.old.txt"]);
 
-/// Takes what the macros `error!` to `debug!` get.
-struct Journal(Mutex<Pages>);
+/// The one of the core.
+pub static CORE: Journal = Journal::new(["core.txt", "core.old.txt"]);
+
+pub struct Journal(Mutex<Pages>);
 
 struct Pages {
+    /// In the directory where the daemon works. When the first one is full it takes the place of the second.
+    files: [&'static str; 2],
     text: String,
     /// Where the part starts that nobody has asked for yet.
     new: usize,
@@ -34,18 +36,18 @@ struct Pages {
 
 /// Starts to write down everything. The end of the daemon should it make a mistake is a part of it.
 pub fn open() {
-    if log::set_logger(&JOURNAL).is_ok() {
+    if log::set_logger(&DAEMON).is_ok() {
         log::set_max_level(LevelFilter::Debug);
         std::panic::set_hook(Box::new(|mistake| {
             // It may have been made in here.
-            if let Ok(mut pages) = JOURNAL.0.try_lock() {
+            if let Ok(mut pages) = DAEMON.0.try_lock() {
                 pages.write(&line("Error", "panic", mistake));
             }
         }));
     }
 }
 
-/// Only keeps what is at least as important as `level`, which is one of those in Xray's config.
+/// Only keeps what is at least as important as `level`, which is one of those in the config of the core.
 pub fn limit(level: &str) {
     let level = match level {
         "debug" => LevelFilter::Debug,
@@ -55,25 +57,38 @@ pub fn limit(level: &str) {
         _ => LevelFilter::Warn,
     };
     log::set_max_level(level);
-    pages().use_files(level == LevelFilter::Debug);
+    for journal in [&DAEMON, &CORE] {
+        journal.pages().use_files(level == LevelFilter::Debug);
+    }
 }
 
-/// Adds what a program has printed.
-pub fn add(printed: &[u8]) {
-    pages().add(printed);
-}
+impl Journal {
+    const fn new(files: [&'static str; 2]) -> Self {
+        Self(Mutex::new(Pages::new(files)))
+    }
 
-pub fn all() -> String {
-    pages().text.clone()
-}
+    /// Adds what a program has printed.
+    pub fn add(&self, printed: &[u8]) {
+        self.pages().add(printed);
+    }
 
-/// What was added since the last call.
-pub fn news() -> String {
-    pages().news().to_owned()
-}
+    /// Adds what the daemon knows about a program that writes here.
+    pub fn tell(&self, message: impl Display) {
+        self.pages().write(&line("Error", "process", message));
+    }
 
-fn pages() -> MutexGuard<'static, Pages> {
-    JOURNAL.0.lock().unwrap_or_else(PoisonError::into_inner)
+    pub fn all(&self) -> String {
+        self.pages().text.clone()
+    }
+
+    /// What was added since the last call.
+    pub fn news(&self) -> String {
+        self.pages().news().to_owned()
+    }
+
+    fn pages(&self) -> MutexGuard<'_, Pages> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl Log for Journal {
@@ -90,7 +105,7 @@ impl Log for Journal {
             Level::Debug | Level::Trace => "Debug",
         };
         let line = line(level, record.target().rsplit("::").next().unwrap_or_default(), record.args());
-        pages().write(&line);
+        self.pages().write(&line);
     }
 
     fn flush(&self) {}
@@ -103,8 +118,8 @@ fn line(level: &str, part: &str, message: impl Display) -> String {
 }
 
 impl Pages {
-    const fn new() -> Self {
-        Self { text: String::new(), new: 0, partial: Vec::new(), file: None }
+    const fn new(files: [&'static str; 2]) -> Self {
+        Self { files, text: String::new(), new: 0, partial: Vec::new(), file: None }
     }
 
     fn add(&mut self, printed: &[u8]) {
@@ -129,8 +144,8 @@ impl Pages {
             let _ = file.write_all(lines.as_bytes());
             *size += lines.len();
             if *size > FILE_LIMIT {
-                let _ = fs::rename(FILES[0], FILES[1]);
-                self.file = File::create(FILES[0]).ok().map(|file| (file, 0));
+                let _ = fs::rename(self.files[0], self.files[1]);
+                self.file = File::create(self.files[0]).ok().map(|file| (file, 0));
             }
         }
     }
@@ -144,11 +159,11 @@ impl Pages {
     fn use_files(&mut self, wanted: bool) {
         if !wanted {
             self.file = None;
-            for file in FILES {
+            for file in self.files {
                 let _ = fs::remove_file(file);
             }
         } else if self.file.is_none()
-            && let Ok(mut file) = File::options().create(true).append(true).open(FILES[0])
+            && let Ok(mut file) = File::options().create(true).append(true).open(self.files[0])
         {
             let _ = file.write_all(self.text.as_bytes());
             let size = file.metadata().map_or(0, |data| data.len() as usize);
@@ -172,7 +187,7 @@ mod tests {
 
     #[test]
     fn lines_are_kept_whole() {
-        let mut pages = Pages::new();
+        let mut pages = Pages::new(["", ""]);
         pages.add("đầu".as_bytes().split_at(1).0);
         assert_eq!(pages.text, "");
         pages.write("in between\n");
@@ -187,7 +202,7 @@ mod tests {
 
     #[test]
     fn old_lines_make_room() {
-        let mut pages = Pages::new();
+        let mut pages = Pages::new(["", ""]);
         pages.add(b"first\n");
         for _ in 0..3 * LIMIT / 10 {
             pages.add(b"123456789\n");

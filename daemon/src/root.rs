@@ -1,4 +1,4 @@
-//! Leads the traffic of the phone into Xray with the rights of root: by the firewall alone, through a
+//! Leads the traffic of the phone into the core with the rights of root: by the firewall alone, through a
 //! device of our own, or by bpf2socks with the firewall's help.
 
 use std::net::SocketAddr;
@@ -10,11 +10,14 @@ use anyhow::{Context, Result, bail};
 use log::{debug, error, warn};
 
 use crate::bridge::{self, Bridge, Task};
+use crate::core::{Core, Inlet, USER};
+use crate::engine::BRIDGE;
 use crate::firewall::{Entrance, Policy};
+use crate::journal;
 use crate::kernel::{self, Kernel};
 use crate::names::Names;
 use crate::network::Network;
-use crate::plan::{Mode, Plan};
+use crate::plan::{Make, Mode, Plan};
 use crate::private_dns::{self, DNS_OVER_TLS, Watch};
 use crate::probe::{self, Verdict};
 use crate::process::{Program, hear};
@@ -23,11 +26,9 @@ use crate::state::State;
 use crate::sys::Poll;
 use crate::tun::Device;
 use crate::tunnel::Tunnel;
-use crate::xray::{Inlet, USER, Xray};
 use crate::{android, diag, tether};
 
-/// Number of the output of bpf2socks or hev in [`Poll`], and of what there is to say about private DNS.
-pub const BRIDGE: u64 = 5;
+/// Number of what there is to say about private DNS in [`Poll`].
 pub const PRIVATE_DNS: u64 = 6;
 
 /// What decides about the way of connections.
@@ -35,7 +36,7 @@ pub struct Situation<'a> {
     /// None if the proxy is not wanted on this network.
     pub plan: Option<&'a Plan>,
     /// None if it cannot take connections.
-    pub xray: Option<&'a Xray>,
+    pub core: Option<&'a Core>,
     pub network: &'a Network,
 }
 
@@ -47,11 +48,11 @@ pub struct Root {
     hev: Program,
     tunnel: Option<Tunnel>,
     device: Option<Device>,
-    /// Answers the questions of Xray.
+    /// Answers the questions of the core.
     names: Option<Names>,
     /// User IDs of the apps in the plan.
     users: Vec<(u32, u32)>,
-    /// The mode in which connections have proven to arrive at Xray.
+    /// The mode in which connections have proven to arrive at the core.
     tested: Option<Mode>,
     /// The network on which connections go through the proxy.
     leads: Option<u32>,
@@ -66,10 +67,10 @@ impl Root {
     pub fn new(poll: Rc<Poll>, programs: &Path) -> Result<Self> {
         Ok(Self {
             poll,
-            program: Program::open(programs, "bpf2socks")?,
+            program: Program::open(programs, "bpf2socks", &journal::DAEMON)?,
             kernel: Kernel::open()?,
             bridge: None,
-            hev: Program::open(programs, "hev")?,
+            hev: Program::open(programs, "hev", &journal::DAEMON)?,
             tunnel: None,
             device: None,
             names: None,
@@ -101,9 +102,9 @@ impl Root {
         self.kernel.without_ipv6.as_deref()
     }
 
-    /// How connections get into a new Xray.
-    pub fn inlet(&mut self, mode: Mode) -> Result<Inlet<'_>> {
-        if mode == Mode::Tun {
+    /// How connections get into a new core.
+    pub fn inlet(&mut self, mode: Mode, make: Make) -> Result<Inlet<'_>> {
+        if mode == Mode::Tun && make == Make::Xray {
             // Both would read from the device.
             self.tunnel = None;
             return Ok(Inlet::Device(self.device()?));
@@ -120,7 +121,7 @@ impl Root {
         Ok(self.device.as_ref().unwrap().as_fd())
     }
 
-    /// Who tells Xray about names that it has to know before the proxy works.
+    /// Who tells the core about names that it has to know before the proxy works.
     pub fn resolver(&mut self) -> Result<SocketAddr> {
         let names = match self.names.take() {
             Some(names) => names,
@@ -158,13 +159,13 @@ impl Root {
         debug!("{} apps are the users {:?}", apps.len(), self.users);
     }
 
-    /// Leads connections to Xray, and makes sure that they arrive.
+    /// Leads connections to the core, and makes sure that they arrive.
     pub fn lead(&mut self, now: &Situation) -> Result<()> {
         self.follow(now)?;
         self.test(now)
     }
 
-    /// Makes the programs that Xray needs and the rules fit the situation.
+    /// Makes the programs that the core needs and the rules fit the situation.
     pub fn follow(&mut self, now: &Situation) -> Result<()> {
         let task = self.task(now);
         let needed = task.is_some();
@@ -179,11 +180,12 @@ impl Root {
         if let Some(bridge) = &mut self.bridge {
             bridge.follow(now.network)?;
         }
-        let socks = now.plan.filter(|plan| plan.mode == Mode::Tun2socks).and(now.xray).map(|xray| xray.port);
+        let socks = now.plan.filter(|plan| plan.mode.uses_device()).and(now.core);
+        let socks = socks.filter(|core| !core.has_device).map(|core| core.port);
         if let Some(port) = socks.filter(|&port| self.tunnel.as_ref().is_none_or(|tunnel| tunnel.socks != port)) {
             self.tunnel = None;
             self.device()?;
-            let tunnel = Tunnel::start(&self.hev, self.device.as_ref().unwrap().as_fd(), port)?;
+            let tunnel = Tunnel::start(&self.hev, self.device.as_ref().unwrap().as_fd(), port, None)?;
             self.poll.add(&tunnel, BRIDGE)?;
             self.tunnel = Some(tunnel);
         }
@@ -198,7 +200,7 @@ impl Root {
         if now.plan.is_some_and(|plan| !plan.mode.uses_device()) {
             self.device = None;
         }
-        let leads = if now.plan.is_some() && now.xray.is_some() { now.network.id } else { None };
+        let leads = if now.plan.is_some() && now.core.is_some() { now.network.id } else { None };
         let led = std::mem::replace(&mut self.leads, leads);
         if let Some(policy) = policy.filter(|_| leads.is_some() && leads != led) {
             end_attempts(&policy);
@@ -240,25 +242,26 @@ impl Root {
     /// What bpf2socks has to do, if it is needed.
     fn task(&self, now: &Situation) -> Option<Task> {
         let plan = now.plan.filter(|plan| plan.mode == Mode::Bpf2socks)?;
-        let xray = now.xray?;
+        let core = now.core?;
         Some(Task {
-            socks: xray.port,
+            socks: core.port,
             users: self.users.clone(),
             only_users: plan.only_apps,
             hotspot: plan.hotspot,
-            ipv6: plan.ipv6 && xray.ipv6 && self.kernel.without_ipv6.is_none(),
+            ipv6: plan.ipv6 && core.ipv6 && self.kernel.without_ipv6.is_none(),
         })
     }
 
     /// The rules that fit the situation.
     fn policy(&self, now: &Situation) -> Option<Policy> {
         let plan = now.plan?;
-        let ipv6 = now.xray.is_some_and(|xray| xray.ipv6) && self.kernel.without_ipv6.is_none();
-        let entrance = match (plan.mode, now.xray) {
-            (Mode::Tproxy, Some(xray)) => Entrance::Tproxy { port: xray.port, ipv6 },
-            (Mode::Redirect, Some(xray)) => Entrance::Redirect { port: xray.port, ipv6 },
-            (Mode::Tun, Some(xray)) if xray.has_device => Entrance::Device { ipv6 },
-            (Mode::Tun2socks, Some(_)) if self.tunnel.is_some() => Entrance::Device { ipv6 },
+        let ipv6 = now.core.is_some_and(|core| core.ipv6) && self.kernel.without_ipv6.is_none();
+        let entrance = match (plan.mode, now.core) {
+            (Mode::Tproxy, Some(core)) => Entrance::Tproxy { port: core.port, ipv6 },
+            (Mode::Redirect, Some(core)) => Entrance::Redirect { port: core.port, ipv6 },
+            (Mode::Tun | Mode::Tun2socks, Some(core)) if core.has_device || self.tunnel.is_some() => {
+                Entrance::Device { ipv6 }
+            }
             (Mode::Bpf2socks, Some(_)) => {
                 self.bridge.as_ref().map_or(Entrance::Closed, |bridge| Entrance::Bridge { port: bridge.port })
             }
@@ -275,7 +278,7 @@ impl Root {
         })
     }
 
-    /// Finds out whether connections really arrive at Xray. Once is enough, but it takes a network.
+    /// Finds out whether connections really arrive at the core. Once is enough, but it takes a network.
     fn test(&mut self, now: &Situation) -> Result<()> {
         let mode = now.plan.map(|plan| plan.mode);
         let Some(policy) = self.policy(now).filter(|_| self.tested != mode) else { return Ok(()) };
@@ -283,7 +286,7 @@ impl Root {
         let user = if policy.only_users { policy.users.first().map(|users| users.0) } else { Some(9999) };
         let Some(user) = user.filter(|_| policy.entrance != Entrance::Closed) else { return Ok(()) };
         let mut works = true;
-        // Bpf2socks asks all DNS servers through a few connections, and in each of them Xray sends what it
+        // Bpf2socks asks all DNS servers through a few connections, and in each of them the core sends what it
         // cannot answer itself to the server that was the first. That must not be the one of the test.
         let udp_port = if policy.uses_bridge() { probe::PORT } else { 53 };
         let test = |(name, test, port): (&str, probe::Test, u16), family| {

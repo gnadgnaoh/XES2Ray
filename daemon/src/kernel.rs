@@ -6,6 +6,7 @@ use std::{fs, io};
 use anyhow::{Context, Result};
 use log::{debug, info, warn};
 
+use crate::core::USER;
 use crate::firewall::{self, Entrance, Policy};
 use crate::netlink::Netlink;
 use crate::network::Network;
@@ -13,7 +14,6 @@ use crate::route::{self, Family, Rule};
 use crate::sys;
 use crate::tether;
 use crate::tun::DEVICE;
-use crate::xray::USER;
 
 pub struct Kernel {
     netlink: Netlink,

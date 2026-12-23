@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 use log::{debug, warn};
 
 use crate::android;
+use crate::core::HIDDEN_ADDRESS;
 use crate::sys::{self, Poll};
-use crate::xray::HIDDEN_ADDRESS;
 
 /// Where Android takes questions from everyone on the phone.
 const ANDROID: &str = "/dev/socket/dnsproxyd";

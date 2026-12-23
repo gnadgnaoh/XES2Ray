@@ -78,6 +78,21 @@ impl App {
         ask().unwrap_or_else(describe)
     }
 
+    /// Wants to open a connection with QUIC, like a browser. This is the hello in appendix A of RFC 9001. Who
+    /// does not want it answers with a packet of the same kind.
+    pub fn says_hello(self, host: &str) -> String {
+        const HELLO: &[u8] = include_bytes!("quic.bin");
+        let ask = || -> io::Result<String> {
+            let mut socket = self.socket(SocketAddr::new(host.parse().unwrap(), 443), Type::DGRAM)?;
+            let mut answer = [0; 1500];
+            socket.write_all(HELLO)?;
+            let count = socket.read(&mut answer)?;
+            let is_no = answer[0] & 0xf0 == 0xc0 && answer[1..5] == [0, 0, 0, 1] && count < 100;
+            Ok(if is_no { crate::REFUSED.into() } else { format!("{:?}", &answer[..count.min(8)]) })
+        };
+        ask().unwrap_or_else(describe)
+    }
+
     /// Tries to reach a host for as long as Android would. Tells why that has ended.
     pub fn waits_for(self, host: &str, port: u16) -> String {
         let to = SocketAddr::new(host.parse().unwrap(), port);
@@ -123,6 +138,22 @@ impl App {
             Ok(if from == to { String::from_utf8_lossy(&answer).trim().to_owned() } else { from.to_string() })
         };
         self.acts(ask).unwrap_or_else(describe)
+    }
+
+    /// Talks SOCKS with someone, and logs in with a wrong password if that is wanted. Returns the last answer.
+    pub fn greets(self, host: &str, port: u16, methods: &[u8]) -> [u8; 2] {
+        let ask = || -> io::Result<[u8; 2]> {
+            let mut socket = self.socket(SocketAddr::new(host.parse().unwrap(), port), Type::STREAM)?;
+            let mut answer = [0; 2];
+            socket.write_all(&[&[5, methods.len() as u8], methods].concat())?;
+            socket.read_exact(&mut answer)?;
+            if answer == [5, 2] {
+                socket.write_all(b"\x01\x07xes2ray\x04nope")?;
+                socket.read_exact(&mut answer)?;
+            }
+            Ok(answer)
+        };
+        ask().unwrap_or_default()
     }
 
     /// Looks where the daemon opens its ports for one that takes connections.
