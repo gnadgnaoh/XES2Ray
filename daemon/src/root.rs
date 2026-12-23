@@ -49,7 +49,7 @@ pub struct Root {
     tested: Option<Mode>,
     /// The network on which Android gets its answers about names through the proxy.
     asks: Option<u32>,
-    /// None if apps find names there, or if nobody has private DNS.
+    /// None once apps find names there, and Android knows that the network works.
     watch: Option<Watch>,
 }
 
@@ -110,9 +110,11 @@ impl Root {
 
     /// Prepares the phone for `plan`. `state` remembers how things were before.
     pub fn prepare(&mut self, plan: &Plan, state: &mut State, log: &mut Log) {
-        if let Some(watch) = &mut self.watch {
+        match &mut self.watch {
             // With another server they may be there at once.
-            watch.hurry();
+            Some(watch) => watch.hurry(),
+            // Everything that Android has learned through the last server may be different with this one.
+            None => self.asks = None,
         }
         self.count_apps(plan);
         kernel::tune(&mut state.settings);
@@ -163,16 +165,21 @@ impl Root {
         let before = std::mem::replace(&mut self.asks, asks);
         let Some(network) = asks.or(before).filter(|_| before != asks) else { return Ok(()) };
         android::forget_names(network);
-        let trouble = self.watch.take().is_some();
-        if !android::has_private_dns() {
-            return Ok(());
-        }
-        if asks.is_some() {
-            let watch = Watch::start()?;
-            self.poll.add(&watch, PRIVATE_DNS)?;
-            self.watch = Some(watch);
-        } else if trouble {
-            private_dns::start_over();
+        match (&mut self.watch, asks) {
+            // It remembers what it has tried.
+            (Some(watch), Some(_)) => watch.follow(),
+            (Some(_), None) => {
+                self.watch = None;
+                if android::has_private_dns() {
+                    private_dns::start_over();
+                }
+            }
+            (None, Some(_)) => {
+                let watch = Watch::start()?;
+                self.poll.add(&watch, PRIVATE_DNS)?;
+                self.watch = Some(watch);
+            }
+            (None, None) => {}
         }
         Ok(())
     }

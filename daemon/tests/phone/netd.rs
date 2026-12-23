@@ -1,7 +1,8 @@
 //! How Android finds names, with private DNS and the settings for it.
 //!
 //! The real one asks the provider only after it has once answered. If it has not, there is a long wait
-//! before the next try, unless private DNS was off in between. Here that wait never ends.
+//! before the next try, which never ends here. It only starts over if private DNS was off, and if it has
+//! looked at the network again in the meantime.
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -15,6 +16,7 @@ use std::{fs, thread};
 use socket2::{Socket, Type};
 
 use crate::app::{ADDRESS, App, describe_address, question_about};
+use crate::daemon::processes;
 use crate::world::{current_network, find, name_of, run};
 use crate::{DIRECT, EXPLICIT, HOST, PROTECTED};
 
@@ -24,22 +26,31 @@ pub const PROGRAMS: &str = "/data/bin";
 /// Where the settings of the phone are.
 const SETTINGS: &str = "/data/settings";
 
-/// Reads and writes them for whoever has the rights of root.
+/// Reads and writes them for whoever has the rights of root, and knows where our app is.
 const CMD: &str = "#!/bin/sh
 file=/data/settings/$4
 case \"$1 $2 $3\" in
     'settings get global') cat $file 2> /dev/null || echo null ;;
     'settings put global') echo $5 > $file.new && mv $file.new $file ;;
     'settings delete global') rm -f $file ;;
+    'package path io.github.gnadgnaoh.xes2ray') echo package:/data/app/base.apk ;;
     *) exit 1 ;;
 esac
 ";
+
+/// The program in our app claims that the networks work.
+const APP_PROCESS: &str = "#!/bin/sh
+[ \"$CLASSPATH $*\" = '/data/app/base.apk / io.github.gnadgnaoh.xes2ray.system.Recheck' ] && echo > /data/claim
+";
+
+const CLAIM: &str = "/data/claim";
 
 const MODE: &str = "private_dns_mode";
 const PROVIDER: &str = "private_dns_specifier";
 const STRICT: &str = "hostname";
 
-/// There is private DNS on the internet under any name, but not under this one.
+/// Providers for private DNS on the internet. The second one never says anything.
+pub const FRIENDLY: &str = "dns.example.org";
 pub const SILENT: &str = "silent.example.org";
 
 pub const DNS_OVER_TLS: u16 = 853;
@@ -60,6 +71,13 @@ pub fn tries() -> usize {
     TRIES.load(Ordering::Relaxed)
 }
 
+/// How often somebody has claimed that the networks work.
+static CLAIMS: AtomicUsize = AtomicUsize::new(0);
+
+pub fn claims() -> usize {
+    CLAIMS.load(Ordering::Relaxed)
+}
+
 pub fn setting(name: &str) -> Option<String> {
     Some(fs::read_to_string(format!("{SETTINGS}/{name}")).ok()?.trim().to_owned())
 }
@@ -72,6 +90,10 @@ pub fn is_strict() -> bool {
 /// The user has chosen this provider, or the automatic mode. Returns once Android knows whether there is
 /// an answer.
 pub fn use_provider(provider: Option<&str>) {
+    // The daemon may have begun to switch private DNS off and on.
+    while !processes(MODE).is_empty() {
+        thread::sleep(Duration::from_millis(5));
+    }
     let put = |name: &str, value: &str| fs::write(format!("{SETTINGS}/{name}"), value).unwrap();
     let _ = fs::remove_file(format!("{SETTINGS}/{MODE}"));
     let _ = fs::remove_file(format!("{SETTINGS}/{PROVIDER}"));
@@ -92,9 +114,11 @@ pub fn serve() {
     for directory in [PROGRAMS, SETTINGS, "/dev/socket"] {
         fs::create_dir_all(directory).unwrap();
     }
-    let cmd = format!("{PROGRAMS}/cmd");
-    fs::write(&cmd, CMD).unwrap();
-    fs::set_permissions(&cmd, fs::Permissions::from_mode(0o755)).unwrap();
+    for (name, script) in [("cmd", CMD), ("app_process", APP_PROCESS)] {
+        let program = format!("{PROGRAMS}/{name}");
+        fs::write(&program, script).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     run("mount -t tmpfs phone /dev/socket");
     let door = UnixListener::bind("/dev/socket/dnsproxyd").unwrap();
     thread::spawn(move || {
@@ -102,20 +126,33 @@ pub fn serve() {
             thread::spawn(|| answer(client));
         }
     });
-    thread::spawn(|| {
-        loop {
-            let provider = setting(PROVIDER).filter(|_| is_strict());
-            let known = *VALIDATED.lock().unwrap();
-            if provider.is_some() != known.is_some() {
-                let answers = provider.map(|provider| {
-                    TRIES.fetch_add(1, Ordering::Relaxed);
-                    call(&provider).is_ok()
-                });
-                *VALIDATED.lock().unwrap() = answers;
-            }
-            thread::sleep(Duration::from_millis(5));
+    thread::spawn(look_at_networks);
+}
+
+fn look_at_networks() {
+    // The provider that did not answer, until the network gets another look.
+    let mut given_up = None;
+    loop {
+        if fs::remove_file(CLAIM).is_ok() {
+            CLAIMS.fetch_add(1, Ordering::Relaxed);
+            given_up = None;
         }
-    });
+        let provider = setting(PROVIDER).filter(|_| is_strict());
+        let known = *VALIDATED.lock().unwrap();
+        if provider.is_some() != known.is_some() {
+            let answers = provider.map(|provider| {
+                if given_up.as_ref() == Some(&provider) {
+                    return false;
+                }
+                TRIES.fetch_add(1, Ordering::Relaxed);
+                let answers = call(&provider).is_ok();
+                given_up = (!answers).then_some(provider);
+                answers
+            });
+            *VALIDATED.lock().unwrap() = answers;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// Netd itself asks on behalf of apps. Its sockets belong to a network.

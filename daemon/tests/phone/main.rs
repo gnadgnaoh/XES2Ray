@@ -282,7 +282,6 @@ fn dns_in_vpn() -> Vec<Check> {
 /// The user has chosen a provider that only the proxy gets through to. The proxy itself does not know the
 /// address of its server.
 fn private_dns(daemon: &mut Daemon) -> Vec<Check> {
-    const PROVIDER: &str = "dns.example.org";
     let name = || netd::finds(&fresh_name());
     let stop = |daemon: &mut Daemon| daemon.call("stop", Value::Null).unwrap();
     let silent = |daemon: &mut Daemon| daemon.status()["silentProvider"].as_str().map(String::from);
@@ -302,7 +301,7 @@ fn private_dns(daemon: &mut Daemon) -> Vec<Check> {
     ];
 
     stop(daemon);
-    netd::use_provider(Some(PROVIDER));
+    netd::use_provider(Some(netd::FRIENDLY));
     checks.push(arrives("without the proxy there are no names", name(), "nothing"));
     let result = daemon.start(plan("named"));
     let began = Instant::now();
@@ -322,10 +321,14 @@ fn private_dns(daemon: &mut Daemon) -> Vec<Check> {
 
     stop(daemon);
     netd::use_provider(Some(netd::SILENT));
+    let tries = netd::tries();
     daemon.start(plan("named")).unwrap();
     let heard = eventually(|| silent(daemon).as_deref() == Some(netd::SILENT));
-    let tries = netd::tries();
-    checks.extend([expect("the app hears about a provider that does not answer", heard), all_go(BROWSER, A)]);
+    checks.extend([
+        expect("the app hears about a provider that does not answer", heard),
+        expect("nobody has disturbed Android because of that", netd::tries() == tries),
+        all_go(BROWSER, A),
+    ]);
     stop(daemon);
     checks.extend([
         expect("then Android starts over without the proxy", eventually(|| netd::tries() > tries)),
@@ -333,7 +336,7 @@ fn private_dns(daemon: &mut Daemon) -> Vec<Check> {
         expect("there is no trouble while it is off", silent(daemon).is_none()),
     ]);
 
-    netd::use_provider(Some(netd::SILENT));
+    netd::use_provider(Some(netd::FRIENDLY));
     daemon.start(plan("named")).unwrap();
     let between = eventually(|| !netd::is_strict());
     run(&format!("kill -9 {}", processes(worker())[0]));
@@ -344,13 +347,17 @@ fn private_dns(daemon: &mut Daemon) -> Vec<Check> {
     netd::use_provider(None);
     let _ = daemon.process.wait();
     *daemon = Daemon::connect();
-    checks.extend([expect("back again", daemon.start(plan(A)).is_ok()), all_go(BROWSER, A)]);
+    let claims = netd::claims();
+    checks.extend([
+        expect("back again", daemon.start(plan(A)).is_ok()),
+        all_go(BROWSER, A),
+        expect("Android looks at the network again without private DNS, too", eventually(|| netd::claims() > claims)),
+    ]);
     checks
 }
 
 /// Only Android itself could switch private DNS off and on, but the app knows how things are.
 fn private_dns_in_vpn(daemon: &mut Daemon) -> Vec<Check> {
-    const PROVIDER: &str = "dns.example.org";
     let mobile = |daemon: &mut Daemon, dns: &[&str], silent| {
         daemon.hears_from_android("rmnet0", dns, silent);
         daemon.status()["silentProvider"].as_str().map(String::from)
@@ -364,11 +371,11 @@ fn private_dns_in_vpn(daemon: &mut Daemon) -> Vec<Check> {
     ];
     let result = daemon.start(plan("named"));
     let (before, vpn) = (processes("libxray.so"), vpn::device());
-    let heard = mobile(daemon, &[NEIGHBOUR, HOST], Some(PROVIDER));
+    let heard = mobile(daemon, &[NEIGHBOUR, HOST], Some(netd::SILENT));
     checks.extend([
         expect(format!("the server is found by its name: {result:?}"), result.is_ok()),
         all_go(BROWSER, A),
-        expect("the provider does not answer", heard.as_deref() == Some(PROVIDER)),
+        expect("the provider does not answer", heard.as_deref() == Some(netd::SILENT)),
         expect("that does not disturb anybody", processes("libxray.so") == before && vpn::device() == vpn),
     ]);
     let result = daemon.start(plan(B));
@@ -539,7 +546,8 @@ fn another_server(daemon: &mut Daemon) -> Vec<Check> {
 fn server_is_dead(daemon: &mut Daemon) -> Vec<Check> {
     let dns = if in_vpn() { vpn::DNS } else { "10.0.0.1" };
     let name = || BROWSER.looks_up(&fresh_name(), ADDRESS, dns);
-    let mut checks = vec![arrives("a name", name(), A)];
+    // The last answers may still come through the other one.
+    let mut checks = vec![expect("names are found", eventually(|| name() == A))];
     freeze_server(true);
     checks.push(arrives("nobody answers", BROWSER.asks(HOST, 80, Type::STREAM), LOST));
     let result = daemon.start(plan(B));

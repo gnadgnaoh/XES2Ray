@@ -124,13 +124,13 @@ impl App {
 
 /// What a DNS server gets.
 pub fn question_about(name: &str, kind: u16) -> Vec<u8> {
-    let mut question = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00".to_vec();
-    for part in name.split('.') {
-        question.push(part.len() as u8);
-        question.extend(part.as_bytes());
-    }
-    question.extend([0, 0, kind as u8, 0, 1]);
-    question
+    const HEAD: &[u8] = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00";
+    [HEAD, &encoded(name), &[0, kind as u8, 0, 1]].concat()
+}
+
+/// The way names are in questions.
+pub fn encoded(name: &str) -> Vec<u8> {
+    name.split('.').flat_map(|part| [&[part.len() as u8], part.as_bytes()].concat()).chain([0]).collect()
 }
 
 /// The one who has asked for it, if the address tells.

@@ -59,16 +59,18 @@ pub fn ask(name: &str, kind: Kind, source: Source) -> io::Result<UnixStream> {
     Ok(android)
 }
 
-/// Whether Android finds an address before `end`.
-pub fn is_found(android: UnixStream, end: Instant) -> bool {
+/// The addresses that Android finds before `end`.
+pub fn found(android: &UnixStream, end: Instant) -> Vec<IpAddr> {
     let (mut heard, mut chunk) = (Vec::new(), [0; 1024]);
     loop {
-        if let Some(answer) = understand(&heard) {
-            return matches!(answer, Answer::Addresses(found) if !found.is_empty());
+        match understand(&heard) {
+            Some(Answer::Addresses(found)) => return found,
+            Some(Answer::Nothing) => return Vec::new(),
+            None => {}
         }
-        match sys::read_until(&android, &mut chunk, end) {
+        match sys::read_until(android, &mut chunk, end) {
             Ok(count) if count > 0 => heard.extend_from_slice(&chunk[..count]),
-            _ => return false,
+            _ => return Vec::new(),
         }
     }
 }

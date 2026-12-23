@@ -29,7 +29,7 @@ const OUR_MARKS: u32 = TO_PROXY | REFUSED;
 
 /// Android sets this for system services and VPN apps, whose traffic must not go through a VPN, and
 /// for its own DNS queries.
-const PROTECTED: u32 = 1 << 17;
+pub const PROTECTED: u32 = 1 << 17;
 
 /// The bits of a connection's mark that hold the verdict. Android keeps its data below them.
 const VERDICT: u32 = 0xf << 20;

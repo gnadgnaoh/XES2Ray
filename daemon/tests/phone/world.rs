@@ -15,13 +15,14 @@ use std::{io, thread};
 use serde_json::{Value, json};
 use socket2::{Domain, Socket, Type};
 
+use crate::app::encoded;
 use crate::daemon::xray;
 use crate::netd::{self, DNS_OVER_TLS};
 use crate::{A, B, DIRECT, EXPLICIT, HOST, HOST6, MOBILE, PACKAGES, WIFI};
 
 /// Where the plans expect the proxy server. One of them only knows its name.
 pub const SERVER: &str = "10.77.0.1";
-const SERVER_NAME: &[u8] = b"\x06server\x03lab\x08internal\0";
+const SERVER_NAME: &str = "server.lab.internal";
 pub const ID: &str = "00000000-0000-4000-8000-000000000001";
 
 /// A proxy server. Its connections to the internet come from addresses that end with `exit`.
@@ -240,8 +241,9 @@ pub fn find(question: &[u8], from: IpAddr) -> Vec<u8> {
     let mut answer = question[..end].to_vec();
     answer[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
     answer.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
-    if question[12..].starts_with(SERVER_NAME) {
-        answer.extend(SERVER.parse::<Ipv4Addr>().unwrap().octets());
+    let known = [(SERVER_NAME, SERVER), (netd::FRIENDLY, HOST), (netd::SILENT, HOST)];
+    if let Some((_, place)) = known.iter().find(|(name, _)| question[12..].starts_with(&encoded(name))) {
+        answer.extend(place.parse::<Ipv4Addr>().unwrap().octets());
         return answer;
     }
     answer.extend(NAMES);
