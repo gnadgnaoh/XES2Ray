@@ -32,7 +32,6 @@ WEB = 18080
 
 HIDDEN, ADDRESS = "hidden.alt", "203.0.113.80"
 GREETING = "you came through the proxy"
-LINK = f"vless://{USER}@{SERVER}:{PORT}?type=ws&path=%2Fway&encryption=none&security=none#Test%20server"
 
 PACKAGE, XRAY, RESULTS = (pathlib.Path(argument).resolve() for argument in sys.argv[1:4])
 ADB = pathlib.Path(os.environ["ANDROID_HOME"], "platform-tools", "adb")
@@ -188,7 +187,17 @@ class Packets(socketserver.BaseRequestHandler):
         self.request[1].sendto(GREETING.encode(), self.client_address)
 
 
-def serve():
+def new_certificate():
+    """Returns it as Xray wants it, along with its fingerprint."""
+    certificate = json.loads(subprocess.run([XRAY, "tls", "cert", "--domain=proxy.alt", "--json"], stdout=subprocess.PIPE, check=True).stdout)
+    with tempfile.NamedTemporaryFile("w", suffix=".pem") as file:
+        file.write("\n".join(certificate["certificate"]))
+        file.flush()
+        shown = subprocess.run([XRAY, "tls", "hash", "--cert", file.name], stdout=subprocess.PIPE, check=True, text=True).stdout
+    return certificate, re.search(r"[0-9a-f]{64}", shown).group()
+
+
+def serve(certificate):
     """Starts the proxy server and what is behind it."""
     for server in (http.server.ThreadingHTTPServer(("127.0.0.1", WEB), Web), socketserver.ThreadingUDPServer(("127.0.0.1", WEB), Packets)):
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -198,7 +207,10 @@ def serve():
         "inbounds": [{
             "port": PORT, "protocol": "vless",
             "settings": {"clients": [{"id": USER}], "decryption": "none"},
-            "streamSettings": {"network": "ws", "wsSettings": {"path": "/way"}},
+            "streamSettings": {
+                "network": "xhttp", "xhttpSettings": {"path": "/way"},
+                "security": "tls", "tlsSettings": {"certificates": [certificate]},
+            },
         }],
         "outbounds": [
             {"tag": "free", "protocol": "freedom"},
@@ -231,14 +243,14 @@ def step(name, good, details=lambda: ""):
     return good
 
 
-def everything():
+def everything(link):
     before = traces()
     step("without the proxy the hidden host cannot be reached", GREETING not in fetch("tcp", HIDDEN))
 
     print(adb("install", "-g" if API < 33 else "-r", str(PACKAGE), limit=180).strip())
     user = int(re.search(r"(?:userId|appId)=(\d+)", shell(f"dumpsys package {APP}")).group(1))
     allow(user, False)
-    shell(f"am start -W -a android.intent.action.VIEW -d '{LINK}' {APP}/.MainActivity")
+    shell(f"am start -W -a android.intent.action.VIEW -d '{link}' {APP}/.MainActivity")
     step("the link becomes a server", find("Test server") is not None)
     picture("server")
 
@@ -329,10 +341,14 @@ def main():
     print(f"Android with API {API} on Linux {'.'.join(map(str, KERNEL))}")
     for animation in ("window_animation_scale", "transition_animation_scale", "animator_duration_scale"):
         shell(f"settings put global {animation} 0")
-    server = serve()
+    certificate, fingerprint = new_certificate()
+    server = serve(certificate)
     prepare_fetch()
     try:
-        everything()
+        everything(
+            f"vless://{USER}@{SERVER}:{PORT}?encryption=none&type=xhttp&path=%2Fway"
+            f"&security=tls&sni=proxy.alt&alpn=h2&pcs={fingerprint}#Test%20server",
+        )
     except Exception as error:
         step(f"the test stopped: {error}", False, situation)
     finally:
