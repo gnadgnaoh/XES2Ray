@@ -81,6 +81,7 @@ data class ProxyState(
 class Proxy(
     private val store: Store,
     private val scope: CoroutineScope,
+    private val fit: (Plan) -> Plan = { it },
     /** How long nothing has to change before the daemon hears about it, in milliseconds. */
     private val calm: Long = 700,
     /** How long to keep the conversation when nobody looks any more. */
@@ -145,7 +146,7 @@ class Proxy(
         current.update { it.copy(wanted = on, problem = null) }
         turns.withLock {
             attempt {
-                follow(if (on) Plan.of(store.loaded()) else null)
+                follow(if (on) Plan.of(store.loaded())?.let(fit) else null)
                 // The answer comes before the news.
                 withTimeoutOrNull(calm) { state.first { it.isOn == on } }
             }

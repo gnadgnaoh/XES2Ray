@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.os.Build
 import android.provider.Settings
+import io.github.gnadgnaoh.xes2ray.core.daemon.Plan
 import java.net.InetAddress
 
 /**
@@ -36,3 +37,10 @@ fun Context.resolvers(properties: LinkProperties): List<String> {
 /** What this app uses now, which is never our own VPN. */
 val Context.network: LinkProperties?
     get() = getSystemService(ConnectivityManager::class.java).run { getLinkProperties(activeNetwork) }
+
+/** Whoever has chosen a provider wants the addresses to come from there. */
+fun Context.fit(plan: Plan): Plan {
+    val provider = network?.let(::provider) ?: return plan
+    note("names are up to $provider")
+    return plan.withPrivateDns()
+}

@@ -282,14 +282,14 @@ class ScreensTest {
     }
 
     @Test
-    fun `dns with a provider`() {
+    fun `no dns with a provider`() {
         val network = LinkProperties()
         ReflectionHelpers.callInstanceMethod<Unit>(network, "setPrivateDnsServerName", ClassParameter.from(String::class.java, "dns.example.com"))
         phone.getSystemService(ConnectivityManager::class.java).run { shadowOf(this).setLinkProperties(activeNetwork, network) }
         show()
-        open("Cài đặt", "DNS")
-        picture("dns-provider")
-        compose.onNodeWithText("dns.example.com", substring = true).assertExists()
+        open("Cài đặt")
+        compose.onNodeWithText("Quy tắc").assertExists()
+        compose.onNodeWithText("DNS").assertDoesNotExist()
     }
 
     @Test

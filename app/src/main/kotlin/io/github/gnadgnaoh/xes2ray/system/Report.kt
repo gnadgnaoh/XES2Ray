@@ -55,7 +55,7 @@ private fun App.about(library: Library, state: ProxyState): List<String> {
         add("${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE}), Android ${Build.VERSION.RELEASE} (${Build.VERSION.SDK_INT}), ${Build.VERSION.SECURITY_PATCH}, ${Build.SUPPORTED_ABIS.joinToString()}")
         add("$state")
         add("rooted: ${library.rooted}, on: ${library.on}, ${library.settings}")
-        add("${library.servers.size} servers, the config is ${Plan.of(library)?.config?.withoutSecrets()}")
+        add("${library.servers.size} servers, the config is ${Plan.of(library)?.let(::fit)?.config?.withoutSecrets()}")
         add("saves power: ${power.isPowerSaveMode}, may drain the battery: ${power.isIgnoringBatteryOptimizations(packageName)}")
         if (Build.VERSION.SDK_INT >= 28) add("restricted in the background: ${activities.isBackgroundRestricted}")
         add("The network is ${networks.activeNetwork}. All of them:")
@@ -65,7 +65,8 @@ private fun App.about(library: Library, state: ProxyState): List<String> {
             add("Why the app has ended:")
             for (end in activities.getHistoricalProcessExitReasons(null, 0, 30)) add("$end")
         }
-        add("")
+        add("What the app has done:")
+        add(notes())
     }
 }
 

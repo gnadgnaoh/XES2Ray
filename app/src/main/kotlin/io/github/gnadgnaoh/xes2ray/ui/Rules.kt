@@ -9,10 +9,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.gnadgnaoh.xes2ray.Model
@@ -28,8 +26,6 @@ import io.github.gnadgnaoh.xes2ray.core.schema.Here
 import io.github.gnadgnaoh.xes2ray.core.schema.dnsFields
 import io.github.gnadgnaoh.xes2ray.core.schema.ruleFields
 import io.github.gnadgnaoh.xes2ray.data.News
-import io.github.gnadgnaoh.xes2ray.system.network
-import io.github.gnadgnaoh.xes2ray.system.provider
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
@@ -117,15 +113,7 @@ fun EditRule(model: Model, library: Library, index: Int?, back: () -> Unit) {
 @Composable
 fun EditDns(model: Model, library: Library, back: () -> Unit) {
     val draft = rememberDraft { AppJson.encodeToJsonElement(library.settings.dns).jsonObject }
-    val context = LocalContext.current
-    val provider = remember { context.network?.let(context::provider) }
-    val note = provider?.let {
-        t(
-            "Private DNS is on in Android. Apps therefore ask $it for names, also through the proxy. These settings are for the few that do not.",
-            "Android đang bật DNS riêng tư, nên các app hỏi tên miền ở $it, vẫn qua proxy. Phần dưới đây chỉ dùng cho số ít app không theo cách đó.",
-        )
-    }
-    Form(model, "DNS", draft, dnsFields, back, note) {
+    Form(model, "DNS", draft, dnsFields, back) {
         model.set { copy(dns = AppJson.decodeFromJsonElement<Dns>(it)) }
         true
     }
@@ -139,7 +127,6 @@ private fun Form(
     draft: Draft<JsonObject>,
     fields: List<Field>,
     back: () -> Unit,
-    note: String? = null,
     save: (JsonObject) -> Boolean,
 ) = EditPage(
     title, draft.isChanged, back,
@@ -147,6 +134,5 @@ private fun Form(
         if (draft.bad.isNotEmpty()) model.tell(News(Text("Some boxes are not filled in correctly", "Còn ô chưa điền đúng"))) else if (save(draft.now)) back()
     },
 ) {
-    if (note != null) Note(note)
     FieldViews(draft, fields, Here(draft.now, draft.now), "") { field, value -> draft.now = draft.now.with(field, value) }
 }

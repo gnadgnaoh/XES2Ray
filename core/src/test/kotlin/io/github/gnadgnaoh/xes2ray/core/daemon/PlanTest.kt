@@ -10,7 +10,11 @@ import io.github.gnadgnaoh.xes2ray.core.model.Mode
 import io.github.gnadgnaoh.xes2ray.core.model.Server
 import io.github.gnadgnaoh.xes2ray.core.model.Settings
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -59,5 +63,18 @@ class PlanTest {
         assertFalse(ipv6(Auto.Auto, null))
         assertTrue(ipv6(Auto.On, false))
         assertFalse(ipv6(Auto.Off, true))
+    }
+
+    @Test
+    fun `with private DNS the app decides on the address`() {
+        for (mode in Mode.entries) {
+            val plan = Plan.of(Settings(mode = mode), servers[0], servers, null)
+            val changed = plan.withPrivateDns()
+            assertNull(Xray.complaint(changed.config))
+            assertEquals(plan.id, changed.id)
+            fun sniffing(plan: Plan) = plan.config.getValue("inbounds").jsonArray.mapNotNull { it.jsonObject["sniffing"]?.jsonObject }
+            assertTrue(sniffing(plan).run { isNotEmpty() && none { "routeOnly" in it } })
+            assertTrue(sniffing(changed).all { it["routeOnly"] == JsonPrimitive(true) })
+        }
     }
 }

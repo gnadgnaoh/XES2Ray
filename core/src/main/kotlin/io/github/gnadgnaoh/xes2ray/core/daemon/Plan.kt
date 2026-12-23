@@ -11,7 +11,11 @@ import io.github.gnadgnaoh.xes2ray.core.model.Settings
 import io.github.gnadgnaoh.xes2ray.core.model.WhenDown
 import java.security.MessageDigest
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 
 /** What xes2rayd is asked to do. */
 @Serializable
@@ -35,6 +39,19 @@ data class Plan(
     val strict: Boolean,
     val autostart: Boolean,
 ) {
+    /**
+     * The same for a phone with private DNS. Connections go to the very address that its provider, or that of
+     * the browser, has given to the app. Otherwise the server looks up each name again, as the phone may still
+     * remember wrong answers of the network.
+     */
+    fun withPrivateDns(): Plan {
+        val inbounds = config.getValue("inbounds").jsonArray.map { it.jsonObject }.map { inbound ->
+            val sniffing = inbound["sniffing"]?.jsonObject ?: return@map inbound
+            JsonObject(inbound + ("sniffing" to JsonObject(sniffing + ("routeOnly" to JsonPrimitive(true)))))
+        }
+        return copy(config = JsonObject(config + ("inbounds" to JsonArray(inbounds))))
+    }
+
     companion object {
         /** What the user has chosen, or null without a server. */
         fun of(library: Library): Plan? = library.server?.let { of(library.settings, it, library.servers, library.checks[it.id]?.ipv6) }

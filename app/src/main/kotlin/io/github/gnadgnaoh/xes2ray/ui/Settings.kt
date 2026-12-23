@@ -9,6 +9,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
@@ -22,6 +23,8 @@ import io.github.gnadgnaoh.xes2ray.core.model.Mode
 import io.github.gnadgnaoh.xes2ray.core.model.Networks
 import io.github.gnadgnaoh.xes2ray.core.model.Settings
 import io.github.gnadgnaoh.xes2ray.core.model.WhenDown
+import io.github.gnadgnaoh.xes2ray.system.network
+import io.github.gnadgnaoh.xes2ray.system.provider
 
 /** Changes the settings of the user. */
 fun Model.set(change: Settings.() -> Settings) = store.change { it.copy(settings = it.settings.change()) }
@@ -30,6 +33,8 @@ fun Model.set(change: Settings.() -> Settings) = store.change { it.copy(settings
 fun SettingsPage(model: Model, library: Library, go: (Place) -> Unit) {
     val settings = library.settings
     val withVpn = rememberVpnPermission(model)
+    val context = LocalContext.current
+    val provider = remember { context.network?.let(context::provider) }
     val scroll = TopAppBarDefaults.pinnedScrollBehavior()
     Scaffold(
         Modifier.nestedScroll(scroll.nestedScrollConnection),
@@ -61,7 +66,8 @@ fun SettingsPage(model: Model, library: Library, go: (Place) -> Unit) {
             }
             Group(t("Traffic", "Lưu lượng")) {
                 Entry(t("Rules", "Quy tắc"), rulesText(settings), R.drawable.ic_rules) { go(Place.Rules) }
-                Entry("DNS", settings.dns.remote.ifEmpty { XrayConfig.USUAL_DNS }.joinToString { it.removePrefix("tcp://") }, R.drawable.ic_web) { go(Place.Dns) }
+                // With private DNS apps ask its provider for names, not the servers in here.
+                if (provider == null) Entry("DNS", settings.dns.remote.ifEmpty { XrayConfig.USUAL_DNS }.joinToString { it.removePrefix("tcp://") }, R.drawable.ic_web) { go(Place.Dns) }
                 ChoiceEntry(
                     t("QUIC in apps", "QUIC trong app"), R.drawable.ic_bolt,
                     listOf(

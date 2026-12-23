@@ -2,6 +2,7 @@ package io.github.gnadgnaoh.xes2ray
 
 import io.github.gnadgnaoh.xes2ray.core.Text
 import io.github.gnadgnaoh.xes2ray.core.check.XrayProgram
+import io.github.gnadgnaoh.xes2ray.core.daemon.Plan
 import io.github.gnadgnaoh.xes2ray.core.link.readServers
 import io.github.gnadgnaoh.xes2ray.core.link.webAddress
 import io.github.gnadgnaoh.xes2ray.core.model.Library
@@ -28,13 +29,15 @@ class Model(
     val scope: CoroutineScope,
     /** Whom to ask for names without the proxy. If there is nobody, that is Android. */
     resolvers: () -> List<String> = { emptyList() },
+    /** Fits a plan to this phone. */
+    fit: (Plan) -> Plan = { it },
     /** Calls the daemon of a VPN. If there is none, it is started or this returns null. */
     private val vpn: (start: Boolean) -> Partner?,
     /** Runs xes2rayd as root with this argument. */
     val daemon: (String) -> Partner,
 ) {
     val store = Store(files, scope)
-    val proxy = Proxy(store, scope) { mode, start -> if (mode.needsRoot) daemon("ctl") else vpn(start) }
+    val proxy = Proxy(store, scope, fit) { mode, start -> if (mode.needsRoot) daemon("ctl") else vpn(start) }
     val checks = Checks(store, scope, xray, cache, resolvers)
     val subscriptions = Subscriptions(store, scope, "XES2Ray/${BuildConfig.VERSION_NAME}", ::tell)
 

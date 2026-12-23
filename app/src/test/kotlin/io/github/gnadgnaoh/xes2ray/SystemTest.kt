@@ -17,6 +17,7 @@ import io.github.gnadgnaoh.xes2ray.proxy.Partner
 import io.github.gnadgnaoh.xes2ray.proxy.ProxyState
 import io.github.gnadgnaoh.xes2ray.system.StartReceiver
 import io.github.gnadgnaoh.xes2ray.system.ToggleTile
+import io.github.gnadgnaoh.xes2ray.system.note
 import io.github.gnadgnaoh.xes2ray.system.writeReport
 import io.github.gnadgnaoh.xes2ray.vpn.ProxyVpn
 import java.io.ByteArrayInputStream
@@ -87,9 +88,10 @@ class SystemTest {
         val library = Library(listOf(server), "a", rooted = true)
         fun report(library: Library) = app.writeReport(library, ProxyState(problem = "something")).readText()
 
+        note("the tile was touched")
         app.secrets = "the rules of the firewall"
         val text = report(library)
-        for (part in listOf(BuildConfig.VERSION_NAME, "problem=something", "mode=Tproxy", "a.example.com", "the rules of the firewall")) assertTrue(part, part in text)
+        for (part in listOf(BuildConfig.VERSION_NAME, "problem=something", "mode=Tproxy", "a.example.com", "the tile was touched", "the rules of the firewall")) assertTrue(part, part in text)
         assertFalse("00000000-0000-4000-8000-000000000001" in text)
 
         // Without root there is still something to tell.
