@@ -4,7 +4,6 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.net.VpnService
-import android.util.Log
 import io.github.gnadgnaoh.xes2ray.Model
 import io.github.gnadgnaoh.xes2ray.model
 import io.github.gnadgnaoh.xes2ray.vpn.ProxyVpn
@@ -21,6 +20,7 @@ class StartReceiver : BroadcastReceiver() {
         model.scope.launch {
             val library = model.store.loaded()
             val goesOn = library.on && (library.settings.autostart || intent.action != Intent.ACTION_BOOT_COMPLETED)
+            note("${intent.action}: was on: ${library.on}, goes on: $goesOn")
             when {
                 // The user may have taken back the permission.
                 !library.settings.mode.needsRoot && goesOn && VpnService.prepare(context) == null -> {
@@ -41,7 +41,7 @@ class StartReceiver : BroadcastReceiver() {
         try {
             model.daemon("boot").use { it.lastWords }
         } catch (e: IOException) {
-            Log.w("XES2Ray", "no root", e)
+            note("no root", e)
         }
     }
 }

@@ -95,7 +95,7 @@ fun AddMenu(model: Model, go: (Place) -> Unit) {
     val photo by remember {
         lazy {
             val directory = File(context.cacheDir, "photos").apply { mkdirs() }
-            FileProvider.getUriForFile(context, "${context.packageName}.files", File(directory, "code.jpg"))
+            addressOf(context, File(directory, "code.jpg"))
         }
     }
     val camera = rememberLauncherForActivityResult(TakePicture()) { if (it) read(photo) }
@@ -213,7 +213,18 @@ private fun secret(text: String): ClipEntry {
 }
 
 /** Hands [text] to an app that the user picks. */
-fun send(context: Context, text: String) {
-    val intent = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
-    context.startActivity(Intent.createChooser(intent, null))
+fun send(context: Context, text: String) = send(context) { putExtra(Intent.EXTRA_TEXT, text) }
+
+/** The same with a [file] that is in one of our shared directories. */
+fun send(context: Context, file: File) = send(context) {
+    val address = addressOf(context, file)
+    // Android only shows what it is if it is in here, too.
+    clipData = ClipData.newRawUri(file.name, address)
+    putExtra(Intent.EXTRA_STREAM, address).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
 }
+
+private fun send(context: Context, fill: Intent.() -> Unit) =
+    context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").apply(fill), null))
+
+/** By which other apps can use one of our files. */
+private fun addressOf(context: Context, file: File) = FileProvider.getUriForFile(context, "${context.packageName}.files", file)

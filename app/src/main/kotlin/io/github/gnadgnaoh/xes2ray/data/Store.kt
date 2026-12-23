@@ -1,8 +1,8 @@
 package io.github.gnadgnaoh.xes2ray.data
 
-import android.util.Log
 import io.github.gnadgnaoh.xes2ray.core.AppJson
 import io.github.gnadgnaoh.xes2ray.core.model.Library
+import io.github.gnadgnaoh.xes2ray.system.note
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.FileOutputStream
@@ -33,7 +33,7 @@ fun readLibrary(files: File): Library {
         Library()
     } catch (e: SerializationException) {
         // Nobody knows how that can happen, but the servers may still be in there.
-        Log.e("XES2Ray", "cannot read ${file.name}", e)
+        note("cannot read ${file.name}", e)
         file.copyTo(File(file.path + ".broken"), overwrite = true)
         Library()
     }
@@ -71,7 +71,7 @@ class Store(files: File, scope: CoroutineScope, private val disk: CoroutineDispa
             if (!next.renameTo(file)) throw IOException("cannot rename it")
         } catch (e: IOException) {
             // The disk is full. The next change tries again.
-            Log.e("XES2Ray", "cannot write ${file.name}", e)
+            note("cannot write ${file.name}", e)
         }
     }
 }

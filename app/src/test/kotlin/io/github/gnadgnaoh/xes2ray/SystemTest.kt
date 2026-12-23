@@ -14,11 +14,18 @@ import io.github.gnadgnaoh.xes2ray.core.model.Settings
 import io.github.gnadgnaoh.xes2ray.core.model.WhenDown
 import io.github.gnadgnaoh.xes2ray.proxy.FakeDaemon
 import io.github.gnadgnaoh.xes2ray.proxy.Partner
+import io.github.gnadgnaoh.xes2ray.proxy.ProxyState
 import io.github.gnadgnaoh.xes2ray.system.StartReceiver
 import io.github.gnadgnaoh.xes2ray.system.ToggleTile
+import io.github.gnadgnaoh.xes2ray.system.writeReport
 import io.github.gnadgnaoh.xes2ray.vpn.ProxyVpn
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
 import java.lang.reflect.Proxy
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -36,12 +43,22 @@ class TestApp : App() {
     val daemonForVpn = FakeDaemon()
     val arguments = mutableListOf<String>()
 
+    /** What xes2rayd can tell as root, if there is any. */
+    var secrets: String? = null
+
     override fun daemon(argument: String): Partner {
         synchronized(arguments) { arguments += argument }
         return daemon.call()
     }
 
     override fun vpn(start: Boolean) = daemonForVpn.find(start)
+
+    override fun report(root: Boolean) = object : Partner {
+        override val input = ByteArrayInputStream((if (root) secrets ?: throw IOException("no root") else "what everyone may know").encodeToByteArray())
+        override val output = ByteArrayOutputStream()
+        override val lastWords = ""
+        override fun close() = Unit
+    }
 }
 
 /** What Android starts without the user opening the app. */
@@ -63,6 +80,23 @@ class SystemTest {
     private fun change(change: (Library) -> Library) {
         until("the library is there") { app.model.store.library.value != null }
         app.model.store.change(change)
+    }
+
+    @Test
+    fun `a report has everything but what lets others use the server`() {
+        val library = Library(listOf(server), "a", rooted = true)
+        fun report(library: Library) = app.writeReport(library, ProxyState(problem = "something")).readText()
+
+        app.secrets = "the rules of the firewall"
+        val text = report(library)
+        for (part in listOf(BuildConfig.VERSION_NAME, "problem=something", "mode=Tproxy", "a.example.com", "the rules of the firewall")) assertTrue(part, part in text)
+        assertFalse("00000000-0000-4000-8000-000000000001" in text)
+
+        // Without root there is still something to tell.
+        app.secrets = null
+        assertTrue(report(library).run { "no root" in this && "what everyone may know" in this })
+        assertFalse("no root" in report(library.copy(rooted = false)))
+        assertEquals(1, File(app.cacheDir, "reports").list()!!.size)
     }
 
     @Test

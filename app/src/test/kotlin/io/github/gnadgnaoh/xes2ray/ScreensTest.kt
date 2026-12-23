@@ -31,6 +31,7 @@ import io.github.gnadgnaoh.xes2ray.core.daemon.Status
 import io.github.gnadgnaoh.xes2ray.core.daemon.Traffic
 import io.github.gnadgnaoh.xes2ray.core.link.VlessLink
 import io.github.gnadgnaoh.xes2ray.core.model.Library
+import io.github.gnadgnaoh.xes2ray.core.model.LogLevel
 import io.github.gnadgnaoh.xes2ray.core.model.Mode
 import io.github.gnadgnaoh.xes2ray.core.model.Route
 import io.github.gnadgnaoh.xes2ray.core.model.Rule
@@ -47,6 +48,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -294,16 +296,29 @@ class ScreensTest {
     fun log() {
         daemon.example = Status(Status.State.On, device = "wlan0", kind = Status.Kind.Wifi)
         daemon.log = """
-            2026/12/22 14:01:02.123456 [Info] daemon: xes2rayd 0.1.0 with TPROXY on wlan0
+            2026/12/22 14:01:02.123456 [Info] daemon/engine: the network is now wlan0
             2026/12/22 14:01:02.223456 [Warning] core: Xray 26.12.22 started
+            2026/12/22 14:03:39.000001 from 10.0.0.2:41000 accepted tcp:www.example.org:443 [tproxy -> proxy]
             2026/12/22 14:03:40.000001 [Error] transport/internet: failed to dial to a.example.com:443 > connection refused
         """.trimIndent() + "\n"
         show { it.withServers() }
         compose.runOnUiThread { model.proxy.enter(); model.proxy.switch(true) }
         until { model.proxy.state.value.isOn }
         compose.onNodeWithContentDescription("Nhật ký").performClick()
-        until { compose.onAllNodesWithText("refused", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        fun has(text: String) = compose.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty()
+        until { has("refused") }
+        assertTrue(has("www.example.org") && has("Mức ghi: Tất cả"))
         picture("log")
+
+        compose.onNodeWithText("Chỉ lỗi và cảnh báo").performClick()
+        until { !has("www.example.org") }
+        assertTrue(has("refused"))
+        open("Báo cáo lỗi")
+        picture("report")
+        open("Hủy", "Mức ghi: Tất cả")
+        picture("log-level")
+        open("Cảnh báo")
+        until { model.store.library.value!!.settings.logLevel == LogLevel.Warning }
     }
 
     @Test

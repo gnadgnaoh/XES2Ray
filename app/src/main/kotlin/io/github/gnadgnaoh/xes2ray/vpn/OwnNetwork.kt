@@ -8,6 +8,7 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Handler
 import android.os.Looper
+import io.github.gnadgnaoh.xes2ray.system.note
 import io.github.gnadgnaoh.xes2ray.system.provider
 import java.io.Closeable
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -60,10 +61,13 @@ class OwnNetwork(private val context: Context) : ConnectivityManager.NetworkCall
      * starts over when somebody claims that the network works.
      */
     fun hurry() {
-        if (waiting.value != null) manager.reportNetworkConnectivity(newest, true)
+        if (waiting.value == null) return
+        note("Android has to look again whether ${waiting.value} answers in the VPN")
+        manager.reportNetworkConnectivity(newest, true)
     }
 
     override fun onAvailable(network: Network) {
+        note("the VPN is $network")
         exists.value = true
         newest = network
         valid = false
@@ -77,6 +81,7 @@ class OwnNetwork(private val context: Context) : ConnectivityManager.NetworkCall
     override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) = update(network) { provider = context.provider(properties) }
 
     override fun onLost(network: Network) = update(network) {
+        note("the VPN was $network, and is gone")
         provider = null
         exists.value = false
     }
@@ -84,7 +89,9 @@ class OwnNetwork(private val context: Context) : ConnectivityManager.NetworkCall
     private fun update(network: Network, change: () -> Unit) {
         // When the VPN changes, the old one is still there for a moment.
         if (network != newest) return
+        val before = valid to provider
         change()
+        if (valid to provider != before) note("the VPN is valid: $valid, private DNS is $provider")
         waiting.value = provider.takeIf { !valid }
     }
 

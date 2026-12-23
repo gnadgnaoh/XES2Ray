@@ -39,6 +39,7 @@ class ToggleTile : TileService() {
             // Android may have started the app just for this.
             val library = model.store.loaded()
             val on = model.proxy.state.value.wanted ?: library.on
+            note("the tile was tapped while the proxy was on: $on")
             // Only the app can explain what is missing.
             if (on || isReady(library)) model.proxy.switch(!on) else open()
         }

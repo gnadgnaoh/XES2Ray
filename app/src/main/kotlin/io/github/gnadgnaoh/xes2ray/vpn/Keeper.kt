@@ -4,6 +4,7 @@ import io.github.gnadgnaoh.xes2ray.core.daemon.Message
 import io.github.gnadgnaoh.xes2ray.core.daemon.Status
 import io.github.gnadgnaoh.xes2ray.proxy.Partner
 import io.github.gnadgnaoh.xes2ray.proxy.Session
+import io.github.gnadgnaoh.xes2ray.system.note
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -58,6 +59,7 @@ class Keeper(
                 return excuse(e.message.orEmpty())
             }
             val wasOn = status.state != Status.State.Off
+            note("xes2rayd has ended after ${now() - began} ms, was on: $wasOn. $reason")
             hear(Status())
             when {
                 // It has crashed, and with it everything it knew.
@@ -80,6 +82,7 @@ class Keeper(
                 }
             }
             for (wish in wishes) {
+                note("xes2rayd has to switch the proxy on")
                 try {
                     session.ask("start", withContext(Dispatchers.IO) { plan() })
                 } catch (e: IOException) {

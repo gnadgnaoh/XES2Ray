@@ -9,7 +9,6 @@ import android.net.LocalSocket
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
-import android.util.Log
 import io.github.gnadgnaoh.xes2ray.R
 import io.github.gnadgnaoh.xes2ray.core.AppJson
 import io.github.gnadgnaoh.xes2ray.core.Text
@@ -27,6 +26,7 @@ import io.github.gnadgnaoh.xes2ray.proxy.ChildProgram
 import io.github.gnadgnaoh.xes2ray.proxy.Refusal
 import io.github.gnadgnaoh.xes2ray.system.LookReceiver
 import io.github.gnadgnaoh.xes2ray.system.Notices
+import io.github.gnadgnaoh.xes2ray.system.note
 import java.io.DataInputStream
 import java.io.File
 import kotlinx.coroutines.CompletableDeferred
@@ -81,11 +81,13 @@ class ProxyVpn : VpnService() {
         newest = id
         // Without an intent Android brings back what it had to stop. The screens talk with the daemon.
         val goOn = if (intent == null) readLibrary(filesDir).on else intent.action != BY_SCREENS
+        note("the service is called: $intent, flags $flags, number $id. It switches the proxy on: $goOn")
         if (goOn || intent?.getBooleanExtra(SEEN, false) == true) stay(Notices.STATE, notices.state(Text("Switching on…", "Đang bật…")))
         keeper.call(goOn)
         if (work?.isActive != true) {
             work = scope.launch {
                 keeper.run()
+                note("nobody needs the service any more")
                 // There may be one if the daemon has crashed and nobody replaces it.
                 device.close()
                 stopSelfResult(newest)
@@ -94,7 +96,13 @@ class ProxyVpn : VpnService() {
         return START_STICKY
     }
 
+    override fun onRevoke() {
+        note("the user or another VPN has ended this one")
+        super.onRevoke()
+    }
+
     override fun onDestroy() {
+        note("the service ends")
         super.onDestroy()
         scope.cancel()
         door.close()
@@ -114,6 +122,7 @@ class ProxyVpn : VpnService() {
 
     private fun show(status: Status) {
         own.hurry()
+        note("$status")
         val before = state
         state = status.state
         if (state == before) return
@@ -134,18 +143,20 @@ class ProxyVpn : VpnService() {
         startForeground(number, notice)
     } catch (e: RuntimeException) {
         // Newer versions of Android have ever more reasons for this.
-        Log.w("XES2Ray", "it may be stopped", e)
+        note("Android may stop this service", e)
         Unit
     }
 
     /** Without a daemon there is no VPN, so nothing is blocked. */
     private fun complain(reason: String) {
+        note("the user hears: $reason")
         stopForeground(STOP_FOREGROUND_REMOVE)
         getSystemService(NotificationManager::class.java).notify(Notices.PROBLEM, notices.problem(reason, blocks = false))
     }
 
     /** The screens hear this instead of the daemon if they wait for it. */
     private suspend fun excuse(reason: String) {
+        note("xes2rayd does not start: $reason")
         val told = CompletableDeferred<Unit>()
         val answer = frame(json("event" to "failure", "data" to reason))
         val door = Door(File(home, "ctl.sock")) {
@@ -160,11 +171,12 @@ class ProxyVpn : VpnService() {
     /** The daemon wants to have a VPN, or none any more. */
     private fun open(client: LocalSocket) {
         val message = nextFrame(DataInputStream(client.inputStream)) ?: return
+        note("xes2rayd wants this VPN: $message")
         val open = try {
             // One thing after the other, and nothing any more once this service has ended.
             runBlocking(scope.coroutineContext) { device.of(AppJson.decodeFromJsonElement<VpnWish?>(message)) }
         } catch (e: RuntimeException) {
-            Log.w("XES2Ray", "no VPN", e)
+            note("there is no VPN", e)
             return client.outputStream.write(frame(JsonPrimitive(e.message ?: e.toString())))
         }
         if (open != null) client.setFileDescriptorsForSend(arrayOf(open.fileDescriptor))
@@ -185,7 +197,10 @@ class ProxyVpn : VpnService() {
             // What Xray sends must not come back to it.
             for (app in wish.apps + packageName) isThere { vpn.addDisallowedApplication(app) }
         }
-        return checkNotNull(vpn.establish()) { "Android does not allow it" }.also { own.expect() }
+        return checkNotNull(vpn.establish()) { "Android does not allow it" }.also {
+            note("there is a VPN: $it")
+            own.expect()
+        }
     }
 
     /** The user may have removed an app since it was chosen. */

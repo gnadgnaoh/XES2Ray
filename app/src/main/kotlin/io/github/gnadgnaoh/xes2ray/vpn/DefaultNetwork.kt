@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import io.github.gnadgnaoh.xes2ray.core.json
+import io.github.gnadgnaoh.xes2ray.system.note
 import io.github.gnadgnaoh.xes2ray.system.resolvers
 import java.io.Closeable
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -38,6 +39,10 @@ class DefaultNetwork(private val context: Context) : ConnectivityManager.Network
         }
     }
 
+    override fun onAvailable(network: Network) = note("the default network is $network")
+
+    override fun onLost(network: Network) = note("the default network was $network, and now there is none")
+
     override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
         kind = when {
             capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
@@ -53,6 +58,7 @@ class DefaultNetwork(private val context: Context) : ConnectivityManager.Network
             // The upper half is the number that also netd uses.
             "id" to (network.networkHandle ushr 32), "dns" to context.resolvers(properties),
         )
+        note("the default network is ${news.value}: $properties")
     }
 
     override fun close() = manager.unregisterNetworkCallback(this)

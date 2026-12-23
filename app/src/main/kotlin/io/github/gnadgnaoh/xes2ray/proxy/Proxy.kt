@@ -9,6 +9,7 @@ import io.github.gnadgnaoh.xes2ray.core.daemon.Traffic
 import io.github.gnadgnaoh.xes2ray.core.json
 import io.github.gnadgnaoh.xes2ray.core.model.Mode
 import io.github.gnadgnaoh.xes2ray.data.Store
+import io.github.gnadgnaoh.xes2ray.system.note
 import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -103,6 +104,7 @@ class Proxy(
     private val lines = MutableSharedFlow<String>(extraBufferCapacity = 64, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
     init {
+        scope.launch { state.collect { note("$it") } }
         val plans = store.library.filterNotNull().map(Plan::of).distinctUntilChanged().flowOn(Dispatchers.Default)
         scope.launch {
             combine(plans, state.map { it.status }.distinctUntilChanged()) { plan, _ -> plan }.collectLatest { plan ->
@@ -139,6 +141,7 @@ class Proxy(
     }
 
     private suspend fun turn(on: Boolean) {
+        note("the proxy has to be ${if (on) "on" else "off"}")
         current.update { it.copy(wanted = on, problem = null) }
         turns.withLock {
             attempt {
@@ -155,6 +158,7 @@ class Proxy(
      * without it there are different daemons, of which only one can be on.
      */
     fun use(mode: Mode, on: Boolean = false) {
+        note("the mode has to be $mode, and then the proxy on: $on")
         scope.launch {
             val before = store.loaded()
             val moves = before.settings.mode.needsRoot != mode.needsRoot
@@ -276,6 +280,7 @@ class Proxy(
 
     /** Talks to the daemon until one side ends that. */
     private suspend fun converse(ready: CompletableDeferred<Session>, mode: Mode, start: Boolean) {
+        note("looks for xes2rayd in the mode $mode, and starts it: ${start || mode.needsRoot}")
         if (mode.needsRoot) current.update { if (it.root == Root.Granted) it else it.copy(root = Root.Asking) }
         val partner = try {
             withContext(Dispatchers.IO) { call(mode, start) } ?: throw Nobody()
@@ -290,13 +295,14 @@ class Proxy(
                 return giveUp(ready, mode, if (e is Refusal) Root.Granted else Root.Denied, why)
             }
             ready.complete(it)
-            it.end()
+            note("no longer talks with xes2rayd: ${it.end().message}")
         }
         // With root it may go on without us.
         if (!mode.needsRoot && session === ready) isOff()
     }
 
     private fun giveUp(ready: CompletableDeferred<Session>, mode: Mode, root: Root, why: IOException) {
+        note("xes2rayd does not answer, root is $root: ${why.message}")
         if (mode.needsRoot) {
             current.update { it.copy(root = root, problem = why.message) }
             // Next time the user has to ask for it.

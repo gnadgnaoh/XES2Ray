@@ -13,6 +13,7 @@ import io.github.gnadgnaoh.xes2ray.data.Subscriptions
 import io.github.gnadgnaoh.xes2ray.proxy.Checks
 import io.github.gnadgnaoh.xes2ray.proxy.Partner
 import io.github.gnadgnaoh.xes2ray.proxy.Proxy
+import io.github.gnadgnaoh.xes2ray.system.note
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -41,6 +42,7 @@ class Model(
     val news: SharedFlow<News> = current.asSharedFlow()
 
     fun tell(news: News) {
+        note("the user hears: ${news.text.en} ${news.details.map { it.en }}")
         current.tryEmit(news)
     }
 

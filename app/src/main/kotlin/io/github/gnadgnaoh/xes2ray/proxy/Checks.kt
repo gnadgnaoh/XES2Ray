@@ -9,6 +9,7 @@ import io.github.gnadgnaoh.xes2ray.core.config.XrayConfig
 import io.github.gnadgnaoh.xes2ray.core.model.Server
 import io.github.gnadgnaoh.xes2ray.core.model.newId
 import io.github.gnadgnaoh.xes2ray.data.Store
+import io.github.gnadgnaoh.xes2ray.system.note
 import java.io.File
 import java.io.IOException
 import kotlinx.coroutines.CoroutineScope
@@ -58,6 +59,7 @@ class Checks(
     }
 
     private fun finish(server: Server, check: Check) {
+        note("the server ${server.name}: $check")
         store.change { library ->
             // By now it may have other settings, or be gone.
             val same = library.servers.any { it.id == server.id && it.outbound == server.outbound }

@@ -10,6 +10,7 @@ import io.github.gnadgnaoh.xes2ray.proxy.Listener
 import io.github.gnadgnaoh.xes2ray.proxy.Partner
 import io.github.gnadgnaoh.xes2ray.system.ToggleTile
 import io.github.gnadgnaoh.xes2ray.system.network
+import io.github.gnadgnaoh.xes2ray.system.note
 import io.github.gnadgnaoh.xes2ray.system.resolvers
 import io.github.gnadgnaoh.xes2ray.vpn.ProxyVpn
 import java.io.File
@@ -31,7 +32,9 @@ open class App : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        note("${BuildConfig.VERSION_NAME} starts${if (isForVpn()) " for the VPN" else ""}")
         if (isForVpn()) return
+        model.scope.launch { model.store.library.filterNotNull().map { it.settings }.distinctUntilChanged().collect { note("$it") } }
         model.scope.launch {
             model.store.library.filterNotNull().map { it.on to it.server?.name }.distinctUntilChanged().collect { ToggleTile.update(this@App) }
         }
@@ -41,6 +44,12 @@ open class App : Application() {
     private fun isForVpn() = File("/proc/self/cmdline").readText().substringBefore('\u0000').endsWith(":vpn")
 
     protected open fun daemon(argument: String): Partner = ChildProgram(listOf("su", "-c", "exec '$programs/libxes2rayd.so' $argument"))
+
+    /** Has xes2rayd print all it can find out. */
+    open fun report(root: Boolean): Partner {
+        val home = ProxyVpn.homeIn(this).path
+        return if (root) daemon("report '$home'") else ChildProgram(listOf("$programs/libxes2rayd.so", "report", home))
+    }
 
     protected open fun vpn(start: Boolean): Partner? {
         val door = File(ProxyVpn.homeIn(this), "ctl.sock").path
