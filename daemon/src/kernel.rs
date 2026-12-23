@@ -126,15 +126,3 @@ pub fn restore(before: &mut BTreeMap<String, String>) {
         let _ = fs::write(path, value);
     }
 }
-
-/// The way in which connections to the server should find their speed, if the kernel would choose another
-/// one. BBR does not slow down each time a packet gets lost on the air. Before Linux 4.13 it needs a
-/// queue that phones do not have.
-pub fn congestion_control() -> Option<&'static str> {
-    let read = |name| fs::read_to_string(format!("/proc/sys/{name}")).unwrap_or_default();
-    let offered = read("net/ipv4/tcp_available_congestion_control").split_whitespace().any(|name| name == "bbr");
-    let usual = read("net/ipv4/tcp_congestion_control").starts_with("bbr");
-    let release = read("kernel/osrelease");
-    let version: Vec<u32> = release.split(|c: char| !c.is_ascii_digit()).map_while(|part| part.parse().ok()).collect();
-    (offered && !usual && version >= vec![4, 13]).then_some("bbr")
-}

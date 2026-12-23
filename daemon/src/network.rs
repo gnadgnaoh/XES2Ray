@@ -6,12 +6,12 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::netlink::Netlink;
 use crate::route::{self, Address, Family, Rule};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Wifi,
@@ -73,7 +73,8 @@ impl Range {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
 pub struct Network {
     /// Interface that leads to the internet.
     pub interface: Option<String>,
@@ -81,8 +82,10 @@ pub struct Network {
     /// Android's number for this network.
     pub id: Option<u32>,
     /// Interfaces whose clients share the connection: hotspot, USB, Bluetooth.
+    #[serde(skip)]
     pub tethered: Vec<String>,
     /// Directly connected ranges that do not count as private.
+    #[serde(skip)]
     pub connected: Vec<Range>,
     /// The phone's own addresses towards the internet.
     pub addresses: Vec<IpAddr>,

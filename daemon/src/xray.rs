@@ -4,7 +4,7 @@ use std::fs::{self, Permissions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::ops::AddAssign;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -18,7 +18,6 @@ use serde_json::{Value, json};
 
 use crate::bpf::{self, Question};
 use crate::firewall::FROM_PROXY;
-use crate::kernel::congestion_control;
 use crate::process::{self, GROUP, Process, Program, Rights, free_port, listeners};
 use crate::{diag, sys};
 
@@ -33,6 +32,7 @@ const CAPABILITIES: [u32; 3] = [10, 12, 13];
 const TPROXY4: &str = "tproxy4";
 const TPROXY6: &str = "tproxy6";
 const SOCKS: &str = "socks";
+const TUN: &str = "tun";
 
 /// Xray sends all packets from one port of an app where the first of them went. Soon after a DNS query
 /// that port may belong to another app, so DNS has inbounds of its own.
@@ -57,12 +57,22 @@ const DOWNLOAD: &str = "/streamSettings/xhttpSettings/downloadSettings";
 /// Balancer that everything for the proxy goes to.
 const BALANCER: &str = "proxy";
 
+/// How connections get into Xray.
+#[derive(Clone, Copy)]
+pub enum Inlet<'a> {
+    /// At this port on loopback, next to a process that is there already, or at any that is free.
+    Ports(Option<u16>),
+    /// As packets from the device of a VPN. There is no root then.
+    Tunnel(BorrowedFd<'a>),
+}
+
 pub struct Xray {
     pub process: Process,
-    user: u32,
+    /// None if it has no rights at all.
+    user: Option<u32>,
     /// Working directory, the only place it can write to.
     directory: PathBuf,
-    /// Where it takes connections, on loopback.
+    /// Where it takes connections, unless they come from a tunnel.
     pub port: u16,
     /// Without IPv6 support in the kernel it only listens on IPv4.
     pub ipv6: bool,
@@ -73,25 +83,20 @@ pub struct Xray {
 }
 
 impl Xray {
-    /// Starts Xray and waits until it takes connections. With `port` it listens next to another one,
-    /// and gets all new connections from then on. `log` gets what it prints.
+    /// Starts Xray and waits until it takes connections. If there is another one at the same port, all
+    /// new ones go to this one from then on. `log` gets what it prints.
     pub fn start(
         program: &Program,
         config: &Value,
         directory: PathBuf,
-        port: Option<u16>,
+        inlet: Inlet,
         log: &mut dyn FnMut(&[u8]),
     ) -> Result<Self> {
-        let ipv6 = process::has_ipv6();
-        let port = match port {
-            Some(port) => port,
-            None => free_port(ipv6)?,
+        let user = match inlet {
+            // Without ambient capabilities only root can use transparent sockets.
+            Inlet::Ports(_) => Some(if process::ambient_capabilities() { USER } else { 0 }),
+            Inlet::Tunnel(_) => None,
         };
-        let mut complete = config.clone();
-        prepare(&mut complete, port, ipv6, congestion_control());
-
-        // Without ambient capabilities only root can use transparent sockets.
-        let user = if process::ambient_capabilities() { USER } else { 0 };
         make_private(&directory, user)?;
 
         let mut command = program.command();
@@ -99,15 +104,32 @@ impl Xray {
         for variable in ["HOME", "TMPDIR", "XRAY_LOCATION_ASSET"] {
             command.env(variable, HERE);
         }
-        // Those that come later join the group of the first one.
-        if listeners("tcp", port) == 0 {
-            lead_to_newest(&mut complete, &mut command);
+        let mut complete = config.clone();
+        prepare_outbounds(&mut complete, user.is_some(), congestion_control());
+        let (mut port, mut ipv6) = (0, false);
+        match inlet {
+            Inlet::Ports(taken) => {
+                ipv6 = process::has_ipv6();
+                port = taken.map_or_else(|| free_port(ipv6), Ok)?;
+                prepare_ports(&mut complete, port, ipv6);
+                // Those that come later join the group of the first one.
+                if listeners("tcp", port) == 0 {
+                    lead_to_newest(&mut complete, &mut command);
+                }
+            }
+            Inlet::Tunnel(device) => use_device(&mut complete, &mut command, device)?,
         }
+
         let entrances: Vec<_> =
             entrances(&complete, port).into_iter().map(|(table, port)| (table, port, listeners(table, port))).collect();
+        let ready = || {
+            entrances.iter().all(|&(table, port, before)| listeners(table, port) > before)
+                // Nothing shows that it reads from a tunnel, but its inbounds start right after one another.
+                && UnixStream::connect(directory.join(METRICS)).is_ok()
+        };
         let rights = Rights { user, capabilities: &CAPABILITIES, last_signal: libc::SIGKILL };
         let mut process = Process::start(program, command, &serde_json::to_vec(&complete)?, rights)?;
-        process.wait_until(|| entrances.iter().all(|&(table, port, before)| listeners(table, port) > before), log)?;
+        process.wait_until(ready, log)?;
 
         let server = tags(&complete);
         Ok(Self { process, user, directory, port, ipv6, config: config.clone(), server, changes: 0 })
@@ -127,7 +149,7 @@ impl Xray {
     pub fn change_server(&mut self, program: &Program, config: &Value) -> Result<Vec<String>> {
         self.changes += 1;
         let mut complete = config.clone();
-        prepare(&mut complete, self.port, self.ipv6, congestion_control());
+        prepare_outbounds(&mut complete, self.user.is_some(), congestion_control());
         // The same server can come back with other settings, so its tags have to be new ones.
         rename(&mut complete, &format!("~{}", self.changes));
         let new = tags(&complete);
@@ -149,7 +171,7 @@ impl Xray {
 
     /// Closes connections that start from one of `addresses`.
     pub fn close_connections(&self, addresses: &[IpAddr]) -> io::Result<()> {
-        if self.user == USER {
+        if self.user == Some(USER) {
             diag::close(USER, addresses)
         } else {
             Err(io::Error::other("other programs have the same user"))
@@ -157,14 +179,14 @@ impl Xray {
     }
 
     fn api(&self, program: &Program, action: &str, arguments: &[&str], input: &[u8]) -> Result<()> {
-        let socket = format!("unix:{}", self.directory.join("api.sock").display());
+        let socket = format!("unix:{}", self.directory.join(API).display());
         let mut command = program.command();
         command.args(["api", action, "-s", &socket]).args(arguments);
         sys::run(&mut command, input, Duration::from_secs(10)).map(drop)
     }
 
     pub fn traffic(&self) -> Result<Traffic> {
-        let mut socket = UnixStream::connect(self.directory.join("metrics.sock"))?;
+        let mut socket = UnixStream::connect(self.directory.join(METRICS))?;
         socket.set_read_timeout(Some(Duration::from_secs(2)))?;
         socket.write_all(b"GET /debug/vars HTTP/1.0\r\n\r\n")?;
         let mut answer = BufReader::new(socket);
@@ -218,46 +240,85 @@ impl AddAssign for Traffic {
     }
 }
 
-/// The working directory, seen from inside. Its real path leads through directories of root.
+/// The working directory, seen from inside. Its real path leads through directories of others.
 const HERE: &str = "/proc/self/cwd";
 
-/// Fills in what only this side knows: where to listen, the mark that keeps Xray's own packets out of
-/// the proxy, and what the kernel has to offer for connections to the server.
-fn prepare(config: &mut Value, port: u16, ipv6: bool, congestion: Option<&str>) {
-    let choose = |stream: &mut Value, option: &str, value: Value| {
-        let chosen = &mut stream["sockopt"][option];
-        if chosen.is_null() {
-            *chosen = value;
-        }
-    };
-    let mark = |stream: &mut Value| choose(stream, "mark", FROM_PROXY.into());
-    if let Some(inbounds) = config["inbounds"].as_array_mut() {
-        inbounds.retain(|inbound| ipv6 || inbound["listen"] != "::1");
-        for inbound in inbounds {
-            match tag(inbound) {
-                TPROXY4 | TPROXY6 => inbound["port"] = port.into(),
-                DNS4 | DNS6 => inbound["port"] = dns_port(port).into(),
-                SOCKS => {
-                    inbound["listen"] = SOCKS_ADDRESS.to_string().into();
-                    inbound["port"] = port.into();
-                    continue;
-                }
-                _ => continue,
+/// Names that the config gives to sockets in there.
+const API: &str = "api.sock";
+const METRICS: &str = "metrics.sock";
+
+/// Has Xray listen at `port`. Its packets to apps carry the mark that keeps them out of the proxy.
+fn prepare_ports(config: &mut Value, port: u16, ipv6: bool) {
+    let Some(inbounds) = config["inbounds"].as_array_mut() else { return };
+    inbounds.retain(|inbound| ipv6 || inbound["listen"] != "::1");
+    for inbound in inbounds {
+        match tag(inbound) {
+            TPROXY4 | TPROXY6 => inbound["port"] = port.into(),
+            DNS4 | DNS6 => inbound["port"] = dns_port(port).into(),
+            SOCKS => {
+                inbound["listen"] = SOCKS_ADDRESS.to_string().into();
+                inbound["port"] = port.into();
+                continue;
             }
-            mark(&mut inbound["streamSettings"]);
+            _ => continue,
         }
+        choose(&mut inbound["streamSettings"], "mark", FROM_PROXY);
     }
+}
+
+/// Has Xray read packets from `device` instead of making one of its own.
+fn use_device(config: &mut Value, command: &mut Command, device: BorrowedFd) -> Result<()> {
+    let mut inbounds = config["inbounds"].as_array_mut().into_iter().flatten();
+    let tunnel = inbounds.find(|inbound| tag(inbound) == TUN).context("the config has no tunnel")?;
+    tunnel["settings"]["name"] = sys::device_name(&device).context("this is no tunnel")?.into();
+    command.env("XRAY_TUN_FD", device.as_raw_fd().to_string());
+    pass_on(command, device.as_raw_fd());
+    Ok(())
+}
+
+/// Gives Xray's own connections the mark that keeps them out of the proxy, which takes root, and those
+/// to the server what the kernel has to offer.
+fn prepare_outbounds(config: &mut Value, marked: bool, congestion: Option<&str>) {
     for outbound in config["outbounds"].as_array_mut().into_iter().flatten() {
         let congestion = congestion.filter(|_| is_server(outbound));
         let complete = |stream: &mut Value| {
-            mark(stream);
+            if marked {
+                choose(stream, "mark", FROM_PROXY);
+            }
             if let Some(name) = congestion {
-                choose(stream, "tcpCongestion", name.into());
+                choose(stream, "tcpCongestion", name);
             }
         };
         complete(&mut outbound["streamSettings"]);
         outbound.pointer_mut(DOWNLOAD).map(complete);
     }
+}
+
+/// Sets an option for the sockets of `stream`, unless the config has it already.
+fn choose(stream: &mut Value, option: &str, value: impl Into<Value>) {
+    let chosen = &mut stream["sockopt"][option];
+    if chosen.is_null() {
+        *chosen = value.into();
+    }
+}
+
+/// How connections to the server should find their speed, if the kernel would do it another way. BBR
+/// does not slow down each time a packet gets lost on the air. Before Linux 4.13 it needs a queue that
+/// phones do not have.
+fn congestion_control() -> Option<&'static str> {
+    const BBR: &str = "bbr";
+    let socket = sys::owned(unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) }).ok()?;
+    let (socket, mut usual) = (socket.as_raw_fd(), [0u8; 16]);
+    let mut size = usual.len() as libc::socklen_t;
+    let (level, option) = (libc::IPPROTO_TCP, libc::TCP_CONGESTION);
+    unsafe { libc::getsockopt(socket, level, option, usual.as_mut_ptr().cast(), &mut size) };
+    let offered = unsafe { libc::setsockopt(socket, level, option, BBR.as_ptr().cast(), BBR.len() as _) } == 0;
+    (offered && !usual.starts_with(BBR.as_bytes()) && sys::kernel_version() >= vec![4, 13]).then_some(BBR)
+}
+
+/// Lets the new process have `descriptor`, too, by the same number.
+fn pass_on(command: &mut Command, descriptor: impl AsRawFd + Send + Sync + 'static) {
+    unsafe { command.pre_exec(move || sys::check(libc::fcntl(descriptor.as_raw_fd(), libc::F_SETFD, 0)).map(drop)) };
 }
 
 /// Lets a new process take over from an old one at the port for SOCKS. As long as both listen there,
@@ -275,8 +336,7 @@ fn lead_to_newest(config: &mut Value, command: &mut Command) {
     };
     socks["streamSettings"]["sockopt"]["customSockopt"] =
         json!([option(libc::SO_REUSEPORT, 1), option(SO_ATTACH_REUSEPORT_EBPF, second.as_raw_fd())]);
-    // Xray gets the program under the same number.
-    unsafe { command.pre_exec(move || sys::check(libc::fcntl(second.as_raw_fd(), libc::F_SETFD, 0)).map(drop)) };
+    pass_on(command, second);
 }
 
 /// The ports at which Xray takes connections, and the kernel's lists in which they show up.
@@ -333,13 +393,15 @@ fn rename(config: &mut Value, end: &str) {
 }
 
 /// Creates `directory` for `user` alone, without anything left from before.
-fn make_private(directory: &Path, user: u32) -> Result<()> {
+fn make_private(directory: &Path, user: Option<u32>) -> Result<()> {
     if directory.exists() {
         fs::remove_dir_all(directory)?;
     }
     fs::create_dir(directory)?;
     fs::set_permissions(directory, Permissions::from_mode(0o700))?;
-    std::os::unix::fs::chown(directory, Some(user), Some(GROUP))?;
+    if user.is_some() {
+        std::os::unix::fs::chown(directory, user, Some(GROUP))?;
+    }
     Ok(())
 }
 
@@ -367,7 +429,8 @@ mod tests {
     #[test]
     fn sockets_get_the_mark_of_the_proxy() {
         let mut config = config("a");
-        prepare(&mut config, 12345, true, None);
+        prepare_ports(&mut config, 12345, true);
+        prepare_outbounds(&mut config, true, None);
         assert_eq!(config["inbounds"][0]["port"], 12345);
         assert_eq!(config["inbounds"][1]["port"], 12346);
         assert_eq!(config["inbounds"][2]["streamSettings"]["sockopt"]["mark"], FROM_PROXY);
@@ -387,18 +450,18 @@ mod tests {
     fn connections_to_the_server_use_what_the_kernel_offers() {
         let mut config = config("a");
         config["outbounds"][1]["streamSettings"]["sockopt"]["tcpCongestion"] = "cubic".into();
-        prepare(&mut config, 12345, true, Some("bbr"));
+        prepare_outbounds(&mut config, false, Some("bbr"));
         let stream = &config["outbounds"][0]["streamSettings"];
         assert_eq!(stream["sockopt"]["tcpCongestion"], "bbr");
         assert_eq!(stream["xhttpSettings"]["downloadSettings"]["sockopt"]["tcpCongestion"], "bbr");
         assert_eq!(config["outbounds"][1]["streamSettings"]["sockopt"]["tcpCongestion"], "cubic");
-        assert!(config["outbounds"][2]["streamSettings"]["sockopt"]["tcpCongestion"].is_null());
+        assert!(config["outbounds"][2]["streamSettings"].is_null());
     }
 
     #[test]
     fn a_kernel_without_ipv6_gets_no_listener_for_it() {
         let mut config = config("a");
-        prepare(&mut config, 12345, false, None);
+        prepare_ports(&mut config, 12345, false);
         assert_eq!(config["inbounds"].as_array().unwrap().len(), 3);
     }
 

@@ -1,4 +1,4 @@
-//! Takes requests from the app over a Unix socket that only root can reach.
+//! Takes requests from the app over a Unix socket that nobody else can reach.
 //!
 //! Every message is JSON with its length in front, as four bytes with the highest first. Requests are
 //! `{"id", "method", "params"}`, answers `{"id", "result"}` or `{"id", "error"}`. In between come
@@ -125,6 +125,11 @@ impl Client {
             "start" => engine.start(serde_json::from_value(params)?).map(|()| Value::Null),
             "stop" => {
                 engine.stop();
+                Ok(Value::Null)
+            }
+            // Only an app with a VPN has to tell this.
+            "network" => {
+                engine.use_network(serde_json::from_value(params)?);
                 Ok(Value::Null)
             }
             "traffic" => Ok(json!(engine.traffic()?)),

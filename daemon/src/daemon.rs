@@ -1,10 +1,12 @@
-//! The process that stays: a worker that does everything, and a guard that starts it again should it
-//! ever crash.
+//! The process that stays: a worker that does everything, and with root a guard that starts it again
+//! should it ever crash.
 
+use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -12,12 +14,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::android::{self, PackageWatch};
-use crate::engine::{self, Engine};
+use crate::engine::{self, Engine, Way};
 use crate::netlink::Netlink;
+use crate::root::{self, Root};
 use crate::route;
 use crate::server::{self, Server};
-use crate::state;
+use crate::state::{self, State};
 use crate::sys::{self, Poll, check};
+use crate::vpn::Vpn;
 
 /// What the worker says once it can be reached.
 pub const READY: &str = "ready";
@@ -25,6 +29,7 @@ pub const READY: &str = "ready";
 const SIGNALS: u64 = 2;
 const NETWORK: u64 = 3;
 const PACKAGES: u64 = 4;
+const OWNER: u64 = 6;
 
 /// With the proxy off and nobody connected there is nothing to stay for.
 const IDLE: Duration = Duration::from_secs(5);
@@ -47,22 +52,72 @@ pub fn guard() -> Result<()> {
     }
 }
 
+/// The worker that has root, and works for the whole phone.
 pub fn work() -> Result<()> {
     android::end_with_parent()?;
     fs::DirBuilder::new().recursive(true).mode(0o700).create(state::DIRECTORY)?;
-    let _lock = lock()?;
+    env::set_current_dir(state::DIRECTORY)?;
+    let lock = lock()?;
+    if lock.try_lock().is_err() {
+        bail!("another daemon is running");
+    }
 
     let poll = Rc::new(Poll::new()?);
-    let signals = sys::signal_fd(&[libc::SIGTERM, libc::SIGINT, libc::SIGHUP])?;
     let network = Netlink::listen(&route::CHANGES)?;
     let packages = PackageWatch::new()?;
-    poll.add(&signals, SIGNALS)?;
     poll.add(&network, NETWORK)?;
     poll.add(&packages, PACKAGES)?;
+    let way = Way::Root(Box::new(Root::new(poll.clone(), &programs()?)?));
+    serve(poll, way, State::load(), |number, engine| {
+        match number {
+            NETWORK => {
+                network.news()?;
+                engine.hear_network();
+            }
+            PACKAGES => {
+                packages.follow();
+                if !engine.hear_packages() {
+                    engine.vanish()?;
+                    return Ok(false);
+                }
+            }
+            root::BRIDGE => engine.hear_bridge(),
+            _ => {}
+        }
+        Ok(true)
+    })
+}
 
-    let me = std::env::current_exe()?;
-    let mut engine = Engine::new(poll.clone(), me.parent().context("no directory")?)?;
-    let mut server = Server::new(poll.clone(), &state::path("ctl.sock"))?;
+/// The worker of an app that has a VPN instead of root. It works in the current directory, and ends
+/// when nobody holds its input any more.
+pub fn vpn() -> Result<()> {
+    // The one from before may need a moment to end.
+    let lock = lock()?;
+    lock.lock()?;
+
+    let poll = Rc::new(Poll::new()?);
+    poll.add(&io::stdin(), OWNER)?;
+    serve(poll, Way::Vpn(Vpn::default()), State::default(), |number, engine| {
+        if number == OWNER {
+            engine.leave();
+        }
+        Ok(number != OWNER)
+    })
+}
+
+/// The directory with all programs of the app.
+fn programs() -> Result<PathBuf> {
+    let me = env::current_exe()?;
+    Ok(me.parent().context("no directory")?.to_owned())
+}
+
+/// Does what clients ask for until there is nothing left to do. `hear` gets the numbers that only one
+/// kind of worker knows, and returns whether to go on.
+fn serve(poll: Rc<Poll>, way: Way, state: State, mut hear: impl FnMut(u64, &mut Engine) -> Result<bool>) -> Result<()> {
+    let signals = sys::signal_fd(&[libc::SIGTERM, libc::SIGINT, libc::SIGHUP])?;
+    poll.add(&signals, SIGNALS)?;
+    let mut engine = Engine::new(poll.clone(), &programs()?, way, state)?;
+    let mut server = Server::new(poll.clone(), Path::new("ctl.sock"))?;
     println!("{READY}");
     silence()?;
     engine.resume();
@@ -85,24 +140,18 @@ pub fn work() -> Result<()> {
                         return Ok(());
                     }
                 }
-                NETWORK => {
-                    network.news()?;
-                    engine.hear_network();
-                }
-                PACKAGES => {
-                    packages.follow();
-                    if !engine.hear_packages() {
-                        return engine.vanish().context("cannot clean up");
-                    }
-                }
                 engine::XRAY => engine.hear_xray(),
-                engine::BRIDGE => engine.hear_bridge(),
                 server::DOOR => {
                     if let Err(e) = server.accept() {
                         engine.log.say("Warning", format!("cannot take a client: {e}"));
                     }
                 }
-                client => server.hear(client, &mut engine),
+                client if client > server::DOOR => server.hear(client, &mut engine),
+                other => {
+                    if !hear(other, &mut engine)? {
+                        return Ok(());
+                    }
+                }
             }
             server.tell(&mut engine);
         }
@@ -111,18 +160,14 @@ pub fn work() -> Result<()> {
     }
 }
 
-/// Makes sure that there is only one worker.
-fn lock() -> Result<File> {
-    let file = OpenOptions::new().write(true).create(true).truncate(false).open(state::path("lock"))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(_) => bail!("another daemon is running"),
-    }
+/// Whoever locks this file is the only worker in this directory.
+fn lock() -> io::Result<File> {
+    OpenOptions::new().write(true).create(true).truncate(false).open("lock")
 }
 
 /// Closes the way back to whoever started this process.
 fn silence() -> Result<()> {
-    std::io::stdout().flush()?;
+    io::stdout().flush()?;
     let nowhere = OpenOptions::new().write(true).open("/dev/null")?;
     for output in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
         check(unsafe { libc::dup2(nowhere.as_raw_fd(), output) })?;

@@ -80,7 +80,7 @@ impl Bridge {
         let port = free_port(ipv6)?;
         fs::write(config_file(), config(&task, port)?.to_string())?;
 
-        let rights = Rights { user: 0, capabilities: &CAPABILITIES, last_signal: libc::SIGTERM };
+        let rights = Rights { user: Some(0), capabilities: &CAPABILITIES, last_signal: libc::SIGTERM };
         let mut process = Process::start(program, command(program, "--start"), &[], rights)?;
         let tables: &[&str] = if ipv6 { &["tcp", "udp", "tcp6", "udp6"] } else { &["tcp", "udp"] };
         if let Err(e) = process.wait_until(|| tables.iter().all(|table| listeners(table, port) > 0), log) {

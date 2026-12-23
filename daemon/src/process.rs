@@ -1,7 +1,7 @@
 //! Programs that work for the daemon, with no more rights than they need.
 
 use std::fs::{self, File};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::Write;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -11,6 +11,7 @@ use std::{env, io};
 
 use anyhow::{Context, Result, bail};
 
+use crate::log::Log;
 use crate::sys::{self, check};
 use crate::xray::dns_port;
 
@@ -51,7 +52,8 @@ impl Program {
 /// What a process may do. The rest of root's rights are taken away for good.
 #[derive(Clone, Copy)]
 pub struct Rights {
-    pub user: u32,
+    /// None if the daemon has no rights itself, so the process has the same user.
+    pub user: Option<u32>,
     pub capabilities: &'static [u32],
     /// What it gets when the daemon is gone.
     pub last_signal: libc::c_int,
@@ -82,9 +84,11 @@ impl Process {
         let (output, writer) = pipe()?;
         let parent = std::process::id();
         let memory = memory_limit();
-        command.stdin(in_memory(input)?).stdout(writer.try_clone()?).stderr(writer);
+        command.stdin(Stdio::piped()).stdout(writer.try_clone()?).stderr(writer);
         unsafe { command.pre_exec(move || confine(rights, memory, parent)) };
-        let child = command.spawn().with_context(|| format!("cannot run {}", program.name))?;
+        let mut child = command.spawn().with_context(|| format!("cannot run {}", program.name))?;
+        // If it ends without reading everything, what it prints tells why.
+        let _ = child.stdin.take().unwrap().write_all(input);
         // The command holds the other end of the pipe, and would keep us from noticing that the
         // process is gone. It is dropped here.
         Ok(Self { name: program.name, child, output, started: Instant::now() })
@@ -140,6 +144,14 @@ impl Process {
     }
 }
 
+/// Passes on what `process` has printed. Once it is gone this returns how it ended.
+pub fn hear(process: &mut Process, log: &mut Log) -> Option<String> {
+    let mut printed = Vec::new();
+    let alive = process.read_output(&mut printed);
+    log.add(&printed);
+    (!alive).then(|| process.stop())
+}
+
 /// The last thing a program said, without what Xray puts in front of its errors.
 fn last_line(printed: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(printed);
@@ -183,17 +195,6 @@ pub fn listeners(table: &str, port: u16) -> usize {
     list.lines().filter(waits).count()
 }
 
-/// A file that only exists in memory, so secrets of a config are not written anywhere.
-fn in_memory(content: &[u8]) -> io::Result<Stdio> {
-    // Called by number because the C library of old Android versions does not have it.
-    let fd =
-        sys::owned(unsafe { libc::syscall(libc::SYS_memfd_create, c"config".as_ptr(), libc::MFD_CLOEXEC) } as i32)?;
-    let mut file = File::from(fd);
-    file.write_all(content)?;
-    file.seek(SeekFrom::Start(0))?;
-    Ok(file.into())
-}
-
 /// A pipe whose reading end never blocks.
 fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     let (read, write) = io::pipe()?;
@@ -219,6 +220,30 @@ fn memory_limit() -> u64 {
 /// Gives up everything that is not in `rights`. Runs in the new process, where only plain system
 /// calls are allowed.
 fn confine(rights: Rights, memory: u64, parent: u32) -> io::Result<()> {
+    unsafe {
+        // The daemon blocks the signals it reads from a descriptor, and a new process would, too.
+        let mut none: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut none);
+        check(libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut()))?;
+        for (limit, value) in [(libc::RLIMIT_NOFILE, OPEN_FILES), (libc::RLIMIT_DATA, memory), (libc::RLIMIT_CORE, 0)] {
+            let value = libc::rlimit { rlim_cur: value as _, rlim_max: value as _ };
+            // Not everyone may raise a limit. The programs work with less, too.
+            libc::setrlimit(limit, &value);
+        }
+        if let Some(user) = rights.user {
+            become_user(user, rights.capabilities)?;
+        }
+        // Changing the user clears this, so it comes last.
+        check(libc::prctl(libc::PR_SET_PDEATHSIG, rights.last_signal))?;
+        if libc::getppid() as u32 != parent {
+            return Err(io::Error::from_raw_os_error(libc::ESRCH));
+        }
+    }
+    Ok(())
+}
+
+/// Gives up being root, but for `capabilities`.
+fn become_user(user: u32, capabilities: &[u32]) -> io::Result<()> {
     #[repr(C)]
     struct Header {
         version: u32,
@@ -233,17 +258,7 @@ fn confine(rights: Rights, memory: u64, parent: u32) -> io::Result<()> {
     }
     const VERSION: u32 = 0x2008_0522;
 
-    let Rights { user, capabilities, last_signal } = rights;
     unsafe {
-        // The daemon blocks the signals it reads from a descriptor, and a new process would, too.
-        let mut none: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut none);
-        check(libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut()))?;
-        for (limit, value) in [(libc::RLIMIT_NOFILE, OPEN_FILES), (libc::RLIMIT_DATA, memory), (libc::RLIMIT_CORE, 0)] {
-            let value = libc::rlimit { rlim_cur: value as _, rlim_max: value as _ };
-            // Not everyone may raise a limit. The programs work with less, too.
-            libc::setrlimit(limit, &value);
-        }
         for capability in (0..64).filter(|number| !capabilities.contains(number)) {
             // Fails for numbers the kernel does not know.
             libc::prctl(libc::PR_CAPBSET_DROP, capability, 0, 0, 0);
@@ -262,11 +277,6 @@ fn confine(rights: Rights, memory: u64, parent: u32) -> io::Result<()> {
             for &capability in capabilities {
                 check(libc::prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_RAISE, capability, 0, 0))?;
             }
-        }
-        // Changing the user clears this, so it comes last.
-        check(libc::prctl(libc::PR_SET_PDEATHSIG, last_signal))?;
-        if libc::getppid() as u32 != parent {
-            return Err(io::Error::from_raw_os_error(libc::ESRCH));
         }
     }
     Ok(())

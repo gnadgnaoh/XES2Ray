@@ -12,13 +12,16 @@ mod kernel;
 mod log;
 mod netlink;
 mod network;
+mod plan;
 mod probe;
 mod process;
+mod root;
 mod route;
 mod server;
 mod state;
 mod sys;
 mod tether;
+mod vpn;
 mod xray;
 
 use std::process::ExitCode;
@@ -30,7 +33,8 @@ fn main() -> ExitCode {
         Some("stop") => ctl::stop(),
         Some("run") => daemon::guard(),
         Some("work") => daemon::work(),
-        _ => Err(anyhow::anyhow!("usage: xes2rayd ctl | boot | stop")),
+        Some("vpn") => daemon::vpn(),
+        _ => Err(anyhow::anyhow!("usage: xes2rayd ctl | boot | stop | vpn")),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -1,0 +1,246 @@
+//! Leads the traffic of the phone into Xray with the rights of root: by the firewall alone, or by
+//! bpf2socks with the firewall's help.
+
+use std::path::Path;
+use std::rc::Rc;
+
+use anyhow::{Result, bail};
+
+use crate::bridge::{self, Bridge, Task};
+use crate::firewall::{Entrance, Policy};
+use crate::kernel::{self, Kernel};
+use crate::log::Log;
+use crate::network::Network;
+use crate::plan::{Mode, Plan};
+use crate::probe::{self, Verdict};
+use crate::process::{Program, hear};
+use crate::route::Family;
+use crate::state::State;
+use crate::sys::Poll;
+use crate::xray::Xray;
+use crate::{android, tether};
+
+/// Number of the output of bpf2socks in [`Poll`].
+pub const BRIDGE: u64 = 5;
+
+/// What decides about the way of connections.
+pub struct Situation<'a> {
+    /// None if the proxy is not wanted on this network.
+    pub plan: Option<&'a Plan>,
+    /// None if it cannot take connections.
+    pub xray: Option<&'a Xray>,
+    pub network: &'a Network,
+}
+
+pub struct Root {
+    poll: Rc<Poll>,
+    program: Program,
+    kernel: Kernel,
+    bridge: Option<Bridge>,
+    /// User IDs of the apps in the plan.
+    users: Vec<(u32, u32)>,
+    /// The mode in which connections have proven to arrive at Xray.
+    tested: Option<Mode>,
+    /// The network on which Android gets its answers about names through the proxy.
+    asks: Option<u32>,
+}
+
+impl Root {
+    /// `programs` is the directory with bpf2socks.
+    pub fn new(poll: Rc<Poll>, programs: &Path) -> Result<Self> {
+        Ok(Self {
+            poll,
+            program: Program::open(programs, "bpf2socks")?,
+            kernel: Kernel::open()?,
+            bridge: None,
+            users: Vec::new(),
+            tested: None,
+            asks: None,
+        })
+    }
+
+    /// Whether a daemon that did not end well has left something behind.
+    pub fn is_dirty(&mut self) -> bool {
+        self.kernel.is_dirty()
+    }
+
+    /// Looks at the phone's connections.
+    pub fn network(&mut self) -> Result<Network> {
+        let network = self.kernel.network()?;
+        if self.kernel.stale {
+            // Someone has removed the rules, and may have done the same to the programs of bpf2socks.
+            self.bridge = None;
+        }
+        Ok(network)
+    }
+
+    /// Why IPv6 cannot go through the proxy, if there is a reason.
+    pub fn without_ipv6(&self) -> Option<&str> {
+        self.kernel.without_ipv6.as_deref()
+    }
+
+    /// The port that a new Xray has to use. Bpf2socks only knows one.
+    pub fn port(&self) -> Option<u16> {
+        self.bridge.as_ref().map(|bridge| bridge.task.socks)
+    }
+
+    /// Prepares the phone for `plan`. `state` remembers how things were before.
+    pub fn prepare(&mut self, plan: &Plan, state: &mut State, log: &mut Log) {
+        self.count_apps(plan);
+        kernel::tune(&mut state.settings);
+        set_hardware_offload(!plan.hotspot, state, log);
+    }
+
+    /// Finds out which users the apps in `plan` are.
+    pub fn count_apps(&mut self, plan: &Plan) {
+        let mut apps = plan.apps.clone();
+        if !plan.only_apps {
+            // Our app tests servers itself, and that has to work without the proxy.
+            apps.push(android::APP.to_owned());
+        }
+        self.users = android::users_of(&apps);
+    }
+
+    /// Leads connections to Xray, and makes sure that they arrive.
+    pub fn lead(&mut self, now: &Situation, log: &mut Log) -> Result<()> {
+        self.follow(now, log)?;
+        self.test(now, log)
+    }
+
+    /// Makes bpf2socks and the rules fit the situation.
+    pub fn follow(&mut self, now: &Situation, log: &mut Log) -> Result<()> {
+        let task = self.task(now);
+        let needed = task.is_some();
+        if let Some(task) = task.filter(|task| self.bridge.as_ref().is_none_or(|bridge| bridge.task != *task)) {
+            // There can only be one, and what slips through in between is refused.
+            self.bridge = None;
+            let bridge = Bridge::start(&self.program, task, &mut |printed| log.add(printed))?;
+            self.poll.add(&bridge, BRIDGE)?;
+            self.bridge = Some(bridge);
+        }
+        if let Some(bridge) = &mut self.bridge {
+            bridge.follow(now.network)?;
+        }
+        let policy = self.policy(now);
+        self.kernel.follow(policy.as_ref().map(|policy| (policy, now.network)))?;
+        if !needed {
+            self.end_bridge(log);
+        }
+        self.renew_names(if now.plan.is_some() && now.xray.is_some() { now.network.id } else { None });
+        Ok(())
+    }
+
+    /// Android remembers names, and those it could not find for up to a day. What it has learned
+    /// without the proxy is not true with it, and the other way round.
+    fn renew_names(&mut self, asks: Option<u32>) {
+        let before = std::mem::replace(&mut self.asks, asks);
+        if before != asks
+            && let Some(network) = asks.or(before)
+        {
+            android::forget_names(network);
+        }
+    }
+
+    /// What bpf2socks has to do, if it is needed.
+    fn task(&self, now: &Situation) -> Option<Task> {
+        let plan = now.plan.filter(|plan| plan.mode == Mode::Bpf2socks)?;
+        let xray = now.xray?;
+        Some(Task {
+            socks: xray.port,
+            users: self.users.clone(),
+            only_users: plan.only_apps,
+            hotspot: plan.hotspot,
+            ipv6: plan.ipv6 && xray.ipv6 && self.kernel.without_ipv6.is_none(),
+        })
+    }
+
+    /// The rules that fit the situation.
+    fn policy(&self, now: &Situation) -> Option<Policy> {
+        let plan = now.plan?;
+        let entrance = match (plan.mode, now.xray, &self.bridge) {
+            (Mode::Tproxy, Some(xray), _) => {
+                Entrance::Tproxy { port: xray.port, ipv6: xray.ipv6 && self.kernel.without_ipv6.is_none() }
+            }
+            (Mode::Bpf2socks, Some(_), Some(bridge)) => Entrance::Bridge { port: bridge.port },
+            _ => Entrance::Closed,
+        };
+        (entrance != Entrance::Closed || plan.strict).then(|| Policy {
+            entrance,
+            users: self.users.clone(),
+            only_users: plan.only_apps,
+            hotspot: plan.hotspot,
+            ipv6: plan.ipv6,
+            quic: plan.quic,
+            direct_ports: plan.direct_ports.clone(),
+        })
+    }
+
+    /// Finds out whether connections really arrive at Xray. Once is enough, but it takes a network.
+    fn test(&mut self, now: &Situation, log: &mut Log) -> Result<()> {
+        let mode = now.plan.map(|plan| plan.mode);
+        let Some(policy) = self.policy(now).filter(|_| self.tested != mode) else { return Ok(()) };
+        // User 9999 is nobody on Android.
+        let user = if policy.only_users { policy.users.first().map(|users| users.0) } else { Some(9999) };
+        let Some(user) = user.filter(|_| policy.entrance != Entrance::Closed) else { return Ok(()) };
+        let mut works = true;
+        for (name, test) in [("TCP", probe::tcp as fn(Family, u32) -> Verdict), ("UDP", probe::udp)] {
+            match test(Family::V4, user) {
+                Verdict::Works => {}
+                Verdict::Broken(why) => bail!("the kernel does not hand over {name} connections: {why}"),
+                Verdict::Unknown => works = false,
+            }
+            if policy.ipv6
+                && self.kernel.without_ipv6.is_none()
+                && let Verdict::Broken(why) = test(Family::V6, user)
+            {
+                self.kernel.without_ipv6 = Some(format!("{name}: {why}"));
+            }
+        }
+        if works {
+            self.tested = mode;
+        }
+        self.follow(now, log)
+    }
+
+    /// Bpf2socks has printed something, or it is gone. Then this returns how it ended.
+    pub fn hear(&mut self, log: &mut Log) -> Option<String> {
+        let end = hear(&mut self.bridge.as_mut()?.process, log)?;
+        self.bridge = None;
+        Some(end)
+    }
+
+    /// Leaves the phone as it was before.
+    pub fn clear(&mut self, state: &mut State, log: &mut Log) {
+        // Without Xray the rules would leave apps without a network.
+        for _ in 0..3 {
+            match self.kernel.follow(None) {
+                Ok(()) => break,
+                Err(e) => log.say("Error", format!("cannot remove the rules: {e:#}")),
+            }
+        }
+        self.end_bridge(log);
+        self.renew_names(None);
+        kernel::restore(&mut state.settings);
+        set_hardware_offload(true, state, log);
+    }
+
+    fn end_bridge(&mut self, log: &mut Log) {
+        self.bridge = None;
+        if let Err(e) = bridge::clean_up(&self.program) {
+            log.say("Error", format!("cannot remove what bpf2socks has left: {e:#}"));
+        }
+    }
+}
+
+/// Android's shortcut through the modem's hardware. It would lead hotspot clients past the proxy.
+fn set_hardware_offload(allowed: bool, state: &mut State, log: &mut Log) {
+    let wanted = match (allowed, &state.hardware_offload) {
+        (false, None) => "1".to_owned(),
+        (true, Some(before)) => before.clone(),
+        _ => return,
+    };
+    match tether::set_hardware_offload(&wanted) {
+        Ok(before) => state.hardware_offload = (!allowed).then_some(before),
+        Err(e) => log.say("Warning", format!("cannot change the hotspot's hardware shortcut: {e:#}")),
+    }
+}

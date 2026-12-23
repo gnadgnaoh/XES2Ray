@@ -161,6 +161,15 @@ pub fn tell_app(problem: &str) {
     let _ = sys::run(&mut command, &[], Duration::from_secs(10));
 }
 
+/// Empties Android's memory for names on `network`. Before Android 11 nobody can do that.
+pub fn forget_names(network: u32) {
+    /// Number of `flushNetworkCache` in `IDnsResolver`, which never changes.
+    const FLUSH: &str = "11";
+    let mut command = std::process::Command::new("service");
+    command.args(["call", "dnsresolver", FLUSH, "i32", &network.to_string()]);
+    let _ = sys::run(&mut command, &[], Duration::from_secs(2));
+}
+
 /// Asks this process to end when the one that started it does.
 pub fn end_with_parent() -> io::Result<()> {
     check(unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) }).map(drop)

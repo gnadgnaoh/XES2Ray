@@ -1,7 +1,7 @@
 //! Thin wrappers around the system calls that the standard library lacks.
 
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -103,6 +103,52 @@ pub fn read_available(fd: &impl AsRawFd, into: &mut Vec<u8>) -> io::Result<usize
             }
         }
     }
+}
+
+/// Waits for bytes from a Unix socket, and for the descriptor that may come along with them.
+pub fn receive(socket: &impl AsRawFd, into: &mut Vec<u8>) -> io::Result<(usize, Option<OwnedFd>)> {
+    const SPACE: usize = unsafe { libc::CMSG_SPACE(size_of::<RawFd>() as u32) } as usize;
+    #[repr(C, align(8))]
+    struct Control([u8; SPACE]);
+
+    let (mut chunk, mut control) = ([0u8; 4096], Control([0; SPACE]));
+    let mut part = libc::iovec { iov_base: chunk.as_mut_ptr().cast(), iov_len: chunk.len() };
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    message.msg_iov = &mut part;
+    message.msg_iovlen = 1;
+    message.msg_control = control.0.as_mut_ptr().cast();
+    message.msg_controllen = SPACE as _;
+    let count = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut message, libc::MSG_CMSG_CLOEXEC) };
+    check(count as i32)?;
+    into.extend_from_slice(&chunk[..count as usize]);
+    let passed = unsafe {
+        let head = libc::CMSG_FIRSTHDR(&message);
+        let is_descriptor =
+            !head.is_null() && (*head).cmsg_level == libc::SOL_SOCKET && (*head).cmsg_type == libc::SCM_RIGHTS;
+        is_descriptor.then(|| OwnedFd::from_raw_fd(libc::CMSG_DATA(head).cast::<RawFd>().read_unaligned()))
+    };
+    Ok((count as usize, passed))
+}
+
+/// The numbers at the start of the kernel's version.
+pub fn kernel_version() -> Vec<u32> {
+    let mut names: libc::utsname = unsafe { std::mem::zeroed() };
+    unsafe { libc::uname(&mut names) };
+    text(&names.release).split(|c: char| !c.is_ascii_digit()).map_while(|part| part.parse().ok()).collect()
+}
+
+/// What a system call has written into a field of fixed size.
+fn text(field: &[libc::c_char]) -> String {
+    field.iter().take_while(|&&letter| letter != 0).map(|&letter| letter as u8 as char).collect()
+}
+
+/// Name of the network device that `tunnel` belongs to.
+pub fn device_name(tunnel: &impl AsRawFd) -> io::Result<String> {
+    // The kernel's header defines it with the size of an int, but it fills in all of this.
+    const TUNGETIFF: u32 = 0x8004_54d2;
+    let mut device: libc::ifreq = unsafe { std::mem::zeroed() };
+    check(unsafe { libc::ioctl(tunnel.as_raw_fd(), TUNGETIFF as _, &mut device) })?;
+    Ok(text(&device.ifr_name))
 }
 
 pub fn set_nonblocking(fd: &impl AsRawFd) -> io::Result<()> {

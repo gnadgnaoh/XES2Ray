@@ -9,14 +9,17 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::engine::Plan;
+use crate::plan::Plan;
 
-/// Only root can look inside `/data/adb`.
+/// Where the daemon works if it is root. Nobody else can look inside `/data/adb`.
 pub const DIRECTORY: &str = "/data/adb/xes2ray";
 
+/// Where one of its files is, for those that are somewhere else.
 pub fn path(name: &str) -> PathBuf {
     Path::new(DIRECTORY).join(name)
 }
+
+const FILE: &str = "state.json";
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -35,7 +38,7 @@ pub struct State {
 
 impl State {
     pub fn load() -> Self {
-        let read = || -> Result<Self> { Ok(serde_json::from_slice(&fs::read(path("state.json"))?)?) };
+        let read = || -> Result<Self> { Ok(serde_json::from_slice(&fs::read(path(FILE))?)?) };
         let mut state = read().unwrap_or_default();
         if state.boot != boot() {
             // The kernel has started over with its own settings.
@@ -52,11 +55,11 @@ impl State {
 
     pub fn save(&mut self) -> Result<()> {
         self.boot = boot();
-        let (temporary, target) = (path("state.new"), path("state.json"));
+        let temporary = path("state.new");
         let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&temporary)?;
         file.write_all(&serde_json::to_vec(self)?)?;
         file.sync_all()?;
-        fs::rename(temporary, target).context("cannot save the state")
+        fs::rename(temporary, path(FILE)).context("cannot save the state")
     }
 }
 
