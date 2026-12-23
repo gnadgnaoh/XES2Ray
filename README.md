@@ -97,4 +97,4 @@ Mỗi ngày một lần, GitHub Actions xem [Xray-core](https://github.com/XTLS/
 
 ## Giấy phép
 
-[GPL-3.0](LICENSE). Xray-core dùng giấy phép [MPL-2.0](https://github.com/XTLS/Xray-core/blob/main/LICENSE), bpf2socks dùng [GPL-3.0](https://github.com/Asterisk4Magisk/bpf2socks/blob/main/LICENSE), hev-socks5-tunnel dùng [MIT](https://github.com/heiher/hev-socks5-tunnel/blob/main/License).
+[GPL-3.0](LICENSE). Xray-core dùng giấy phép [MPL-2.0](https://github.com/XTLS/Xray-core/blob/main/LICENSE), bpf2socks dùng [GPL-3.0](https://github.com/Asterisk4Magisk/bpf2socks/blob/main/LICENSE), hev-socks5-tunnel dùng [MIT](https://github.com/heiher/hev-socks5-tunnel/blob/main/License). Toàn văn giấy phép của mọi thành phần có trong app: **Cài đặt → Giới thiệu → Toàn văn giấy phép**.

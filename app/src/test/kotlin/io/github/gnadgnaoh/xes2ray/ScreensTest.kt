@@ -249,6 +249,14 @@ class ScreensTest {
     }
 
     @Test
+    fun `all licences come with it`() {
+        show { it }
+        open("Cài đặt", "Giới thiệu", "Toàn văn giấy phép")
+        until { compose.onAllNodesWithText("GNU GENERAL PUBLIC LICENSE", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        picture("licences")
+    }
+
+    @Test
     fun `versions are compared by their numbers`() {
         assertTrue("1.10.0".isNewerThan("1.9.9"))
         assertTrue("1.0.1".isNewerThan("1.0"))

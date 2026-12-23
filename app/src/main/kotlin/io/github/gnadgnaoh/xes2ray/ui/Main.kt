@@ -72,6 +72,9 @@ sealed interface Place : NavKey {
 
     @Serializable
     data object About : Place
+
+    @Serializable
+    data object Licences : Place
 }
 
 private enum class Tab { Home, Servers, Settings }
@@ -98,7 +101,8 @@ fun Screens(model: Model) {
                 entry<Place.EditRule> { EditRule(model, library, it.index, ::back) }
                 entry<Place.Dns> { EditDns(model, library, ::back) }
                 entry<Place.Log> { Log(model, library, ::back) }
-                entry<Place.About> { About(::back) }
+                entry<Place.About> { About(::go, ::back) }
+                entry<Place.Licences> { Licences(::back) }
             },
         )
         Newsreader(model, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 72.dp))

@@ -5,12 +5,18 @@ import android.content.Context
 import android.content.Intent
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -25,7 +31,9 @@ import io.github.gnadgnaoh.xes2ray.R
 import io.github.gnadgnaoh.xes2ray.data.isNewerThan
 import io.github.gnadgnaoh.xes2ray.data.newestVersion
 import java.io.IOException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** Something this app is made of. */
 private class Part(val name: String, val licence: String, val address: String)
@@ -43,7 +51,7 @@ private val parts = listOf(
 private const val PROJECT = "https://github.com/gnadgnaoh/XES2Ray"
 
 @Composable
-fun About(back: () -> Unit) {
+fun About(go: (Place) -> Unit, back: () -> Unit) {
     val context = LocalContext.current
     Page(t("About", "Giới thiệu"), back) { padding ->
         Contents(padding) {
@@ -62,6 +70,29 @@ fun About(back: () -> Unit) {
             }
             Group(t("Made with", "Thành phần sử dụng")) {
                 for (part in parts) Entry(part.name, part.licence) { open(context, part.address) }
+                Entry(t("All licences", "Toàn văn giấy phép"), t("Also of what these are made of", "Gồm cả thư viện bên trong các thành phần trên")) { go(Place.Licences) }
+            }
+        }
+    }
+}
+
+/** The texts that have to come with everything that is in the app. */
+@Composable
+fun Licences(back: () -> Unit) {
+    val context = LocalContext.current
+    val paragraphs by produceState(emptyList<String>()) {
+        val text = withContext(Dispatchers.IO) { context.assets.open("licences.txt").reader().use { it.readText() } }
+        // Their lines are made for wider screens.
+        value = text.replace(Regex("(?m)^(@@ .*)$"), "$1\n").split(Regex("\n\\s*\n")).filter { it.isNotBlank() }.map { it.trim().replace(Regex("\\s*\n\\s*"), " ") }
+    }
+    Page(t("Licences", "Giấy phép"), back) { padding ->
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp, padding.calculateTopPadding(), 16.dp, padding.calculateBottomPadding() + 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(paragraphs) {
+                if (it.startsWith("@@ ")) {
+                    Text(it.drop(3), Modifier.padding(top = 16.dp), style = MaterialTheme.typography.titleMedium)
+                } else {
+                    Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                }
             }
         }
     }

@@ -17,4 +17,14 @@ env "$linker=$clang" cargo build --release --locked --target "$target"
 out=$PWD/out/$abi/xes2rayd
 mkdir -p "out/$abi"
 cp "target/$target/release/xes2rayd" "$out"
+{
+    printf '@@ Rust\n'
+    cat "$(rustc --print sysroot)/share/doc/rust/licenses/Apache-2.0.txt"
+    cargo tree --target "$target" --edges normal,no-proc-macro --prefix none --format '{p}' | sort -u |
+        while read -r name version _; do
+            for source in "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/"$name-${version#v}"; do
+                [ ! -d "$source" ] || licence "$name" "$source"
+            done
+        done
+} > "out/$abi/licences.txt"
 finish "$out"

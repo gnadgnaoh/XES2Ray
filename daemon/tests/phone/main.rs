@@ -26,7 +26,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::sync::LazyLock;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
-use std::{fs, thread};
+use std::{env, fs, thread};
 
 use serde_json::{Value, json};
 use socket2::Type;
@@ -80,7 +80,7 @@ const MODE: &str = "PHONE_MODE";
 const PARTS: &str = "PHONE_PARTS";
 
 fn mode() -> &'static str {
-    static NAME: LazyLock<String> = LazyLock::new(|| std::env::var(MODE).unwrap());
+    static NAME: LazyLock<String> = LazyLock::new(|| env::var(MODE).unwrap());
     &NAME
 }
 
@@ -118,8 +118,8 @@ fn main() -> ExitCode {
         println!("skipped: only root can build a phone");
         return ExitCode::SUCCESS;
     }
-    if std::env::var_os(MODE).is_none() {
-        let good = match std::env::args().nth(1) {
+    if env::var_os(MODE).is_none() {
+        let good = match env::args().nth(1) {
             Some(mode) => in_a_world_of_its_own(&mode, |test| test.status().unwrap().success()),
             None => all_at_once(),
         };
@@ -161,7 +161,7 @@ fn in_a_world_of_its_own<T>(mode: &str, run: impl FnOnce(&mut Command) -> T) -> 
     let groups = Groups::new(mode);
     let mut command = Command::new("unshare");
     command.args(["--net", "--mount", "--pid", "--fork", "--mount-proc"]);
-    command.arg(std::env::current_exe().unwrap()).env(MODE, mode);
+    command.arg(env::current_exe().unwrap()).env(MODE, mode);
     command.envs(groups.iter().map(|groups| (Groups::VARIABLE, &groups.0)));
     run(&mut command)
 }
@@ -178,7 +178,7 @@ fn everything(test: &mut Test) {
     };
     if let Some(why) = start.err().filter(|why| why.contains("this kernel cannot")) {
         println!("  skipped: {why}");
-        let can_skip = std::env::var_os("CI").is_none();
+        let can_skip = env::var_os("CI").is_none();
         test.section("not possible", |_| vec![expect("that is fine here", can_skip), all_go(BROWSER, DIRECT)]);
         return test.section("off again", |daemon| off_again(daemon, &untouched));
     }
@@ -1100,7 +1100,7 @@ struct Test {
 
 impl Test {
     fn section(&mut self, name: &str, steps: impl FnOnce(&mut Daemon) -> Vec<Check>) {
-        if std::env::var(PARTS).is_ok_and(|parts| !parts.split(',').any(|part| part == name)) {
+        if env::var(PARTS).is_ok_and(|parts| !parts.split(',').any(|part| part == name)) {
             return;
         }
         println!("{name}");
@@ -1115,7 +1115,9 @@ impl Test {
             && let Ok(log) = self.daemon.call("log", Value::Null)
         {
             let lines: Vec<_> = log.as_str().unwrap_or_default().lines().collect();
-            println!("  the daemon's log:\n    {}", lines[lines.len().saturating_sub(40)..].join("\n    "));
+            // Who only runs some parts looks for the reason.
+            let most = if env::var_os(PARTS).is_some() { usize::MAX } else { 40 };
+            println!("  the daemon's log:\n    {}", lines[lines.len().saturating_sub(most)..].join("\n    "));
         }
     }
 }

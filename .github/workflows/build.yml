@@ -52,7 +52,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: xray-${{ matrix.abi }}-${{ env.VERSION }}
-          path: xray/out/${{ matrix.abi }}/xray
+          path: xray/out/${{ matrix.abi }}
           if-no-files-found: error
 
   helpers:

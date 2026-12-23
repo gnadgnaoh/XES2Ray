@@ -31,6 +31,15 @@ use_abi() {
     clang=$tools/${triple}26-clang
 }
 
+# Prints the licence of a part, which has to come with the program: licence <name> <directory>
+licence() {
+    find "$2" -maxdepth 1 -type f \( -iname 'licen[cs]e*' -o -iname 'copying*' -o -iname 'notice*' \) | sort | while read -r text; do
+        printf '@@ %s\n' "$1"
+        cat "$text"
+        echo
+    done
+}
+
 # Checks a finished program. Android 15 and newer can run with 16 KB pages, but only on 64-bit phones.
 finish() {
     case $abi in *64*)

@@ -611,8 +611,9 @@ def without_screens():
     step("TPROXY works", until(is_proxied), situation)
 
     def crash():
-        # Both of its processes at once, so that nobody brings it back.
-        root("killall -9 libxes2rayd.so")
+        # The app and both processes of the daemon, so that nobody brings it back.
+        root(f"am force-stop {APP}")
+        root("kill -9 " + " ".join(running("xes2rayd")))
         step("the daemon is gone", until(lambda: not programs()), programs)
     crash()
     root(f"am broadcast -f 32 -a android.intent.action.LOCKED_BOOT_COMPLETED -n {APP}/.system.EarlyReceiver")

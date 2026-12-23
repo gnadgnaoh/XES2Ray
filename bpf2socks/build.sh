@@ -17,4 +17,5 @@ else
     make --silent -C src android ABI="$abi" ANDROID_API=26 ANDROID_NDK_HOME="$ndk"
     "$tools/llvm-strip" -o "$out" "src/build/android/$abi/libbpf2socks.so"
 fi
+licence bpf2socks src > "out/$abi/licences.txt"
 finish "$out"

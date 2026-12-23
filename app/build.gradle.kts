@@ -123,6 +123,40 @@ val collectPrograms = tasks.register<CollectPrograms>("collectPrograms") {
 
 androidComponents.onVariants { it.sources.jniLibs?.addGeneratedSourceDirectory(collectPrograms, CollectPrograms::output) }
 
+/** Joins the licences of everything that is in the app, each text once. */
+abstract class CollectLicences : DefaultTask() {
+    @get:InputFile
+    abstract val ours: RegularFileProperty
+
+    @get:InputFile
+    abstract val apache: RegularFileProperty
+
+    /** Parts start with `@@` and their name. */
+    @get:InputFiles
+    abstract val others: ConfigurableFileCollection
+
+    @get:OutputDirectory
+    abstract val output: DirectoryProperty
+
+    @TaskAction
+    fun collect() {
+        val parts = listOf(
+            "XES2Ray" to ours.get().asFile.readText(),
+            "AndroidX, Jetpack Compose, Kotlin, Material Symbols, ZXing" to apache.get().asFile.readText(),
+        ) + others.sorted().flatMap { "\n${it.readText()}".split("\n@@ ").drop(1) }.map { it.substringBefore('\n') to it.substringAfter('\n') }
+        val texts = parts.groupBy({ it.second.trim() }, { it.first })
+        output.file("licences.txt").get().asFile.writeText(texts.entries.joinToString("\n") { (text, names) -> "@@ ${names.distinct().joinToString()}\n$text\n" })
+    }
+}
+
+val collectLicences = tasks.register<CollectLicences>("collectLicences") {
+    ours = rootProject.layout.projectDirectory.file("LICENSE")
+    apache = layout.projectDirectory.file("apache-2.0.txt")
+    others.from(fileTree(rootDir) { include("*/out/*/licences.txt") }.matching { exclude("*/out/host/*") })
+}
+
+androidComponents.onVariants { it.sources.assets?.addGeneratedSourceDirectory(collectLicences, CollectLicences::output) }
+
 /** An Android for this computer, on which tests draw the screens. */
 val simulator = configurations.register("simulator") { isTransitive = false }
 

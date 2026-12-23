@@ -25,4 +25,11 @@ fi
 out=$PWD/out/$abi/xray
 mkdir -p "out/$abi"
 (cd src && go build -o "$out" -trimpath -buildvcs=false -gcflags="all=-l=4" -ldflags="$ldflags" ./main)
+(
+    cd src
+    licence Go "$(go env GOROOT)"
+    go list -deps -f '{{with .Module}}{{.Path}} {{.Dir}}{{end}}' ./main | sort -u | while read -r name directory; do
+        licence "$name" "$directory"
+    done
+) > "out/$abi/licences.txt"
 finish "$out"
