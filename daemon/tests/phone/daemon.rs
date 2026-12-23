@@ -1,7 +1,9 @@
 //! The app's side of the daemon.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
+use std::net::Shutdown;
+use std::ops::{Deref, DerefMut};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -15,10 +17,16 @@ use serde_json::{Value, json};
 use crate::world::{NETWORKS, run};
 use crate::{OURS, eventually, in_vpn, vpn};
 
-/// What the app has started, and the way to talk with the daemon: `su -c "xes2rayd ctl"` passes
-/// messages on. The one of a VPN is the daemon itself, and takes them at a socket.
+/// What the app has started, and the screens' way to talk with the daemon.
 pub struct Daemon {
     pub process: Child,
+    screens: Talk,
+    /// The service that has started the daemon of a VPN.
+    pub service: Option<Talk>,
+}
+
+/// A conversation.
+pub struct Talk {
     input: Box<dyn Write>,
     messages: Receiver<Value>,
     status: Value,
@@ -26,28 +34,79 @@ pub struct Daemon {
     calls: u64,
 }
 
+/// The other side hears when we hang up, although someone still listens here.
+struct Socket(UnixStream);
+
+impl Write for Socket {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for Socket {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(Shutdown::Both);
+    }
+}
+
+impl Deref for Daemon {
+    type Target = Talk;
+
+    fn deref(&self) -> &Talk {
+        &self.screens
+    }
+}
+
+impl DerefMut for Daemon {
+    fn deref_mut(&mut self) -> &mut Talk {
+        &mut self.screens
+    }
+}
+
 impl Daemon {
+    /// With root `ctl` passes messages on. In a VPN there is a socket for the screens.
     pub fn connect() -> Self {
         let mut command = Command::new(program("xes2rayd", daemon()));
         program("xray", xray());
         program("bpf2socks", bpf2socks());
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
-        if !in_vpn() {
-            let mut process = command.arg("ctl").spawn().unwrap();
-            let (input, output) = (process.stdin.take().unwrap(), process.stdout.take().unwrap());
-            return Self::over(process, input, output);
+        if in_vpn() {
+            command.arg("vpn").current_dir(vpn::HOME).uid(OURS).gid(OURS);
+        } else {
+            command.arg("ctl");
         }
-        let mut process = command.arg("vpn").current_dir(vpn::HOME).uid(OURS).gid(OURS).spawn().unwrap();
-        let mut word = String::new();
-        BufReader::new(process.stdout.take().unwrap()).read_line(&mut word).unwrap();
-        assert_eq!(word, "ready\n");
+        let mut process = command.spawn().unwrap();
+        let first = Talk::over(process.stdin.take().unwrap(), process.stdout.take().unwrap());
+        if !in_vpn() {
+            return Self { process, screens: first, service: None };
+        }
         let socket = UnixStream::connect(Path::new(vpn::HOME).join("ctl.sock")).unwrap();
-        let mut daemon = Self::over(process, socket.try_clone().unwrap(), socket);
+        let screens = Talk::over(Socket(socket.try_clone().unwrap()), socket);
+        let mut daemon = Self { process, screens, service: Some(first) };
         daemon.use_network("rmnet0");
         daemon
     }
 
-    fn over(process: Child, input: impl Write + 'static, mut output: impl Read + Send + 'static) -> Self {
+    /// Without root the daemon only knows from the app which network there is.
+    pub fn use_network(&mut self, name: &str) {
+        let (_, id, ..) = NETWORKS.iter().find(|network| network.0 == name).unwrap();
+        let kind = if name == "rmnet0" { "mobile" } else { "wifi" };
+        self.service.as_mut().unwrap().call("network", json!({ "interface": name, "kind": kind, "id": id })).unwrap();
+    }
+
+    /// The user leaves the app.
+    pub fn close_screens(&mut self) {
+        self.screens.input = Box::new(io::sink());
+        let _ = self.service.is_none().then(|| self.process.kill());
+    }
+}
+
+impl Talk {
+    fn over(input: impl Write + 'static, mut output: impl Read + Send + 'static) -> Self {
         let (sender, messages) = mpsc::channel();
         thread::spawn(move || {
             let mut length = [0; 4];
@@ -60,11 +119,11 @@ impl Daemon {
             }
         });
         let input = Box::new(input);
-        let mut daemon = Self { process, input, messages, status: Value::Null, events: Vec::new(), calls: 0 };
-        while daemon.status.is_null() {
-            daemon.hear(Duration::from_secs(20)).expect("no word from the daemon");
+        let mut talk = Self { input, messages, status: Value::Null, events: Vec::new(), calls: 0 };
+        while talk.status.is_null() {
+            talk.hear(Duration::from_secs(20)).expect("no word from the daemon");
         }
-        daemon
+        talk
     }
 
     pub fn hear(&mut self, limit: Duration) -> Option<Value> {
@@ -90,14 +149,6 @@ impl Daemon {
                 };
             }
         }
-    }
-
-    /// Without root the daemon only knows from the app which network there is.
-    pub fn use_network(&mut self, name: &str) {
-        let (_, id, _, v4, _) = NETWORKS.iter().find(|network| network.0 == name).unwrap();
-        let kind = if name == "rmnet0" { "mobile" } else { "wifi" };
-        let network = json!({ "interface": name, "kind": kind, "id": id, "addresses": [format!("{v4}.2")] });
-        self.call("network", network).unwrap();
     }
 
     pub fn start(&mut self, plan: Value) -> Result<Value, String> {

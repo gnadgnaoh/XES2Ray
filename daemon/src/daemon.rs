@@ -4,7 +4,7 @@
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -29,7 +29,6 @@ pub const READY: &str = "ready";
 const SIGNALS: u64 = 2;
 const NETWORK: u64 = 3;
 const PACKAGES: u64 = 4;
-const OWNER: u64 = 6;
 
 /// With the proxy off and nobody connected there is nothing to stay for.
 const IDLE: Duration = Duration::from_secs(5);
@@ -68,7 +67,7 @@ pub fn work() -> Result<()> {
     poll.add(&network, NETWORK)?;
     poll.add(&packages, PACKAGES)?;
     let way = Way::Root(Box::new(Root::new(poll.clone(), &programs()?)?));
-    serve(poll, way, State::load(), |number, engine| {
+    serve(poll, way, State::load(), None, |number, engine| {
         match number {
             NETWORK => {
                 network.news()?;
@@ -88,21 +87,15 @@ pub fn work() -> Result<()> {
     })
 }
 
-/// The worker of an app that has a VPN instead of root. It works in the current directory, and ends
-/// when nobody holds its input any more.
+/// The worker of an app that has a VPN instead of root. It works in the current directory. The part of
+/// the app that has started it is a client over standard input and output, and both end together.
 pub fn vpn() -> Result<()> {
     // The one from before may need a moment to end.
     let lock = lock()?;
     lock.lock()?;
 
-    let poll = Rc::new(Poll::new()?);
-    poll.add(&io::stdin(), OWNER)?;
-    serve(poll, Way::Vpn(Vpn::default()), State::default(), |number, engine| {
-        if number == OWNER {
-            engine.leave();
-        }
-        Ok(number != OWNER)
-    })
+    let app = (io::stdin().as_fd().try_clone_to_owned()?, io::stdout().as_fd().try_clone_to_owned()?);
+    serve(Rc::new(Poll::new()?), Way::Vpn(Vpn::default()), State::default(), Some(app), |_, _| Ok(true))
 }
 
 /// The directory with all programs of the app.
@@ -113,12 +106,21 @@ fn programs() -> Result<PathBuf> {
 
 /// Does what clients ask for until there is nothing left to do. `hear` gets the numbers that only one
 /// kind of worker knows, and returns whether to go on.
-fn serve(poll: Rc<Poll>, way: Way, state: State, mut hear: impl FnMut(u64, &mut Engine) -> Result<bool>) -> Result<()> {
+fn serve(
+    poll: Rc<Poll>,
+    way: Way,
+    state: State,
+    owner: Option<(OwnedFd, OwnedFd)>,
+    mut hear: impl FnMut(u64, &mut Engine) -> Result<bool>,
+) -> Result<()> {
     let signals = sys::signal_fd(&[libc::SIGTERM, libc::SIGINT, libc::SIGHUP])?;
     poll.add(&signals, SIGNALS)?;
     let mut engine = Engine::new(poll.clone(), &programs()?, way, state)?;
     let mut server = Server::new(poll.clone(), Path::new("ctl.sock"))?;
-    println!("{READY}");
+    match owner {
+        Some((input, output)) => server.accept_owner(input, output)?,
+        None => println!("{READY}"),
+    }
     silence()?;
     engine.resume();
     server.tell(&mut engine);
@@ -157,6 +159,10 @@ fn serve(poll: Rc<Poll>, way: Way, state: State, mut hear: impl FnMut(u64, &mut 
         }
         engine.work();
         server.tell(&mut engine);
+        if server.is_abandoned() {
+            engine.leave();
+            return Ok(());
+        }
     }
 }
 

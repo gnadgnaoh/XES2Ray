@@ -1,12 +1,12 @@
-//! Takes requests from the app over a Unix socket that nobody else can reach.
+//! Takes requests from the app, over a Unix socket that nobody else can reach.
 //!
 //! Every message is JSON with its length in front, as four bytes with the highest first. Requests are
 //! `{"id", "method", "params"}`, answers `{"id", "result"}` or `{"id", "error"}`. In between come
 //! events: `{"event", "data"}`. If there is no daemon to talk to, `ctl` says so with the event "failure".
 
 use std::collections::BTreeMap;
-use std::io::Write;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
@@ -22,6 +22,9 @@ use crate::sys::{self, Poll};
 /// Number of the listening socket in [`Poll`]. Those of clients are higher.
 pub const DOOR: u64 = 100;
 
+/// Number of whoever has started the daemon, if it talks with us, too.
+const OWNER: u64 = 101;
+
 const LONGEST_MESSAGE: usize = 16 << 20;
 
 /// A client that does not read for this long is given up.
@@ -30,6 +33,7 @@ const PATIENCE: Duration = Duration::from_secs(1);
 pub struct Server {
     poll: Rc<Poll>,
     listener: UnixListener,
+    has_owner: bool,
     clients: BTreeMap<u64, Client>,
     newest: u64,
     /// The last status that was sent.
@@ -37,9 +41,10 @@ pub struct Server {
 }
 
 struct Client {
-    socket: UnixStream,
+    input: OwnedFd,
+    output: OwnedFd,
     /// Bytes of a message that is not complete.
-    input: Vec<u8>,
+    unread: Vec<u8>,
     follows_log: bool,
 }
 
@@ -57,22 +62,38 @@ impl Server {
         let listener = UnixListener::bind(path).with_context(|| format!("cannot listen at {}", path.display()))?;
         listener.set_nonblocking(true)?;
         poll.add(&listener, DOOR)?;
-        Ok(Self { poll, listener, clients: BTreeMap::new(), newest: DOOR, status: Value::Null })
+        Ok(Self { poll, listener, has_owner: false, clients: BTreeMap::new(), newest: OWNER, status: Value::Null })
     }
 
+    /// Whether nobody talks with us except our owner, who only wants to know how things are.
     pub fn is_idle(&self) -> bool {
-        self.clients.is_empty()
+        self.clients.keys().all(|&number| number == OWNER)
+    }
+
+    /// Whether our owner is gone, or does not listen any more.
+    pub fn is_abandoned(&self) -> bool {
+        self.has_owner && !self.clients.contains_key(&OWNER)
     }
 
     pub fn accept(&mut self) -> io::Result<()> {
         let (socket, _) = self.listener.accept()?;
-        socket.set_write_timeout(Some(PATIENCE))?;
-        sys::set_nonblocking(&socket)?;
         self.newest += 1;
-        self.poll.add(&socket, self.newest)?;
-        let mut client = Client { socket, input: Vec::new(), follows_log: false };
+        self.add(self.newest, socket.try_clone()?.into(), socket.into())
+    }
+
+    /// Takes whoever has started the daemon as a client.
+    pub fn accept_owner(&mut self, input: OwnedFd, output: OwnedFd) -> io::Result<()> {
+        self.has_owner = true;
+        self.add(OWNER, input, output)
+    }
+
+    fn add(&mut self, number: u64, input: OwnedFd, output: OwnedFd) -> io::Result<()> {
+        sys::set_nonblocking(&input)?;
+        sys::set_nonblocking(&output)?;
+        self.poll.add(&input, number)?;
+        let mut client = Client { input, output, unread: Vec::new(), follows_log: false };
         client.send(&json!({ "event": "status", "data": self.status }))?;
-        self.clients.insert(self.newest, client);
+        self.clients.insert(number, client);
         Ok(())
     }
 
@@ -106,10 +127,10 @@ impl Server {
 impl Client {
     /// Returns whether there can be more.
     fn hear(&mut self, engine: &mut Engine) -> Result<bool> {
-        if sys::read_available(&self.socket, &mut self.input)? == 0 {
+        if sys::read_available(&self.input, &mut self.unread)? == 0 {
             return Ok(false);
         }
-        while let Some(message) = take_message(&mut self.input)? {
+        while let Some(message) = take_message(&mut self.unread)? {
             let call: Call = serde_json::from_slice(&message)?;
             let answer = match self.answer(&call.method, call.params, engine) {
                 Ok(result) => json!({ "id": call.id, "result": result }),
@@ -143,7 +164,7 @@ impl Client {
     }
 
     fn send(&mut self, message: &Value) -> io::Result<()> {
-        self.socket.write_all(&frame(message))
+        sys::write_all(&self.output, &frame(message), PATIENCE)
     }
 }
 
@@ -169,6 +190,10 @@ pub fn take_message(input: &mut Vec<u8>) -> Result<Option<Vec<u8>>> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    use std::thread;
+
     use super::*;
 
     #[test]
@@ -183,5 +208,26 @@ mod tests {
         assert_eq!(take_message(&mut input).unwrap().unwrap(), second.to_string().as_bytes());
         assert!(input.is_empty());
         assert!(take_message(&mut vec![0xff; 4]).is_err());
+    }
+
+    #[test]
+    fn long_messages_need_not_fit_into_the_socket() {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let input = ours.try_clone().unwrap().into();
+        let mut client = Client { input, output: ours.into(), unread: Vec::new(), follows_log: false };
+        let message = json!("x".repeat(3 << 20));
+        let reader = thread::spawn(move || {
+            let mut bytes = vec![0; 4 + (3 << 20) + 2];
+            theirs.read_exact(&mut bytes).unwrap();
+            (bytes, theirs)
+        });
+        client.send(&message).unwrap();
+        let (bytes, theirs) = reader.join().unwrap();
+        assert_eq!(bytes, frame(&message));
+        // Nobody reads it this time.
+        assert_eq!(client.send(&message).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        drop(theirs);
+        assert!(client.send(&message).is_err());
     }
 }

@@ -168,6 +168,9 @@ fn everything(test: &mut Test) {
         test.section("bpf2socks crashes", bridge_crashes);
     }
     test.section("the daemon crashes", daemon_crashes);
+    if in_vpn() {
+        test.section("the app ends", service_ends);
+    }
     test.section("off again", |daemon| off_again(daemon, &untouched));
 }
 
@@ -642,17 +645,12 @@ fn daemon_crashes(daemon: &mut Daemon) -> Vec<Check> {
     run(&format!("kill -9 {old}"));
     let _ = daemon.process.wait();
     if in_vpn() {
-        let ends = eventually(|| !vpn::is_open() && processes("libxray.so").is_empty());
-        let direct = all_go(BROWSER, DIRECT);
+        let mut checks = without_daemon();
         *daemon = Daemon::connect();
         // Only the app still knows what to do.
         let result = daemon.start(plan(A));
-        return vec![
-            expect("its VPN ends", ends),
-            direct,
-            expect(format!("a new one can start: {result:?}"), result.is_ok()),
-            all_go(BROWSER, A),
-        ];
+        checks.extend([expect(format!("a new one can start: {result:?}"), result.is_ok()), all_go(BROWSER, A)]);
+        return checks;
     }
     *daemon = Daemon::connect();
     vec![
@@ -662,6 +660,21 @@ fn daemon_crashes(daemon: &mut Daemon) -> Vec<Check> {
         expect("bpf2socks, too", processes("bpf2socks").len() == usize::from(bridge())),
         all_go(BROWSER, A),
     ]
+}
+
+fn without_daemon() -> Vec<Check> {
+    let ends = eventually(|| !vpn::is_open() && processes("libxray.so").is_empty());
+    vec![expect("its VPN ends", ends), all_go(BROWSER, DIRECT)]
+}
+
+/// Android has stopped the app, or it has crashed.
+fn service_ends(daemon: &mut Daemon) -> Vec<Check> {
+    drop(daemon.service.take());
+    let mut checks = without_daemon();
+    checks.push(expect("the daemon as well", eventually(|| processes("libxes2rayd.so").is_empty())));
+    *daemon = Daemon::connect();
+    checks.extend([expect("a new one can start", daemon.start(plan(A)).is_ok()), all_go(BROWSER, A)]);
+    checks
 }
 
 fn off_again(daemon: &mut Daemon, untouched: &BTreeSet<String>) -> Vec<Check> {
@@ -680,11 +693,7 @@ fn off_again(daemon: &mut Daemon, untouched: &BTreeSet<String>) -> Vec<Check> {
         expect("bpf2socks as well", processes("bpf2socks").is_empty()),
         expect("the daemon stays while the app is open", !processes(worker()).is_empty()),
     ];
-    if in_vpn() {
-        drop(daemon.process.stdin.take());
-    } else {
-        let _ = daemon.process.kill();
-    }
+    daemon.close_screens();
     checks.push(expect("then it ends", eventually(|| processes("libxes2rayd.so").is_empty())));
     checks
 }

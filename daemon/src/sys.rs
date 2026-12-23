@@ -105,6 +105,27 @@ pub fn read_available(fd: &impl AsRawFd, into: &mut Vec<u8>) -> io::Result<usize
     }
 }
 
+/// Writes everything to a descriptor that does not block. Without room for more it waits, but not
+/// longer than `patience`.
+pub fn write_all(fd: &impl AsRawFd, mut bytes: &[u8], patience: Duration) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let count = unsafe { libc::write(fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
+        if count >= 0 {
+            bytes = &bytes[count as usize..];
+            continue;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::WouldBlock {
+            return Err(error);
+        }
+        let mut room = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+        if check(unsafe { libc::poll(&mut room, 1, patience.as_millis() as i32) })? == 0 {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+    }
+    Ok(())
+}
+
 /// Waits for bytes from a Unix socket, and for the descriptor that may come along with them.
 pub fn receive(socket: &impl AsRawFd, into: &mut Vec<u8>) -> io::Result<(usize, Option<OwnedFd>)> {
     const SPACE: usize = unsafe { libc::CMSG_SPACE(size_of::<RawFd>() as u32) } as usize;
