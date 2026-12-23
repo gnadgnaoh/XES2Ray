@@ -1,5 +1,6 @@
 package io.github.gnadgnaoh.xes2ray.proxy
 
+import io.github.gnadgnaoh.xes2ray.core.daemon.Plan
 import io.github.gnadgnaoh.xes2ray.core.link.VlessLink
 import io.github.gnadgnaoh.xes2ray.core.model.Library
 import io.github.gnadgnaoh.xes2ray.core.model.Mode
@@ -30,7 +31,8 @@ class ProxyTest {
     private val store = Store(directory, scope)
     private val daemon = FakeDaemon()
     private val vpn = FakeDaemon()
-    private val proxy = Proxy(store, scope, calm = 40, linger = 100) { mode, start -> if (mode.needsRoot) daemon.call() else vpn.find(start) }
+    private var privateDns = false
+    private val proxy = Proxy(store, scope, { Plan.of(it, privateDns) }, calm = 40, linger = 100) { mode, start -> if (mode.needsRoot) daemon.call() else vpn.find(start) }
 
     @After
     fun stop() {
@@ -55,6 +57,16 @@ class ProxyTest {
         proxy.enter()
         proxy.switch(true)
         until { it.isOn && it.wanted == null }
+    }
+
+    @Test
+    fun `changes also go by what this phone has`() = test {
+        switchOn()
+        privateDns = true
+        store.change { it.copy(settings = it.settings.copy(hotspot = !it.settings.hotspot)) }
+        val wanted = Plan.of(store.loaded(), privateDns = true)?.id
+        assertTrue(wanted != Plan.of(store.loaded())?.id)
+        until { it.status?.plan == wanted }
     }
 
     @Test

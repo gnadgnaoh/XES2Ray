@@ -13,7 +13,6 @@ import io.github.gnadgnaoh.xes2ray.R
 import io.github.gnadgnaoh.xes2ray.core.AppJson
 import io.github.gnadgnaoh.xes2ray.core.Text
 import io.github.gnadgnaoh.xes2ray.core.config.XrayConfig
-import io.github.gnadgnaoh.xes2ray.core.daemon.Plan
 import io.github.gnadgnaoh.xes2ray.core.daemon.Status
 import io.github.gnadgnaoh.xes2ray.core.daemon.frame
 import io.github.gnadgnaoh.xes2ray.core.daemon.nextFrame
@@ -26,7 +25,7 @@ import io.github.gnadgnaoh.xes2ray.proxy.ChildProgram
 import io.github.gnadgnaoh.xes2ray.proxy.Refusal
 import io.github.gnadgnaoh.xes2ray.system.LookReceiver
 import io.github.gnadgnaoh.xes2ray.system.Notices
-import io.github.gnadgnaoh.xes2ray.system.fit
+import io.github.gnadgnaoh.xes2ray.system.planOf
 import io.github.gnadgnaoh.xes2ray.system.note
 import java.io.DataInputStream
 import java.io.File
@@ -116,7 +115,7 @@ class ProxyVpn : VpnService() {
     private fun plan(): JsonObject {
         val library = readLibrary(filesDir)
         if (library.settings.mode.needsRoot) throw Refusal("the mode of the app is not VPN")
-        return AppJson.encodeToJsonElement(fit(Plan.of(library) ?: throw Refusal("there is no server"))).jsonObject
+        return AppJson.encodeToJsonElement(planOf(library) ?: throw Refusal("there is no server")).jsonObject
     }
 
     private fun describe(network: JsonObject, silent: String?) = JsonObject(network + ("silent" to JsonPrimitive(silent)))

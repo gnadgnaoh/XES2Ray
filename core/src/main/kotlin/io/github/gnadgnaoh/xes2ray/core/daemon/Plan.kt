@@ -39,31 +39,22 @@ data class Plan(
     val strict: Boolean,
     val autostart: Boolean,
 ) {
-    /**
-     * The same for a phone with private DNS. Connections go to the very address that its provider, or that of
-     * the browser, has given to the app. Otherwise the server looks up each name again, as the phone may still
-     * remember wrong answers of the network.
-     */
-    fun withPrivateDns(): Plan {
-        val inbounds = config.getValue("inbounds").jsonArray.map { it.jsonObject }.map { inbound ->
-            val sniffing = inbound["sniffing"]?.jsonObject ?: return@map inbound
-            JsonObject(inbound + ("sniffing" to JsonObject(sniffing + ("routeOnly" to JsonPrimitive(true)))))
-        }
-        return copy(config = JsonObject(config + ("inbounds" to JsonArray(inbounds))))
-    }
-
     companion object {
         /** What the user has chosen, or null without a server. */
-        fun of(library: Library): Plan? = library.server?.let { of(library.settings, it, library.servers, library.checks[it.id]?.ipv6) }
+        fun of(library: Library, privateDns: Boolean = false): Plan? =
+            library.server?.let { of(library.settings, it, library.servers, library.checks[it.id]?.ipv6, privateDns) }
 
-        /** [reachesIpv6] tells whether [server] can connect to IPv6 addresses, as far as that is known. */
-        fun of(settings: Settings, server: Server, servers: List<Server>, reachesIpv6: Boolean?): Plan {
+        /**
+         * [reachesIpv6] tells whether [server] can connect to IPv6 addresses, as far as that is known, and
+         * [privateDns] whether the user has chosen a provider for it.
+         */
+        fun of(settings: Settings, server: Server, servers: List<Server>, reachesIpv6: Boolean?, privateDns: Boolean = false): Plan {
             // Not knowing it is no reason to try: apps would wait for each address in vain.
             val ipv6 = settings.ipv6.or(reachesIpv6 == true)
             val config = XrayConfig(settings, servers, ipv6)
             val plan = Plan(
                 name = server.name,
-                config = config.of(server),
+                config = config.of(server).let { if (privateDns) withoutNames(it) else it },
                 mode = settings.mode,
                 networks = settings.networks,
                 apps = settings.apps.sorted(),
@@ -76,6 +67,19 @@ data class Plan(
                 autostart = settings.autostart,
             )
             return plan.copy(id = digest(AppJson.encodeToString(plan)))
+        }
+
+        /**
+         * Connections go to the very address that private DNS, or that of the browser, has given to the app.
+         * Otherwise the server looks up each name again, as the phone may still remember wrong answers of the
+         * network.
+         */
+        private fun withoutNames(config: JsonObject): JsonObject {
+            val inbounds = config.getValue("inbounds").jsonArray.map { it.jsonObject }.map { inbound ->
+                val sniffing = inbound["sniffing"]?.jsonObject ?: return@map inbound
+                JsonObject(inbound + ("sniffing" to JsonObject(sniffing + ("routeOnly" to JsonPrimitive(true)))))
+            }
+            return JsonObject(config + ("inbounds" to JsonArray(inbounds)))
         }
 
         private fun digest(text: String): String =

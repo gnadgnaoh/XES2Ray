@@ -6,6 +6,7 @@ import android.net.LinkProperties
 import android.os.Build
 import android.provider.Settings
 import io.github.gnadgnaoh.xes2ray.core.daemon.Plan
+import io.github.gnadgnaoh.xes2ray.core.model.Library
 import java.net.InetAddress
 
 /**
@@ -38,9 +39,9 @@ fun Context.resolvers(properties: LinkProperties): List<String> {
 val Context.network: LinkProperties?
     get() = getSystemService(ConnectivityManager::class.java).run { getLinkProperties(activeNetwork) }
 
-/** Whoever has chosen a provider wants the addresses to come from there. */
-fun Context.fit(plan: Plan): Plan {
-    val provider = network?.let(::provider) ?: return plan
-    note("names are up to $provider")
-    return plan.withPrivateDns()
-}
+/** What xes2rayd has to do on this phone. Whoever has chosen a provider wants the addresses to come from there. */
+fun Context.planOf(library: Library): Plan? = Plan.of(library, privateDns = hasProvider())
+
+/** Whether the user has chosen a provider for private DNS. There need not be a network to tell. */
+private fun Context.hasProvider() = Build.VERSION.SDK_INT >= 28 &&
+    (setting("private_dns_mode")?.let { it == "hostname" } ?: (network?.privateDnsServerName != null))

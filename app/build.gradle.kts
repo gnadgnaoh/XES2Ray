@@ -19,8 +19,8 @@ android {
         applicationId = "io.github.gnadgnaoh.xes2ray"
         minSdk = 26
         targetSdk = 37
-        versionCode = 3
-        versionName = "0.1.2"
+        versionCode = 4
+        versionName = "0.1.3"
         buildConfigField("String", "XRAY", "\"${upstream["XRAY_TAG"]}\"")
         buildConfigField("String", "BPF2SOCKS", "\"${upstream["BPF2SOCKS_TAG"]}\"")
     }

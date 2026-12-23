@@ -7,6 +7,7 @@ import io.github.gnadgnaoh.xes2ray.core.daemon.Plan
 import io.github.gnadgnaoh.xes2ray.core.daemon.Status
 import io.github.gnadgnaoh.xes2ray.core.daemon.Traffic
 import io.github.gnadgnaoh.xes2ray.core.json
+import io.github.gnadgnaoh.xes2ray.core.model.Library
 import io.github.gnadgnaoh.xes2ray.core.model.Mode
 import io.github.gnadgnaoh.xes2ray.data.Store
 import io.github.gnadgnaoh.xes2ray.system.note
@@ -81,7 +82,8 @@ data class ProxyState(
 class Proxy(
     private val store: Store,
     private val scope: CoroutineScope,
-    private val fit: (Plan) -> Plan = { it },
+    /** What the daemon has to do, or null without a server. */
+    private val planOf: (Library) -> Plan? = { Plan.of(it) },
     /** How long nothing has to change before the daemon hears about it, in milliseconds. */
     private val calm: Long = 700,
     /** How long to keep the conversation when nobody looks any more. */
@@ -106,7 +108,7 @@ class Proxy(
 
     init {
         scope.launch { state.collect { note("$it") } }
-        val plans = store.library.filterNotNull().map(Plan::of).distinctUntilChanged().flowOn(Dispatchers.Default)
+        val plans = store.library.filterNotNull().map(planOf).distinctUntilChanged().flowOn(Dispatchers.Default)
         scope.launch {
             combine(plans, state.map { it.status }.distinctUntilChanged()) { plan, _ -> plan }.collectLatest { plan ->
                 if (!isDue(plan)) return@collectLatest
@@ -146,7 +148,7 @@ class Proxy(
         current.update { it.copy(wanted = on, problem = null) }
         turns.withLock {
             attempt {
-                follow(if (on) Plan.of(store.loaded())?.let(fit) else null)
+                follow(if (on) planOf(store.loaded()) else null)
                 // The answer comes before the news.
                 withTimeoutOrNull(calm) { state.first { it.isOn == on } }
             }
