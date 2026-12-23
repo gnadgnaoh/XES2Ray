@@ -35,6 +35,9 @@ HIDDEN, ADDRESS = "hidden.alt", "203.0.113.80"
 KNOWN = "example.org"
 GREETING = "you came through the proxy"
 
+# There is nothing at this address.
+NOBODY = "203.0.113.81"
+
 # Providers for private DNS. Nobody answers at the last one.
 PROVIDER, GOOGLE, SILENT = "one.one.one.one", "dns.google", "example.org"
 
@@ -59,7 +62,14 @@ def root(command, **options):
     return shell("/system/xbin/su 0 sh -c " + shlex.quote(command), **options)
 
 
-API = int(shell("getprop ro.build.version.sdk"))
+def version():
+    """The API level of Android, which may need a moment before it answers at all."""
+    while not (answer := shell("getprop ro.build.version.sdk").strip()).isdigit():
+        time.sleep(1)
+    return int(answer)
+
+
+API = version()
 KERNEL = tuple(map(int, re.match(r"(\d+)\.(\d+)", shell("uname -r")).groups()))
 
 
@@ -80,21 +90,42 @@ def nodes():
     return [Node(node) for node in xml.etree.ElementTree.fromstring(text).iter("node")]
 
 
+def named(seen, name):
+    for fits in (lambda text: text == name, lambda text: name in text):
+        for node in seen:
+            if any(text and fits(text) for text in node.names):
+                return node
+
+
 def find(name, limit=20):
     """Waits for something called `name`."""
     end = time.monotonic() + limit
     while True:
         seen = nodes()
-        for fits in (lambda text: text == name, lambda text: name in text):
-            for node in seen:
-                if any(text and fits(text) for text in node.names):
-                    return node
-        if time.monotonic() > end:
+        if node := named(seen, name):
+            return node
+        if named(seen, "isn't responding") and (wait := named(seen, "Wait")):
+            # The emulator is slow, and Android itself does not stand that.
+            shell("input tap %d %d" % wait.middle)
+        elif time.monotonic() > end:
             return None
+
+
+def scroll(direction):
+    width, height = map(int, re.findall(r"(\d+)x(\d+)", shell("wm size"))[-1])
+    low, high = height * 3 // 4, height // 4
+    begin, end = (low, high) if direction == "down" else (high, low)
+    shell(f"input swipe {width // 2} {begin} {width // 2} {end} 300")
+    time.sleep(1)
 
 
 def tap(name, limit=20):
     node = find(name, limit)
+    # The rest of the page may be past the edge of a small screen.
+    for direction in ("down", "up", "up"):
+        if node is None:
+            scroll(direction)
+            node = find(name, 3)
     if node is None:
         texts = sorted({text for node in nodes() for text in node.names if text})
         raise AssertionError(f"there is no '{name}' among {texts}")
@@ -114,9 +145,17 @@ def choose(setting, value):
     tap_again("Settings")
     tap(setting)
     tap(value)
+    if value == "VPN":
+        agree()
     # The dialog takes a moment to go.
     time.sleep(1)
     tap_again("Home")
+
+
+def agree():
+    """Android asks whether the app may have a VPN, unless it remembers the answer."""
+    if find("Connection request", 5):
+        tap("OK")
 
 
 def open_app():
@@ -167,6 +206,16 @@ def finds_names():
     return bool(re.fullmatch("[0-9a-f.:]+", fetch("name", f"{secrets.token_hex(4)}-dnsotls-ds.metric.gstatic.com")))
 
 
+def has_internet():
+    """What Android thinks about the network that apps use."""
+    text = shell("dumpsys connectivity")
+    networks = re.findall(r"NetworkAgentInfo ?\{.*", text)
+    number = re.search(r"Active default network: (\d+)", text)
+    vpn = [network for network in networks if re.search(r"Transports: \S*VPN", network)]
+    default = [network for network in networks if number and f"network{{{number[1]}}}" in network]
+    return "VALIDATED" in "".join(vpn or default)
+
+
 def is_proxied():
     # Android would remember for a day that a name does not exist, so nobody may have asked for it before.
     return GREETING in fetch("tcp", f"{secrets.token_hex(4)}.{HIDDEN}")
@@ -204,6 +253,11 @@ def until(condition, limit=30):
             return False
         time.sleep(0.5)
     return True
+
+
+def tunnels():
+    """The devices of VPNs. Each new one gets another number."""
+    return re.findall(r"(\d+): (tun\d+)", shell("ip link"))
 
 
 def traces():
@@ -274,9 +328,11 @@ def serve(certificate):
             {"tag": "dns", "protocol": "dns"},
             # Without the rule Xray would not let others into this machine.
             {"tag": "web", "protocol": "freedom", "settings": {"redirect": f"127.0.0.1:{WEB}", "firewall": [{"action": "allow"}]}},
+            {"tag": "silence", "protocol": "freedom", "settings": {"redirect": f"{NOBODY}:853"}},
         ],
         "routing": {"rules": [
             {"port": 53, "outboundTag": "dns"},
+            {"ip": [ADDRESS], "port": 853, "outboundTag": "silence"},
             {"ip": [ADDRESS], "outboundTag": "web"},
             {"domain": [f"domain:{HIDDEN}"], "outboundTag": "web"},
         ]},
@@ -335,6 +391,8 @@ def attempt(part, *arguments):
         part(*arguments)
     except Exception as error:
         step(f"{part.__name__} stopped: {error}", False, situation)
+    # Something may have kept the test from doing this.
+    root(f"{FETCH} stop {ROOT}/ctl.sock")
     shell(f"am force-stop {APP}")
     if not step("nothing goes on running", until(lambda: not programs(), 20), programs):
         root("killall libxes2rayd.so")
@@ -374,8 +432,7 @@ def restart_android():
 
 def without_root():
     tap("Go without root")
-    # Android asks whether the app may have a VPN.
-    tap("OK")
+    agree()
     if not works("VPN"):
         return
     notifications = [line for line in shell("dumpsys notification").splitlines() if f"pkg={APP}" in line]
@@ -400,7 +457,7 @@ def without_root():
     shell(f"cmd statusbar click-tile {tile}")
     step("the tile switches it off", until(lambda: not is_proxied()), situation)
     step("then nothing goes on running", until(lambda: not programs()), programs)
-    step("the VPN is gone", not re.search(r"\btun\d", shell("ip link")), lambda: shell("ip link"))
+    step("the VPN is gone", not tunnels(), tunnels)
     shell(f"cmd statusbar click-tile {tile}")
     step("the tile switches it on", until(is_proxied), situation)
 
@@ -418,7 +475,18 @@ def without_root():
     picture("paused")
     shell("svc wifi enable")
     step("it resumes on Wi-Fi", until(is_proxied), situation)
+
+    choose("Networks", "Only mobile data")
+    step("it pauses on Wi-Fi", until(lambda: not is_proxied()), situation)
+    shell("svc wifi disable")
+    step("it resumes on the mobile network", until(is_proxied), situation)
+    before = tunnels()
+    time.sleep(15)
+    step("it does not take its own VPN for another network", before and tunnels() == before, lambda: f"{before} {tunnels()} {situation()}")
+    shell("svc wifi enable")
+    step("it pauses on Wi-Fi again", until(lambda: not is_proxied()), situation)
     choose("Networks", "All networks")
+    step("it resumes on every network", until(is_proxied), situation)
     tap_again("Proxy")
     step("it can be switched off", until(lambda: not is_proxied()), situation)
     picture("off")
@@ -478,29 +546,33 @@ def private_dns(link):
     use_provider(PROVIDER)
     step("without the proxy there are no names", until(lambda: not finds_names()))
     open_link(link)
+    tap("Test")
     delays = lambda: [text for node in nodes() for text in node.names if text and re.fullmatch(r"\d+ ms", text)]
     step("the app finds its server all the same", until(delays, 60))
     picture("server")
     tap("Settings")
     tap("Home")
-    for mode in ("TPROXY", "BPF2SOCKS", "VPN"):
+    for mode, wait in (("TPROXY", 45), ("BPF2SOCKS", 5), ("VPN", 15)):
         if mode != "BPF2SOCKS" or KERNEL >= (5, 2):
-            attempt(with_private_dns, mode, VPN if mode == "VPN" else ROOT)
+            attempt(with_private_dns, mode, VPN if mode == "VPN" else ROOT, wait)
 
 
-def with_private_dns(mode, directory):
+def with_private_dns(mode, directory, wait):
     only_through_proxy()
     use_provider(PROVIDER)
     open_app()
     choose("Mode", mode)
+    # Now Android takes longer and longer breaks between its tries.
+    time.sleep(wait)
+    step("without the proxy there is no internet", not has_internet(), lambda: shell("dumpsys connectivity")[:3000])
     before = len(server_log())
     tap("Proxy")
     if mode == "VPN":
-        tap("OK")
-    # Android would wait for a minute before it tries again.
+        agree()
     if not finds_names_soon(f"names are found with {mode}"):
         return
     step("connections go through the proxy", GREETING in fetch("tcp", ADDRESS), situation)
+    step("Android knows that there is internet", until(has_internet), lambda: shell("dumpsys connectivity")[:3000])
     # In a VPN, Android 9 does without private DNS.
     is_used = mode != "VPN" or API > 28
     step("the provider gets the questions", (":853" in server_log()[before:]) == is_used)
@@ -520,6 +592,9 @@ def with_private_dns(mode, directory):
         hears = lambda: silent_provider(directory)
         step("the app hears about a provider that does not answer", until(lambda: hears() == SILENT, 60), hears)
         picture("silent-provider")
+        way = lambda: is_strict() and shell(f"ip route get {ADDRESS}")
+        before = way()
+        step("that disturbs nobody", before and all(way() == before for _ in range(20)), lambda: f"{before} {way()}")
         use_provider(PROVIDER)
         step("and that there is another one", until(lambda: not hears(), 60), hears)
         finds_names_soon("then names are found again")
@@ -555,11 +630,17 @@ def server_log():
 
 
 def only_through_proxy(only=True):
-    """Whether private DNS has to go through the proxy."""
-    rule = f"OUTPUT -p tcp --dport 853 -m owner --uid-owner {os.getuid()} -j REJECT --reject-with tcp-reset"
-    change = lambda what: subprocess.run(["sudo", "iptables", "-w", what, *rule.split()], stderr=subprocess.DEVNULL).returncode == 0
-    if change("-C") != only:
-        assert change("-I" if only else "-D"), "the firewall of this machine does not do that"
+    """Whether private DNS has to go through the proxy, and what Android looks for to see if there is internet."""
+    for protocol, port in (("tcp", 853), ("udp", 853), ("udp", 443)):
+        rule = f"OUTPUT -p {protocol} --dport {port} -m owner --uid-owner {os.getuid()} -j REJECT"
+        change = lambda what: subprocess.run(["sudo", "iptables", "-w", what, *rule.split()], stderr=subprocess.DEVNULL).returncode == 0
+        if change("-C") != only:
+            assert change("-I" if only else "-D"), "the firewall of this machine does not do that"
+    # The phone's DNS server looks whether this is there.
+    if only:
+        pathlib.Path("no-data").touch()
+    else:
+        pathlib.Path("no-data").unlink(missing_ok=True)
 
 
 def use_provider(name):
@@ -576,11 +657,11 @@ def allow(good):
 def look_at_logs():
     log = adb("logcat", "-d", limit=120)
     (RESULTS / "logcat.txt").write_text(log)
-    crashes = re.findall(r".*(?:FATAL EXCEPTION|ANR in |Fatal signal).*(?:\n.*){0,12}", log)
-    # The first two lines have the name of the process. If all of Android goes, that is not about us.
+    crashes = re.findall(r".*(?:FATAL EXCEPTION.*\n.*Process: |ANR in |Fatal signal).*(?:\n.*){0,12}", log)
+    # Up to there it is about the process. If all of Android goes, that is not about us.
     ours = [
         crash for crash in crashes
-        if re.search("xes2ray|libxray|bpf2socks", "".join(crash.splitlines()[:2])) and "DeadSystemException" not in crash
+        if re.search(r"(Process: |ANR in |Fatal signal).*(xes2ray|libxray|bpf2socks)", crash) and "DeadSystemException" not in crash
     ]
     step("nothing crashed", not ours, lambda: "\n".join(ours[:3]))
     denied = sorted({re.sub(r".*(avc: +denied)", r"\1", line) for line in log.splitlines() if "avc: " in line and re.search(r"xes2ray|libxray|bpf2socks", line)})

@@ -15,8 +15,8 @@ public class Fetch {
     private static final int LIMIT = 5000;
 
     /**
-     * Arguments: tcp or udp, a host and a port. Or name and a host, for its address. Or log or status, and
-     * where xes2rayd listens.
+     * Arguments: tcp or udp, a host and a port. Or name and a host, for its address. Or log, status or stop,
+     * and where xes2rayd listens.
      */
     public static void main(String[] arguments) {
         try {
@@ -29,8 +29,9 @@ public class Fetch {
 
     private static String answer(String[] arguments) throws IOException {
         switch (arguments[0]) {
-            case "log": return hear(arguments[1], "\"id\":1");
-            case "status": return hear(arguments[1], "\"event\":\"status\"");
+            case "log": return hear("log", arguments[1], "\"id\":1");
+            case "status": return hear("log", arguments[1], "\"event\":\"status\"");
+            case "stop": return hear("stop", arguments[1], "\"id\":1");
         }
         InetAddress address = InetAddress.getByName(arguments[1]);
         if (arguments[0].equals("name")) return address.getHostAddress();
@@ -39,11 +40,11 @@ public class Fetch {
         return new String(arguments[0].equals("tcp") ? tcp(address, port, question) : udp(address, port, question));
     }
 
-    /** What the daemon says in the first message with these words, after it was asked for its log. */
-    private static String hear(String door, String words) throws IOException {
+    /** What the daemon says in the first message with these words, after it was asked to do something. */
+    private static String hear(String method, String door, String words) throws IOException {
         try (LocalSocket socket = new LocalSocket()) {
             socket.connect(new LocalSocketAddress(door, LocalSocketAddress.Namespace.FILESYSTEM));
-            byte[] question = "{\"id\":1,\"method\":\"log\"}".getBytes();
+            byte[] question = ("{\"id\":1,\"method\":\"" + method + "\"}").getBytes();
             DataOutputStream output = new DataOutputStream(socket.getOutputStream());
             output.writeInt(question.length);
             output.write(question);
