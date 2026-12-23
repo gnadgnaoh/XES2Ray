@@ -256,12 +256,12 @@ fn confine(rights: Rights, memory: u64, parent: u32) -> io::Result<()> {
             // Not everyone may raise a limit. The programs work with less, too.
             libc::setrlimit(limit, &value);
         }
+        if let Some(user) = rights.user {
+            become_user(user, rights.capabilities)?;
+        }
         if !rights.shares_ports {
             // Not every kernel can do this. Then a few connections do not work.
             let _ = forbid_sharing_ports();
-        }
-        if let Some(user) = rights.user {
-            become_user(user, rights.capabilities)?;
         }
         // Changing the user clears this, so it comes last.
         check(libc::prctl(libc::PR_SET_PDEATHSIG, rights.last_signal))?;
@@ -273,6 +273,10 @@ fn confine(rights: Rights, memory: u64, parent: u32) -> io::Result<()> {
 }
 
 /// Lets SO_REUSEPORT do nothing if its value is as long as a number, although it seems to work.
+///
+/// Android forbids apps some system calls. In some versions of KernelSU a program that an app runs as
+/// root gets rid of that only until it forbids something itself. Then it cannot become another user any
+/// more, so this comes after that. Xray also runs under the rules for apps, as it does without root.
 fn forbid_sharing_ports() -> io::Result<()> {
     /// The instructions, which all need one number.
     const LOAD: u16 = 0x20;
@@ -295,7 +299,11 @@ fn forbid_sharing_ports() -> io::Result<()> {
     }
     steps[LAST - 1] = step(RETURN, libc::SECCOMP_RET_ERRNO, 0);
     let program = libc::sock_fprog { len: steps.len() as u16, filter: steps.as_mut_ptr() };
-    check(unsafe { libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program) }).map(drop)
+    unsafe {
+        // Without being root this is only allowed to those who give up getting more rights.
+        check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))?;
+        check(libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program)).map(drop)
+    }
 }
 
 /// Gives up being root, but for `capabilities`.
