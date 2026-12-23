@@ -23,8 +23,8 @@ use std::net::SocketAddr;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::LazyLock;
 use std::sync::atomic::Ordering;
+use std::thread;
 use std::time::{Duration, Instant};
-use std::{fs, thread};
 
 use serde_json::{Value, json};
 use socket2::Type;
@@ -33,7 +33,7 @@ use app::{ADDRESS, App, Line, Sniffer, TEXT, closing, fresh_name, meanwhile};
 use daemon::{Daemon, processes};
 use world::{
     Groups, Phone, QUESTION, SERVER, default_network, families, freeze_server, has_ipv6, inside, kernel, netd_starts,
-    output, packages, run, traces,
+    offers_bbr, output, packages, run, traces,
 };
 
 /// Addresses the proxy server connects from, for the two servers a and b.
@@ -214,10 +214,6 @@ fn on(daemon: &mut Daemon) -> Vec<Check> {
 
 fn uses_bbr() -> bool {
     output(&format!("ss -tinH dst {SERVER}")).contains("bbr")
-}
-
-fn offers_bbr() -> bool {
-    fs::read_to_string("/proc/sys/net/ipv4/tcp_available_congestion_control").is_ok_and(|names| names.contains("bbr"))
 }
 
 fn no_port(name: &str, find: impl FnOnce() -> Option<u16>) -> Check {
@@ -682,6 +678,8 @@ fn off_again(daemon: &mut Daemon, untouched: &BTreeSet<String>) -> Vec<Check> {
     let began = Instant::now();
     let result = daemon.call("stop", Value::Null);
     let took = began.elapsed();
+    // Android's own rules for a VPN go a moment after it.
+    eventually(|| !vpn::is_open());
     let left: Vec<_> = traces().symmetric_difference(untouched).cloned().collect();
     let mut checks = vec![
         expect(format!("it stops in {took:?}: {result:?}"), result.is_ok()),

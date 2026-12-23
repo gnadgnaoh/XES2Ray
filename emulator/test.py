@@ -117,8 +117,13 @@ def choose(setting, value):
 
 
 def open_app():
-    shell(f"am start -W {APP}/.MainActivity")
-    time.sleep(3)
+    """Android itself may just be starting again. Version 17 does that on emulators when an app closes, as
+    it cannot keep a picture of it."""
+    def is_open():
+        shell(f"am start -W {APP}/.MainActivity")
+        time.sleep(3)
+        return APP in shell("dumpsys window | grep mCurrentFocus")
+    until(is_open, 90)
 
 
 def picture(name):
@@ -357,14 +362,13 @@ def without_root():
         return
     notifications = [line for line in shell("dumpsys notification").splitlines() if f"pkg={APP}" in line]
     step("it needs no notification", not notifications, lambda: "\n".join(notifications))
-    # Android 17 for emulators crashes when an app closes, as it cannot keep a picture of it.
     root(f"kill -9 $(pidof {APP})")
     step("it goes on without the app", until(is_proxied, 5), situation)
     follows_networks()
 
-    shell("dumpsys battery unplug")
-    print(shell("dumpsys deviceidle force-idle").strip())
-    step("it goes on while the phone sleeps", until(is_proxied, 5), situation)
+    answer = shell("dumpsys battery unplug; dumpsys deviceidle enable; dumpsys deviceidle force-idle")
+    step("the phone sleeps", "Now forced" in answer, lambda: answer)
+    step("it goes on in its sleep", until(is_proxied, 5), situation)
     shell("dumpsys deviceidle unforce; dumpsys battery reset")
 
     root("killall -9 libxes2rayd.so")
@@ -383,6 +387,8 @@ def without_root():
     step("the tile switches it on", until(is_proxied), situation)
 
     shell(f"settings put secure always_on_vpn_app {APP}")
+    # Android takes its time to write that down.
+    time.sleep(5)
     restart_android()
     step("Android brings it back", until(is_proxied, 120), situation)
     shell("settings delete secure always_on_vpn_app")
@@ -453,8 +459,12 @@ def allow(user, good):
 def look_at_logs():
     log = adb("logcat", "-d", limit=120)
     (RESULTS / "logcat.txt").write_text(log)
-    crashes = re.findall(rf".*(?:FATAL EXCEPTION|ANR in {APP}|Fatal signal).*(?:\n.*){{0,12}}", log)
-    ours = [crash for crash in crashes if "xes2ray" in crash or "libxray" in crash]
+    crashes = re.findall(r".*(?:FATAL EXCEPTION|ANR in |Fatal signal).*(?:\n.*){0,12}", log)
+    # The first two lines have the name of the process. If all of Android goes, that is not about us.
+    ours = [
+        crash for crash in crashes
+        if re.search("xes2ray|libxray|bpf2socks", "".join(crash.splitlines()[:2])) and "DeadSystemException" not in crash
+    ]
     step("nothing crashed", not ours, lambda: "\n".join(ours[:3]))
     denied = sorted({re.sub(r".*(avc: +denied)", r"\1", line) for line in log.splitlines() if "avc: " in line and re.search(r"xes2ray|libxray|bpf2socks", line)})
     print(f"{len(denied)} refusals by SELinux about us\n  " + "\n  ".join(denied[:20]))

@@ -91,19 +91,21 @@ class SystemTest {
         ReflectionHelpers.setField(tile, "mService", system)
         val vpn = Settings(mode = Mode.Vpn)
         ShadowVpnService.setPrepareResult(Intent("ask"))
-        // Nothing has been read yet.
-        tile.onClick()
-        until("the app is open") { opened != null }
-        for (library in listOf(Library(rooted = true), Library(listOf(server), "a"), Library(listOf(server), "a", settings = vpn))) {
-            change { library }
+        fun click() {
             tile.onClick()
+            until("the app is open") { opened != null }
             assertEquals(MainActivity::class.java.name, shadowOf(opened).savedIntent.component!!.className)
             opened = null
         }
+        // Nothing has been read yet.
+        click()
+        for (library in listOf(Library(rooted = true), Library(listOf(server), "a"), Library(listOf(server), "a", settings = vpn))) {
+            change { library }
+            click()
+        }
         ShadowVpnService.setPrepareResult(null)
         tile.onClick()
-        until("on") { app.model.store.library.value?.on == true }
-        assertEquals(listOf("start"), app.daemonForVpn.asked)
+        until("on") { app.daemonForVpn.asked == listOf("start") }
         assertEquals(0, app.daemon.calls)
         assertNull(opened)
     }

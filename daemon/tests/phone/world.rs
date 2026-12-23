@@ -12,6 +12,7 @@ use std::time::Duration;
 use std::{io, thread};
 
 use serde_json::{Value, json};
+use socket2::{Domain, Socket, Type};
 
 use crate::daemon::xray;
 use crate::{A, B, DIRECT, EXPLICIT, HOST, HOST6, MOBILE, PACKAGES, WIFI};
@@ -120,6 +121,8 @@ impl Phone {
         trust_addresses();
         // Before Linux 4.15 this is the same for all networks, and BBR is not going to be the usual one.
         let _ = fs::write("/proc/sys/net/ipv4/tcp_congestion_control", "reno");
+        // If it is a module, only root can load it.
+        offers_bbr();
         run("ip link set lo up");
         run("ip link add rmnet0 type veth peer name mobile netns internet");
         run("ip link add wlan0 type veth peer name wifi netns internet");
@@ -368,6 +371,11 @@ pub fn inside<T: Send>(namespace: &str, action: impl FnOnce() -> T + Send) -> T 
         });
         run.join().unwrap()
     })
+}
+
+/// Not every kernel has a list of them for each network, so there is only one way to find out.
+pub fn offers_bbr() -> bool {
+    Socket::new(Domain::IPV4, Type::STREAM, None).unwrap().set_tcp_congestion(b"bbr").is_ok()
 }
 
 pub fn output(command: &str) -> String {

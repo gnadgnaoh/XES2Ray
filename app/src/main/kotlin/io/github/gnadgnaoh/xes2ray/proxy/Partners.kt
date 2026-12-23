@@ -25,7 +25,11 @@ class ChildProgram(command: List<String>, directory: File? = null) : Partner {
     /** It ends when there is nothing more to read. To stop only `su` could leave it behind. */
     override fun close() {
         thread {
-            output.close()
+            try {
+                output.close()
+            } catch (_: IOException) {
+                // It has ended without reading everything.
+            }
             if (!process.waitFor(2, TimeUnit.SECONDS)) process.destroy()
         }
     }
