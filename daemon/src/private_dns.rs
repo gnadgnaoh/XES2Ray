@@ -32,8 +32,8 @@ const PROVIDER: &str = "private_dns_specifier";
 const STRICT: &str = "hostname";
 const OFF: &str = "off";
 
-/// What the scripts have in common. For having Android look again at its networks there is a program in
-/// our app.
+/// What the scripts have in common. For having Android look again at the network there is a program in our
+/// app.
 const TOOLS: &str = "
 mode() { cmd settings get global private_dns_mode; }
 recheck() {
@@ -63,16 +63,20 @@ until now=$(mode) && [ \"$now\" != off ]; do cmd settings $back || sleep 1; done
 /// How long the scripts need between these two. Android may be busy.
 const MOMENT: Duration = Duration::from_secs(5);
 
-/// How long an answer may take, and how much longer if the DNS servers of the network have one.
-const PATIENCE: Duration = Duration::from_secs(5);
+/// How long an answer may take. If one gets lost Android asks again after five seconds.
+const PATIENCE: Duration = Duration::from_secs(8);
+
+/// How long apps may still wait for theirs when the DNS servers of the network already have one.
 const HEAD_START: Duration = Duration::from_secs(2);
 
 /// How long Android may need to start over. If it has only just begun to look at the network, it does not
 /// let itself be disturbed.
 const NEW_START: Duration = Duration::from_secs(20);
 
+/// Time between two looks, and between two new starts, which disturb apps. It doubles each time.
+const FIRST_PAUSE: Duration = Duration::from_secs(1);
 const FIRST_BREAK: Duration = Duration::from_secs(10);
-const LONGEST_BREAK: Duration = Duration::from_secs(600);
+const LONGEST: Duration = Duration::from_secs(600);
 
 /// Something is different now.
 enum News {
@@ -137,14 +141,12 @@ fn run(script: &str) {
 }
 
 fn watch(news: &Receiver<News>, mut engine: UnixStream) {
-    // Starting over disturbs apps, so it has breaks of its own, which another network does not end.
-    let (mut pause, mut long_pause) = (FIRST_BREAK, FIRST_BREAK);
+    let (mut pause, mut rest) = (FIRST_PAUSE, FIRST_BREAK);
+    // Another network does not end the break.
     let mut next = Instant::now();
     loop {
-        // They have names of their own, or Android would let one wait for the other.
-        let [usual, network] = [Source::Usual, Source::Network].map(question);
-        let answers = network.is_some_and(|android| has_found(&android, PATIENCE));
-        if usual.is_some_and(|android| has_found(&android, HEAD_START)) {
+        let (apps, network) = who_finds_names();
+        if apps {
             run(RECHECK);
             if comes_back() {
                 continue;
@@ -152,24 +154,24 @@ fn watch(news: &Receiver<News>, mut engine: UnixStream) {
             return;
         }
         // Otherwise nothing gets through, and it is not about private DNS.
-        if answers && android::has_private_dns() {
+        if network && android::has_private_dns() {
             let provider = provider();
             if Instant::now() >= next && provider.as_deref().is_none_or(answers_us) {
                 run(START_OVER);
                 if apps_find_names() {
                     return;
                 }
-                next = Instant::now() + long_pause;
-                long_pause = LONGEST_BREAK.min(long_pause * 2);
+                next = Instant::now() + rest;
+                rest = LONGEST.min(rest * 2);
             }
             if let Some(provider) = provider {
                 let _ = writeln!(engine, "{provider}");
             }
         }
         match news.recv_timeout(pause) {
-            Ok(News::Network) => pause = FIRST_BREAK,
-            Ok(News::Plan) => (pause, long_pause, next) = (FIRST_BREAK, FIRST_BREAK, Instant::now()),
-            Err(RecvTimeoutError::Timeout) => pause = LONGEST_BREAK.min(pause * 2),
+            Ok(News::Network) => pause = FIRST_PAUSE,
+            Ok(News::Plan) => (pause, rest, next) = (FIRST_PAUSE, FIRST_BREAK, Instant::now()),
+            Err(RecvTimeoutError::Timeout) => pause = LONGEST.min(pause * 2),
             // Nobody wants to know any more.
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -186,12 +188,32 @@ fn comes_back() -> bool {
     }
 }
 
-/// Whether they do so soon.
+/// Whether apps do, and whether they would without private DNS.
+fn who_finds_names() -> (bool, bool) {
+    let (answers, heard) = channel();
+    for source in [Source::Usual, Source::Network] {
+        let answers = answers.clone();
+        thread::spawn(move || answers.send((source, finds_names(source))));
+    }
+    drop(answers);
+    let mut network = false;
+    let mut end = Instant::now() + PATIENCE;
+    while let Ok((source, found)) = heard.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        match source {
+            _ if !found => {}
+            Source::Usual => return (true, network),
+            Source::Network => (network, end) = (true, Instant::now() + HEAD_START),
+        }
+    }
+    (false, network)
+}
+
+/// Whether apps do so soon.
 fn apps_find_names() -> bool {
     let end = Instant::now() + NEW_START;
     while Instant::now() < end {
         let next = Instant::now() + Duration::from_secs(1);
-        if question(Source::Usual).is_some_and(|android| has_found(&android, PATIENCE)) {
+        if finds_names(Source::Usual) {
             return true;
         }
         thread::sleep(next.saturating_duration_since(Instant::now()));
@@ -199,15 +221,12 @@ fn apps_find_names() -> bool {
     false
 }
 
-/// Asks for a name that nobody has asked for before. Android uses such names for the same purpose, so
-/// every provider has an answer.
-fn question(source: Source) -> Option<UnixStream> {
-    let random = fs::read_to_string("/proc/sys/kernel/random/uuid").ok()?;
-    ask(&format!("{}-dnsotls-ds.metric.gstatic.com", random.get(..8)?), Kind::V4, source).ok()
-}
-
-fn has_found(android: &UnixStream, patience: Duration) -> bool {
-    !found(android, Instant::now() + patience).is_empty()
+/// Asks for a name that nobody has asked for before, or Android would let one question wait for the other.
+/// It uses such names for the same purpose, so every provider has an answer.
+fn finds_names(source: Source) -> bool {
+    let random = fs::read_to_string("/proc/sys/kernel/random/uuid").unwrap_or_default();
+    let name = format!("{}-dnsotls-ds.metric.gstatic.com", random.get(..8).unwrap_or_default());
+    ask(&name, Kind::V4, source).is_ok_and(|android| !found(&android, Instant::now() + PATIENCE).is_empty())
 }
 
 /// The one that the user has chosen for private DNS.

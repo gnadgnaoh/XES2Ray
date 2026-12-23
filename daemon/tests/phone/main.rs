@@ -322,6 +322,13 @@ fn private_dns(daemon: &mut Daemon) -> Vec<Check> {
         ),
     ]);
 
+    netd::loses_provider();
+    checks.extend([
+        arrives("Android does not notice that the provider is back", name(), "nothing"),
+        expect("the user chooses the server again", daemon.start(plan("named")).is_ok()),
+        expect("that makes Android start over", eventually(|| netd::is_strict() && name() == A && netd::is_strict())),
+    ]);
+
     stop(daemon);
     netd::use_provider(Some(netd::SILENT));
     let tries = netd::tries();
@@ -350,11 +357,11 @@ fn private_dns(daemon: &mut Daemon) -> Vec<Check> {
     netd::use_provider(None);
     let _ = daemon.process.wait();
     *daemon = Daemon::connect();
-    let claims = netd::claims();
+    netd::doubts();
     checks.extend([
         expect("back again", daemon.start(plan(A)).is_ok()),
         all_go(BROWSER, A),
-        expect("Android looks at the network again without private DNS, too", eventually(|| netd::claims() > claims)),
+        expect("Android looks at the network again without private DNS, too", eventually(netd::works)),
     ]);
     checks
 }

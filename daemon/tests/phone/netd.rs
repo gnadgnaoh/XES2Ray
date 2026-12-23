@@ -9,7 +9,7 @@ use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use std::{fs, thread};
 
@@ -38,7 +38,7 @@ case \"$1 $2 $3\" in
 esac
 ";
 
-/// The program in our app claims that the networks work.
+/// The program in our app claims that the network works.
 const APP_PROCESS: &str = "#!/bin/sh
 [ \"$CLASSPATH $*\" = '/data/app/base.apk / io.github.gnadgnaoh.xes2ray.system.Recheck' ] && echo > /data/claim
 ";
@@ -71,11 +71,21 @@ pub fn tries() -> usize {
     TRIES.load(Ordering::Relaxed)
 }
 
-/// How often somebody has claimed that the networks work.
-static CLAIMS: AtomicUsize = AtomicUsize::new(0);
+/// Whether Android thinks that the network works.
+static WORKS: AtomicBool = AtomicBool::new(true);
 
-pub fn claims() -> usize {
-    CLAIMS.load(Ordering::Relaxed)
+pub fn works() -> bool {
+    WORKS.load(Ordering::Relaxed)
+}
+
+/// Android has looked at the network while the proxy was not there.
+pub fn doubts() {
+    WORKS.store(false, Ordering::Relaxed);
+}
+
+/// The provider was away for a while. Android has found that out, but not that it is back.
+pub fn loses_provider() {
+    *VALIDATED.lock().unwrap() = Some(false);
 }
 
 pub fn setting(name: &str) -> Option<String> {
@@ -133,9 +143,10 @@ fn look_at_networks() {
     // The provider that did not answer, until the network gets another look.
     let mut given_up = None;
     loop {
-        if fs::remove_file(CLAIM).is_ok() {
-            CLAIMS.fetch_add(1, Ordering::Relaxed);
+        // Android only looks again if it has thought otherwise.
+        if fs::remove_file(CLAIM).is_ok() && !works() {
             given_up = None;
+            WORKS.store(*VALIDATED.lock().unwrap() != Some(false), Ordering::Relaxed);
         }
         let provider = setting(PROVIDER).filter(|_| is_strict());
         let known = *VALIDATED.lock().unwrap();
@@ -150,6 +161,8 @@ fn look_at_networks() {
                 answers
             });
             *VALIDATED.lock().unwrap() = answers;
+            // Without a provider it takes another look to find out.
+            WORKS.store(answers.unwrap_or_else(works), Ordering::Relaxed);
         }
         thread::sleep(Duration::from_millis(5));
     }
