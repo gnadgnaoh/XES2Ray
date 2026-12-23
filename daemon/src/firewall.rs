@@ -249,9 +249,12 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
         table.rule("XES_OUT", format_args!("-m owner --uid-owner {CLAT_USER} -g XES_DIRECT"));
     }
     if let Some(id) = network.id {
-        // Sockets that were tied to another network on purpose: MMS, calls, devices without internet.
-        let explicit = format!("-m mark --mark {EXPLICIT:#x}/{EXPLICIT:#x}");
-        table.rule("XES_OUT", format_args!("{explicit} -m mark ! --mark {id:#x}/{NET_ID:#x} -g XES_DIRECT"));
+        // Sockets that were tied to another network on purpose: MMS, calls, devices without internet. Android
+        // also tests a network that the phone has just joined before we know of it. If there is no answer
+        // without the proxy, the next packet may already find its way through it.
+        let elsewhere = format!("-m mark --mark {EXPLICIT:#x}/{EXPLICIT:#x} -m mark ! --mark {id:#x}/{NET_ID:#x}");
+        table.rule("XES_OUT", format_args!("{elsewhere} -m state --state ESTABLISHED -g XES_DIRECT"));
+        table.rule("XES_OUT", format_args!("{elsewhere} -j RETURN"));
     }
     // The system asks DNS servers on behalf of all apps, also over TLS. When HTTP/3 gets lost on the way it
     // waits for half a minute each time, but if it is refused TLS takes over at once.

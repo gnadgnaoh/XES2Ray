@@ -47,6 +47,9 @@ const LOST: &str = "lost";
 const HOST: &str = "203.0.113.10";
 const HOST6: &str = "2001:db8:ff::10";
 
+/// The proxy server gets through to this host, but not the phone.
+const SHIELDED: &str = "203.0.113.11";
+
 /// The other side of the mobile network. Its IPv6 address is a public one.
 const NEIGHBOUR: &str = "10.0.0.1";
 const NEIGHBOUR6: &str = "2001:db8:a::1";
@@ -637,6 +640,11 @@ fn another_network(daemon: &mut Daemon) -> Vec<Check> {
     let mut old = Line::open(BROWSER, 80, Type::STREAM);
     let mut push = Line::open(BROWSER, 5228, Type::STREAM);
     let mut call = Line::open(BROWSER, 4000, Type::DGRAM);
+    let on_wifi = App { mark: EXPLICIT | WIFI, ..BROWSER };
+    let mut camera = Line::open(on_wifi, 80, Type::STREAM);
+    // Android looks at a network as soon as the phone has joined it.
+    let test = thread::spawn(move || on_wifi.asks(SHIELDED, 80, Type::STREAM));
+    soon();
     move_to(daemon, "wlan0");
     let status = daemon.wait_for(|daemon| daemon.status()["interface"] == "wlan0");
     let mut checks = vec![
@@ -654,7 +662,10 @@ fn another_network(daemon: &mut Daemon) -> Vec<Check> {
     } else {
         checks.extend([
             goes("an app that insists on mobile data", App { mark: EXPLICIT | MOBILE, ..BROWSER }, HOST, DIRECT),
-            goes("an app that insists on Wi-Fi", App { mark: EXPLICIT | WIFI, ..BROWSER }, HOST, A),
+            goes("an app that insists on Wi-Fi", on_wifi, HOST, A),
+            arrives("one that was there before", camera.ask(), DIRECT),
+            // If it is refused, Android soon tries again.
+            arrives("Android's test of the network", test.join().unwrap(), if bridge() { REFUSED } else { A }),
         ]);
     }
     move_to(daemon, "rmnet0");

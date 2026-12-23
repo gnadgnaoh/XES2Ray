@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,7 +18,7 @@ use socket2::{Domain, Socket, Type};
 use crate::app::encoded;
 use crate::daemon::xray;
 use crate::netd::{self, DNS_OVER_TLS};
-use crate::{A, B, DIRECT, EXPLICIT, HOST, HOST6, MOBILE, PACKAGES, WIFI};
+use crate::{A, B, DIRECT, EXPLICIT, HOST, HOST6, MOBILE, PACKAGES, SHIELDED, WIFI};
 
 /// Where the plans expect the proxy server. One of them only knows its name.
 pub const SERVER: &str = "10.77.0.1";
@@ -157,10 +157,11 @@ impl Phone {
         for server in DNS_SERVERS {
             run(&format!("ip -n internet addr add {server}/32 dev lo"));
         }
-        for last in [10, 101, 102] {
+        for last in [10, 11, 101, 102] {
             run(&format!("ip -n internet addr add 203.0.113.{last}/32 dev lo"));
             run6(&format!("ip -n internet addr add 2001:db8:ff::{last}/128 dev lo"));
         }
+        inside("internet", || run(&format!("iptables -A INPUT -d {SHIELDED} ! -i lo -j DROP")));
         run("ip -n internet route add 192.168.43.0/24 via 10.0.0.2");
         run6("ip -n internet route add 2001:db8:43::/64 via 2001:db8:a::2");
         run("ip -n laptop route add default via 192.168.43.1");
@@ -181,10 +182,7 @@ impl Phone {
                 }
                 serve_names(host);
                 for port in [80, 443, 5228] {
-                    let listener = TcpListener::bind((host, port)).unwrap();
-                    thread::spawn(move || {
-                        listener.incoming().flatten().for_each(|client| drop(thread::spawn(|| echo(client))))
-                    });
+                    serve_echo((host, port));
                 }
                 for port in [443, 4000] {
                     let socket = UdpSocket::bind((host, port)).unwrap();
@@ -196,6 +194,7 @@ impl Phone {
                     });
                 }
             }
+            serve_echo((SHIELDED, 80));
             let provider = TcpListener::bind((HOST, DNS_OVER_TLS)).unwrap();
             thread::spawn(move || {
                 for client in provider.incoming().flatten() {
@@ -258,6 +257,11 @@ pub fn find(question: &[u8], from: IpAddr) -> Vec<u8> {
 
 /// With less than this Xray would wait for more, to find out what kind of traffic it is.
 pub const QUESTION: [u8; 32] = [b'?'; 32];
+
+fn serve_echo(address: impl ToSocketAddrs) {
+    let listener = TcpListener::bind(address).unwrap();
+    thread::spawn(move || listener.incoming().flatten().for_each(|client| drop(thread::spawn(|| echo(client)))));
+}
 
 /// Tells the client who it is, again for each question.
 pub fn echo(mut client: TcpStream) {
