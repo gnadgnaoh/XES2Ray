@@ -3,6 +3,7 @@
 # It needs KVM, and goes on running when this is done. The options are for the emulator.
 set -eu
 
+here=$(cd "$(dirname "$0")" && pwd)
 package="system-images;android-$1;$2;x86_64"
 shift 2
 magisk=v31.1
@@ -15,11 +16,13 @@ mkdir "$ANDROID_AVD_HOME"
 
 yes 2> /dev/null | "$tools/sdkmanager" --licenses > /dev/null || true
 "$tools/sdkmanager" emulator platform-tools "$package" > /dev/null
-# The phone reaches the server for the test by this address.
-sudo ip address add 198.51.100.7/32 dev lo
+# The phone reaches the server for the test by this address, and finds it by its name.
+server=198.51.100.7
+sudo ip address add $server/32 dev lo
+sudo nohup "$here/names.py" $server > names.log 2>&1 &
 echo no | "$tools/avdmanager" --silent create avd --force --name phone --package "$package"
 nohup emulator -avd phone -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics \
-    -gpu swiftshader -memory 4096 -cores 4 "$@" > emulator.log 2>&1 &
+    -gpu swiftshader -memory 4096 -cores 4 -dns-server $server "$@" > emulator.log 2>&1 &
 emulator=$!
 
 booted() {

@@ -11,6 +11,9 @@ on:
       versions:
         description: API levels of the Android versions to use
         default: '["26", "30", "34", "37.2"]'
+      parts:
+        description: What to test on each of them
+        default: '["modes", "private-dns"]'
       options:
         description: More options for the emulator
 
@@ -20,13 +23,18 @@ permissions:
 
 jobs:
   phone:
-    name: Android with API ${{ matrix.api }}
+    name: Android with API ${{ matrix.api }}, ${{ matrix.part }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         api: ${{ fromJson(inputs.versions) }}
+        part: ${{ fromJson(inputs.parts) }}
+        exclude:
+          # Android 8 does not have it.
+          - api: "26"
+            part: private-dns
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -44,11 +52,12 @@ jobs:
       - run: emulator/start.sh ${{ matrix.api }} default $OPTIONS
         env:
           OPTIONS: ${{ inputs.options }}
-      - run: chmod +x programs/xray && emulator/test.py programs/app-x86_64-release.apk programs/xray results
+      - run: chmod +x programs/xray && emulator/test.py programs/app-x86_64-release.apk programs/xray results ${{ matrix.part }}
       - if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: phone-${{ matrix.api }}-${{ github.sha }}
+          name: phone-${{ matrix.api }}-${{ matrix.part }}-${{ github.sha }}
           path: |
             results
             emulator.log
+            names.log

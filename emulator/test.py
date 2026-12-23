@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Uses the release package on an Android emulator with root, the way a person would.
 
-    test.py <package> <Xray for this machine> <directory for pictures and logs>
+    test.py <package> <Xray for this machine> <directory for pictures and logs> <modes or private-dns>
 
 The proxy server runs on this machine. It knows a web server that nobody else can reach, so whoever
 gets an answer from there went through the proxy. It also is the only one that knows this web server
@@ -25,15 +25,18 @@ import xml.etree.ElementTree
 
 APP = "io.github.gnadgnaoh.xes2ray"
 USER = "11111111-2222-4333-8444-555555555555"
-# start.sh has given this machine an address like those on the internet. Android 17 lets an app only
-# talk to neighbours if it has the permission for that.
-SERVER, PORT = "198.51.100.7", 18443
+# start.sh has given this machine an address like those on the internet, as Android 17 lets an app only
+# talk to neighbours if it has the permission for that. The phone's DNS server knows it by this name.
+SERVER, PORT = "proxy.alt", 18443
 WEB = 18080
 
 HIDDEN, ADDRESS = "hidden.alt", "203.0.113.80"
 # Everyone knows this name, but only the server says that it belongs to the web server.
 KNOWN = "example.org"
 GREETING = "you came through the proxy"
+
+# Providers for private DNS. Nobody answers at the last one.
+PROVIDER, GOOGLE, SILENT = "one.one.one.one", "dns.google", "example.org"
 
 PACKAGE, XRAY, RESULTS = (pathlib.Path(argument).resolve() for argument in sys.argv[1:4])
 ADB = pathlib.Path(os.environ["ANDROID_HOME"], "platform-tools", "adb")
@@ -159,6 +162,11 @@ def fetch(protocol, host, port=80):
     return shell(f"{FETCH} {protocol} {host} {port}").strip()
 
 
+def finds_names():
+    """Android itself asks for such names to see whether a provider for private DNS answers."""
+    return bool(re.fullmatch("[0-9a-f.:]+", fetch("name", f"{secrets.token_hex(4)}-dnsotls-ds.metric.gstatic.com")))
+
+
 def is_proxied():
     # Android would remember for a day that a name does not exist, so nobody may have asked for it before.
     return GREETING in fetch("tcp", f"{secrets.token_hex(4)}.{HIDDEN}")
@@ -168,17 +176,25 @@ def situation():
     """What helps to find out why there is no way through the proxy."""
     return "\n".join([
         fetch("tcp", HIDDEN), fetch("tcp", ADDRESS), str(programs()),
-        log("/data/adb/xes2ray"), log(VPN), root("iptables-save -c -t mangle; ip rule; ip route show table all | grep tun"),
+        log(ROOT), log(VPN), root("iptables-save -c -t mangle; ip rule; ip route show table all | grep tun"),
         shell(f"dumpsys activity services {APP}")[:3000],
     ])
 
 
-# Where the daemon lives if there is no root.
-VPN = f"/data/data/{APP}/files/vpn"
+# Where the daemon lives, and where it does so without root.
+ROOT, VPN = "/data/adb/xes2ray", f"/data/data/{APP}/files/vpn"
 
 
 def log(directory):
     return root(f"{FETCH} log {directory}/ctl.sock").replace("\\n", "\n")[-3000:]
+
+
+def silent_provider(directory):
+    """What the app gets to know about private DNS."""
+    try:
+        return json.loads(root(f"{FETCH} status {directory}/ctl.sock"))["data"].get("silentProvider", "")
+    except ValueError:
+        return "no daemon"
 
 
 def until(condition, limit=30):
@@ -266,7 +282,8 @@ def serve(certificate):
         ]},
     }
     log = open(RESULTS / "server.log", "w")
-    server = subprocess.Popen([XRAY, "run"], stdin=subprocess.PIPE, stdout=log, stderr=log)
+    # The firewall can tell it from the emulator by its user.
+    server = subprocess.Popen(["sudo", XRAY, "run"], stdin=subprocess.PIPE, stdout=log, stderr=log)
     server.stdin.write(json.dumps(config).encode())
     server.stdin.close()
     return server
@@ -285,15 +302,12 @@ def step(name, good, details=lambda: ""):
 
 
 def everything(link):
-    # Android first uses the mobile network, as it is faster to be there.
-    until(lambda: "wlan" in shell(f"ip route get {ADDRESS}"))
     step("without the proxy the hidden host cannot be reached", GREETING not in fetch("tcp", HIDDEN))
     fetch("udp", KNOWN, 9)
 
     install("-g" if API < 33 else "-r")
-    user = int(re.search(r"(?:userId|appId)=(\d+)", shell(f"dumpsys package {APP}")).group(1))
-    allow(user, False)
-    shell(f"am start -W -a android.intent.action.VIEW -d '{link}' {APP}/.MainActivity")
+    allow(False)
+    open_link(link)
     step("the link becomes a server", find("Test server") is not None)
     picture("server")
 
@@ -306,15 +320,19 @@ def everything(link):
     picture("denied")
     attempt(without_root)
 
-    allow(user, True)
+    allow(True)
     attempt(with_tproxy)
     attempt(with_bpf2socks)
 
 
-def attempt(part):
+def open_link(link):
+    shell(f"am start -W -a android.intent.action.VIEW -d '{link}' {APP}/.MainActivity")
+
+
+def attempt(part, *arguments):
     """Whatever comes after it is worth a try, too."""
     try:
-        part()
+        part(*arguments)
     except Exception as error:
         step(f"{part.__name__} stopped: {error}", False, situation)
     shell(f"am force-stop {APP}")
@@ -451,8 +469,107 @@ def with_bpf2socks():
         step("it can be switched off, too", until(lambda: not is_proxied()))
 
 
-def allow(user, good):
+def private_dns(link):
+    """The user has a provider for private DNS. As on a SIM card without data, only the proxy gets through
+    to it."""
+    install("-g")
+    allow(True)
+    only_through_proxy()
+    use_provider(PROVIDER)
+    step("without the proxy there are no names", until(lambda: not finds_names()))
+    open_link(link)
+    delays = lambda: [text for node in nodes() for text in node.names if text and re.fullmatch(r"\d+ ms", text)]
+    step("the app finds its server all the same", until(delays, 60))
+    picture("server")
+    tap("Settings")
+    tap("Home")
+    for mode in ("TPROXY", "BPF2SOCKS", "VPN"):
+        if mode != "BPF2SOCKS" or KERNEL >= (5, 2):
+            attempt(with_private_dns, mode, VPN if mode == "VPN" else ROOT)
+
+
+def with_private_dns(mode, directory):
+    only_through_proxy()
+    use_provider(PROVIDER)
+    open_app()
+    choose("Mode", mode)
+    before = len(server_log())
+    tap("Proxy")
+    if mode == "VPN":
+        tap("OK")
+    # Android would wait for a minute before it tries again.
+    if not finds_names_soon(f"names are found with {mode}"):
+        return
+    step("connections go through the proxy", GREETING in fetch("tcp", ADDRESS), situation)
+    # In a VPN, Android 9 does without private DNS.
+    is_used = mode != "VPN" or API > 28
+    step("the provider gets the questions", (":853" in server_log()[before:]) == is_used)
+    shell("svc wifi disable")
+    finds_names_soon("names are found on the mobile network")
+    shell("svc wifi enable")
+    time.sleep(8)
+    finds_names_soon("names are found on Wi-Fi")
+
+    if is_used:
+        use_provider(SILENT)
+        if mode != "VPN":
+            # With root it looks when the proxy starts. Later on, Android tells the user in its settings.
+            tap_again("Proxy")
+            until(lambda: not running("xray"))
+            tap_again("Proxy")
+        hears = lambda: silent_provider(directory)
+        step("the app hears about a provider that does not answer", until(lambda: hears() == SILENT, 60), hears)
+        picture("silent-provider")
+        use_provider(PROVIDER)
+        step("and that there is another one", until(lambda: not hears(), 60), hears)
+        finds_names_soon("then names are found again")
+    tap_again("Proxy")
+    step("it can be switched off", until(lambda: not running("xray")), programs)
+
+    # This one speaks QUIC, too. Android stays with what has worked before the proxy came.
+    only_through_proxy(False)
+    use_provider(GOOGLE)
+    step("without the proxy there are names", until(finds_names, 90))
+    tap_again("Proxy")
+    finds_names_soon("names are found with the proxy, too")
+    step("connections go through the proxy", GREETING in fetch("tcp", ADDRESS), situation)
+    tap_again("Proxy")
+    until(lambda: not running("xray"))
+    step("private DNS is what the user wants", until(is_strict))
+
+
+def is_strict():
+    return shell("settings get global private_dns_mode").strip() == "hostname"
+
+
+def finds_names_soon(name):
+    began = time.monotonic()
+    # For a moment there may be no private DNS.
+    good = step(name, until(lambda: is_strict() and finds_names(), 40), situation)
+    print(f"       after {time.monotonic() - began:.0f} s")
+    return good
+
+
+def server_log():
+    return (RESULTS / "server.log").read_text(errors="replace")
+
+
+def only_through_proxy(only=True):
+    """Whether private DNS has to go through the proxy."""
+    rule = f"OUTPUT -p tcp --dport 853 -m owner --uid-owner {os.getuid()} -j REJECT --reject-with tcp-reset"
+    change = lambda what: subprocess.run(["sudo", "iptables", "-w", what, *rule.split()], stderr=subprocess.DEVNULL).returncode == 0
+    if change("-C") != only:
+        assert change("-I" if only else "-D"), "the firewall of this machine does not do that"
+
+
+def use_provider(name):
+    """What the user does in the settings of Android."""
+    shell(f"settings put global private_dns_specifier {name}; settings put global private_dns_mode hostname")
+
+
+def allow(good):
     """Answers for the owner of the phone whether the app gets root."""
+    user = int(re.search(r"(?:userId|appId)=(\d+)", shell(f"dumpsys package {APP}")).group(1))
     root(f"magisk --sqlite 'REPLACE INTO policies (uid,policy,until,logging,notification) VALUES({user},{2 if good else 1},0,1,1)'")
 
 
@@ -477,8 +594,10 @@ def main():
     certificate, fingerprint = new_certificate()
     server = serve(certificate)
     prepare_fetch()
+    # Android first uses the mobile network, as it is faster to be there.
+    until(lambda: "wlan" in shell(f"ip route get {ADDRESS}"))
     try:
-        everything(
+        {"modes": everything, "private-dns": private_dns}[sys.argv[4]](
             f"vless://{USER}@{SERVER}:{PORT}?encryption=none&type=xhttp&path=%2Fway"
             f"&security=tls&sni=proxy.alt&alpn=h2&pcs={fingerprint}#Test%20server",
         )

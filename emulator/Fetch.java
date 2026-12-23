@@ -14,26 +14,33 @@ import java.net.Socket;
 public class Fetch {
     private static final int LIMIT = 5000;
 
-    /** Arguments: tcp or udp, a host and a port. Or log, and where xes2rayd listens. */
+    /**
+     * Arguments: tcp or udp, a host and a port. Or name and a host, for its address. Or log or status, and
+     * where xes2rayd listens.
+     */
     public static void main(String[] arguments) {
         try {
-            if (arguments[0].equals("log")) {
-                System.out.println(log(arguments[1]));
-                System.exit(0);
-            }
-            InetAddress address = InetAddress.getByName(arguments[1]);
-            int port = Integer.parseInt(arguments[2]);
-            byte[] question = ("GET / HTTP/1.0\r\nHost: " + arguments[1] + "\r\n\r\n").getBytes();
-            byte[] answer = arguments[0].equals("tcp") ? tcp(address, port, question) : udp(address, port, question);
-            System.out.println(new String(answer));
+            System.out.println(answer(arguments));
         } catch (IOException e) {
             System.out.println("failed: " + e);
         }
         System.exit(0);
     }
 
-    /** Everything that happened, in the form of JSON. */
-    private static String log(String door) throws IOException {
+    private static String answer(String[] arguments) throws IOException {
+        switch (arguments[0]) {
+            case "log": return hear(arguments[1], "\"id\":1");
+            case "status": return hear(arguments[1], "\"event\":\"status\"");
+        }
+        InetAddress address = InetAddress.getByName(arguments[1]);
+        if (arguments[0].equals("name")) return address.getHostAddress();
+        int port = Integer.parseInt(arguments[2]);
+        byte[] question = ("GET / HTTP/1.0\r\nHost: " + arguments[1] + "\r\n\r\n").getBytes();
+        return new String(arguments[0].equals("tcp") ? tcp(address, port, question) : udp(address, port, question));
+    }
+
+    /** What the daemon says in the first message with these words, after it was asked for its log. */
+    private static String hear(String door, String words) throws IOException {
         try (LocalSocket socket = new LocalSocket()) {
             socket.connect(new LocalSocketAddress(door, LocalSocketAddress.Namespace.FILESYSTEM));
             byte[] question = "{\"id\":1,\"method\":\"log\"}".getBytes();
@@ -44,8 +51,7 @@ public class Fetch {
             while (true) {
                 byte[] answer = new byte[input.readInt()];
                 input.readFully(answer);
-                // There may be news in between.
-                if (new String(answer).contains("\"id\":1")) return new String(answer);
+                if (new String(answer).contains(words)) return new String(answer);
             }
         }
     }
