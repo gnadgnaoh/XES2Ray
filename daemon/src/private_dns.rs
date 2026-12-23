@@ -68,8 +68,9 @@ const MOMENT: Duration = Duration::from_secs(5);
 /// How long an answer may take. If one gets lost Android asks again after five seconds.
 const PATIENCE: Duration = Duration::from_secs(8);
 
-/// How long apps may still wait for theirs when the DNS servers of the network already have one.
-const HEAD_START: Duration = Duration::from_secs(2);
+/// How long apps may still wait for theirs when the DNS servers of the network already have one. Until
+/// Android knows the provider it lets them wait for about four seconds.
+const HEAD_START: Duration = Duration::from_millis(4500);
 
 /// How long Android may need to start over. If it has only just begun to look at the network, it does not
 /// let itself be disturbed.
@@ -152,7 +153,9 @@ fn watch(news: &Receiver<News>, mut engine: UnixStream) {
         let (apps, network) = who_finds_names();
         info!("apps find names: {apps}, and without private DNS: {network}");
         if apps {
-            run(RECHECK);
+            if !network {
+                run(RECHECK);
+            }
             if comes_back() {
                 continue;
             }
@@ -196,7 +199,8 @@ fn comes_back() -> bool {
     }
 }
 
-/// Whether apps do, and whether they would without private DNS.
+/// Whether apps do, and whether they would without private DNS. The proxy works if they would, so then
+/// Android looks at the network again. It may have been told that one has to log in there.
 fn who_finds_names() -> (bool, bool) {
     let (answers, heard) = channel();
     for source in [Source::Usual, Source::Network] {
@@ -210,7 +214,10 @@ fn who_finds_names() -> (bool, bool) {
         match source {
             _ if !found => {}
             Source::Usual => return (true, network),
-            Source::Network => (network, end) = (true, Instant::now() + HEAD_START),
+            Source::Network => {
+                thread::spawn(|| run(RECHECK));
+                (network, end) = (true, Instant::now() + HEAD_START);
+            }
         }
     }
     (false, network)

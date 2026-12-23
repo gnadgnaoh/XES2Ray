@@ -12,7 +12,7 @@ use anyhow::{Result, bail};
 use log::{debug, warn};
 
 use crate::bridge::tokens;
-use crate::network::Network;
+use crate::network::{Kind, Network};
 use crate::process::GROUP;
 use crate::route::{EXPLICIT, Family, NET_ID, TO_PROXY};
 use crate::sys;
@@ -31,6 +31,9 @@ const OUR_MARKS: u32 = TO_PROXY | REFUSED;
 /// Android sets this for system services and VPN apps, whose traffic must not go through a VPN, and
 /// for its own DNS queries.
 pub const PROTECTED: u32 = 1 << 17;
+
+/// Who tests whether a network leads to the internet: the system, and since Android 10 a module of its own.
+const TESTERS: [u32; 2] = [1000, 1073];
 
 /// The bits of a connection's mark that hold the verdict. Android keeps its data below them.
 const VERDICT: u32 = 0xf << 20;
@@ -220,6 +223,7 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
     let (direct, proxied) = (number << 20, (number + 1) << 20);
     let port = policy.port(family);
     let use_proxy = if port.is_some() { "XES_PROXY" } else { "XES_REFUSE" };
+    let rest = if policy.only_dns(family) { "XES_REFUSE" } else { use_proxy };
 
     let mut table = Table::new("mangle");
     table.chain("XES_MARK", &[&format!("-j MARK --set-xmark {TO_PROXY:#x}/{:#x}", TO_PROXY | FROM_PROXY)]);
@@ -264,6 +268,15 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
     let system = format!("-m mark --mark {PROTECTED:#x}/{PROTECTED:#x} -m owner --uid-owner 0");
     table.rule("XES_OUT", format_args!("{system} -p udp --dport 443 -g XES_REFUSE"));
     table.rule("XES_OUT", format_args!("{system} -g {use_proxy}"));
+    // Whoever has no data left gets a page of the carrier, unless they use the proxy. If Android sees that
+    // page, it waits for the user to log in, and does not even try private DNS. On other networks there may
+    // really be something to log in to.
+    if network.kind == Some(Kind::Mobile) {
+        let test = format!("-m mark --mark {0:#x}/{0:#x} -p tcp", PROTECTED | EXPLICIT);
+        for (user, port) in TESTERS.into_iter().flat_map(|user| [(user, 80), (user, 443)]) {
+            table.rule("XES_OUT", format_args!("{test} --dport {port} -m owner --uid-owner {user} -g {rest}"));
+        }
+    }
     let listed = if policy.only_users { "XES_APP" } else { "XES_DIRECT" };
     for (first, last) in &policy.users {
         table.rule("XES_OUT", format_args!("-m owner --uid-owner {first}-{last} -g {listed}"));
@@ -298,7 +311,6 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
     if !policy.quic {
         table.rule("XES_APP", format_args!("-p udp --dport 443 -g XES_REFUSE"));
     }
-    let rest = if policy.only_dns(family) { "XES_REFUSE" } else { use_proxy };
     for protocol in ["tcp", "udp"] {
         table.rule("XES_APP", format_args!("-p {protocol} -g {rest}"));
     }

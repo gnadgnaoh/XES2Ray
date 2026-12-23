@@ -191,6 +191,8 @@ fn on(daemon: &mut Daemon) -> Vec<Check> {
     let result = daemon.start(plan(A));
     let took = began.elapsed();
     let status = daemon.status();
+    // No VPN can change what Android sees of the network below it. It tests private DNS inside the VPN.
+    let tested = if in_vpn() { DIRECT } else { A };
     let mut checks = vec![
         expect(format!("it starts in {took:?}: {result:?}"), result.is_ok()),
         expect(format!("the status is on: {status}"), status["state"] == "on" && status["problem"].is_null()),
@@ -203,6 +205,8 @@ fn on(daemon: &mut Daemon) -> Vec<Check> {
         goes("a system service", SYSTEM, HOST, A),
         // bpf2socks does not know about these.
         goes("a VPN app's own connection", App { mark: PROTECTED, ..BROWSER }, HOST, if bridge() { A } else { DIRECT }),
+        arrives("Android's test of the network", tester(MOBILE).asks(HOST, 80, Type::STREAM), tested),
+        arrives("the same over TLS", tester(MOBILE).asks(HOST, 443, Type::STREAM), tested),
         goes("the local network", BROWSER, NEIGHBOUR, DIRECT),
         expect("connections to the server use BBR if there is one", uses_bbr() == offers_bbr()),
         arrives("push messages", BROWSER.asks(HOST, 5228, Type::STREAM), DIRECT),
@@ -652,6 +656,11 @@ fn apps_come_and_go(daemon: &mut Daemon) -> Vec<Check> {
     vec![gone, back, all_go(BANK, DIRECT), all_go(App::of(10099), DIRECT)]
 }
 
+/// The part of Android that looks whether there is a way to the internet through `network`.
+fn tester(network: u32) -> App {
+    App { mark: EXPLICIT | PROTECTED | network, ..App::of(1073) }
+}
+
 /// The phone gets another default network. Only root notices by itself.
 fn move_to(daemon: &mut Daemon, network: &str) {
     default_network(network);
@@ -689,6 +698,12 @@ fn another_network(daemon: &mut Daemon) -> Vec<Check> {
             goes("an app that insists on mobile data", App { mark: EXPLICIT | MOBILE, ..BROWSER }, HOST, DIRECT),
             goes("an app that insists on Wi-Fi", on_wifi, HOST, A),
             arrives("one that was there before", camera.ask(), DIRECT),
+            // Otherwise nobody could log in there.
+            arrives(
+                "Android's test of Wi-Fi",
+                tester(WIFI).asks(HOST, 80, Type::STREAM),
+                if bridge() { A } else { DIRECT },
+            ),
             // If it is refused, Android soon tries again.
             arrives("Android's test of the network", test.join().unwrap(), if bridge() { REFUSED } else { A }),
         ]);
