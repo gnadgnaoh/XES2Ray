@@ -5,11 +5,11 @@ import io.github.gnadgnaoh.xes2ray.core.EmptyObject
 import io.github.gnadgnaoh.xes2ray.core.json
 import io.github.gnadgnaoh.xes2ray.core.text
 import java.io.DataInputStream
-import java.io.DataOutputStream
 import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.ByteBuffer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
@@ -74,30 +74,37 @@ sealed interface Message {
     class Failure(val reason: String) : Message
 }
 
-/** Exchanges messages with xes2rayd: JSON with its length in front. */
-class Messages(input: InputStream, output: OutputStream) {
+private const val LONGEST = 16 shl 20
+
+/** Everything that goes to xes2rayd or comes from it is JSON with its length in front. */
+fun frame(message: JsonElement): ByteArray {
+    val text = message.toString().encodeToByteArray()
+    return ByteBuffer.allocate(4 + text.size).putInt(text.size).put(text).array()
+}
+
+/** Waits for the next message. Null is the end. */
+fun nextFrame(input: DataInputStream): JsonElement? {
+    val length = try {
+        input.readInt()
+    } catch (_: EOFException) {
+        return null
+    }
+    // Without root there may be some other text.
+    if (length !in 0..LONGEST) throw IOException("this is not xes2rayd")
+    return AppJson.parseToJsonElement(ByteArray(length).also(input::readFully).decodeToString())
+}
+
+/** Exchanges messages with xes2rayd. */
+class Messages(input: InputStream, private val output: OutputStream) {
     private val input = DataInputStream(input.buffered())
-    private val output = DataOutputStream(output.buffered())
 
     fun send(id: Int, method: String, params: JsonObject = EmptyObject) {
-        val bytes = json("id" to id, "method" to method, "params" to params).toString().encodeToByteArray()
-        output.writeInt(bytes.size)
-        output.write(bytes)
+        output.write(frame(json("id" to id, "method" to method, "params" to params)))
         output.flush()
     }
 
     /** Waits for the next message. Null is the end. */
-    fun next(): Message? {
-        val length = try {
-            input.readInt()
-        } catch (_: EOFException) {
-            return null
-        }
-        // Without root there may be some other text.
-        if (length !in 0..LONGEST) throw IOException("this is not xes2rayd")
-        val bytes = ByteArray(length).also(input::readFully)
-        return read(AppJson.parseToJsonElement(bytes.decodeToString()).jsonObject)
-    }
+    fun next(): Message? = nextFrame(input)?.let { read(it.jsonObject) }
 
     private fun read(message: JsonObject): Message {
         val id = message.text("id")?.toInt()
@@ -109,9 +116,5 @@ class Messages(input: InputStream, output: OutputStream) {
             message.text("event") == "failure" -> Message.Failure(message.text("data").orEmpty())
             else -> throw IOException("xes2rayd said something unknown")
         }
-    }
-
-    private companion object {
-        const val LONGEST = 16 shl 20
     }
 }

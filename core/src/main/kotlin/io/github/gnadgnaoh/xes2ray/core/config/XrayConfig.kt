@@ -271,7 +271,7 @@ class XrayConfig(
         private const val METRICS_DOOR = "metrics-in"
 
         /** Some servers do not pass on UDP, so the second one is asked over TCP. */
-        private val USUAL_DNS = listOf("1.1.1.1", "tcp://8.8.8.8")
+        val USUAL_DNS = listOf("1.1.1.1", "tcp://8.8.8.8")
 
         /** Xray looks for addresses itself, and leaves everything else to the DNS server. */
         private val ANSWERS = listOf(json("action" to "hijack", "qType" to "1,28"), json("action" to "direct"))
