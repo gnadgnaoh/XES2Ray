@@ -147,7 +147,7 @@ class XrayConfigTest {
     @Test
     fun `apps that get no ipv6 are told of no such addresses`() {
         val servers = config(ipv6 = false).of(links.getValue("ws")).list("dns.servers")
-        assertEquals(listOf("UseSystem", "UseIPv4", "UseIPv4"), servers.map { it.text("queryStrategy") })
+        assertEquals(listOf("UseSystem", "UseSystem", "UseIPv4", "UseIPv4"), servers.map { it.text("queryStrategy") })
     }
 
     @Test
@@ -157,6 +157,19 @@ class XrayConfigTest {
         assertNull(Xray.program.complaint(Library(servers = listOf(good)), links.getValue("vision").copy(via = "ws")))
         val bad = good.copy(outbound = good.outbound.setting("settings.encryption", "nonsense"))
         assertTrue(Xray.program.complaint(Library(), bad)!!.contains("nonsense"))
+    }
+
+    @Test
+    fun `servers are found by whoever knows their names`() {
+        fun asked(settings: Settings, resolvers: List<String>): List<String?> {
+            val config = XrayConfig(settings, emptyList(), ipv6 = true).forChecks(listOf(links.getValue("ws")), "/door", resolvers)
+            assertNull(Xray.complaint(config))
+            return config.list("dns.servers").map { it.text("address") }
+        }
+        val network = listOf("192.168.1.1", "fd00::1")
+        assertEquals(listOf("localhost"), asked(Settings(), emptyList()))
+        assertEquals(network, asked(Settings(), network))
+        assertEquals(listOf("9.9.9.9"), asked(Settings(dns = Dns(direct = "9.9.9.9")), network))
     }
 
     @Test

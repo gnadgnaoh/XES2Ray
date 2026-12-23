@@ -57,8 +57,17 @@ pub fn serve() {
     });
 }
 
-pub fn is_open() -> bool {
-    CURRENT.lock().unwrap().is_some()
+/// Name of the device, if there is a VPN.
+pub fn device() -> Option<String> {
+    CURRENT.lock().unwrap().clone()
+}
+
+/// Old kernels do not have rules for ranges of users, unless they are those of Android.
+pub fn is_possible() -> bool {
+    run("ip rule add pref 32100 uidrange 1-1 lookup 1");
+    let possible = output("ip rule").contains("uidrange 1-1");
+    run("ip rule del pref 32100");
+    possible
 }
 
 /// The device is gone once nobody has it open any more. Android notices that.

@@ -10,6 +10,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
+import kotlinx.serialization.json.JsonObject
 
 /** A connection to Xray. */
 interface Line : Closeable {
@@ -25,12 +26,13 @@ interface Line : Closeable {
 class ServerChecks(private val program: XrayProgram, private val connect: (door: String, limit: Int) -> Line) {
     /**
      * Returns when all [servers] have been tried in the way in which [config] would use them. [finish] is
-     * called from several threads. [door] is a path at which Xray can have a socket.
+     * called from several threads. [door] is a path at which Xray can have a socket. If there are
+     * [resolvers], it asks these for names instead of Android.
      */
-    fun run(servers: List<Server>, config: XrayConfig, door: File, finish: (Server, Check) -> Unit) {
+    fun run(servers: List<Server>, config: XrayConfig, door: File, resolvers: List<String> = emptyList(), finish: (Server, Check) -> Unit) {
         var left = servers
         while (left.isNotEmpty()) {
-            val complaint = tryAll(left, config, door, finish) ?: return
+            val complaint = tryAll(left, config.forChecks(left, door.path, resolvers), door, finish) ?: return
             // Xray does not start with a server it does not like. It says which one that is.
             val bad = left.filter { XrayConfig.tagOf(it) in complaint }.ifEmpty { left }
             for (server in bad) finish(server, Check(System.currentTimeMillis(), problem = NOT_ACCEPTED, details = complaint))
@@ -39,9 +41,8 @@ class ServerChecks(private val program: XrayProgram, private val connect: (door:
     }
 
     /** If Xray does not start, this returns the reason. */
-    private fun tryAll(servers: List<Server>, config: XrayConfig, door: File, finish: (Server, Check) -> Unit): String? {
+    private fun tryAll(servers: List<Server>, setup: JsonObject, door: File, finish: (Server, Check) -> Unit): String? {
         val check = ServerCheck { limit -> connect(door.path, limit) }
-        val setup = config.forChecks(servers, door.path)
         val xray = program.run(setup, check::hear)
         try {
             while (!opens(door)) {

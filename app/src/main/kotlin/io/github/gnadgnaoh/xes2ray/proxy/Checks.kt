@@ -27,6 +27,8 @@ class Checks(
     program: XrayProgram,
     /** Has a short path, as those of sockets cannot be long. */
     private val directory: File,
+    /** The DNS servers that have to be asked instead of Android. */
+    private val resolvers: () -> List<String>,
 ) {
     private val checks = ServerChecks(program, ::connect)
     private val current = MutableStateFlow(emptySet<String>())
@@ -45,7 +47,7 @@ class Checks(
             val config = XrayConfig(library.settings, library.servers, ipv6 = true)
             withContext(Dispatchers.IO) {
                 try {
-                    checks.run(servers, config, File(directory, newId()), ::finish)
+                    checks.run(servers, config, File(directory, newId()), resolvers(), ::finish)
                 } catch (e: IOException) {
                     val problem = Text("Xray does not run on this phone", "Xray không chạy được trên máy này")
                     for (server in servers) finish(server, Check(System.currentTimeMillis(), problem = problem, details = e.message))

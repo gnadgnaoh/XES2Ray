@@ -15,7 +15,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::world::{NETWORKS, run};
-use crate::{OURS, eventually, in_vpn, vpn};
+use crate::{OURS, eventually, in_vpn, netd, vpn};
 
 /// What the app has started, and the screens' way to talk with the daemon.
 pub struct Daemon {
@@ -74,6 +74,7 @@ impl Daemon {
         program("xray", xray());
         program("bpf2socks", bpf2socks());
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        command.env("PATH", format!("{}:{}", netd::PROGRAMS, std::env::var("PATH").unwrap()));
         if in_vpn() {
             command.arg("vpn").current_dir(vpn::HOME).uid(OURS).gid(OURS);
         } else {
@@ -93,9 +94,16 @@ impl Daemon {
 
     /// Without root the daemon only knows from the app which network there is.
     pub fn use_network(&mut self, name: &str) {
+        self.hears_from_android(name, &[], None);
+    }
+
+    /// The same with what matters for private DNS: the DNS servers of the network, and the provider if it
+    /// does not answer in the VPN.
+    pub fn hears_from_android(&mut self, name: &str, dns: &[&str], silent: Option<&str>) {
         let (_, id, ..) = NETWORKS.iter().find(|network| network.0 == name).unwrap();
         let kind = if name == "rmnet0" { "mobile" } else { "wifi" };
-        self.service.as_mut().unwrap().call("network", json!({ "interface": name, "kind": kind, "id": id })).unwrap();
+        let network = json!({ "interface": name, "kind": kind, "id": id, "dns": dns, "silent": silent });
+        self.service.as_mut().unwrap().call("network", network).unwrap();
     }
 
     /// The user leaves the app.

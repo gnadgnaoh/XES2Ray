@@ -58,11 +58,15 @@ class XrayConfig(
 
     /**
      * Config for trying [servers], each in the way in which it would be used. What comes in at the Unix
-     * socket [door] goes through the one whose id is the name of the user.
+     * socket [door] goes through the one whose id is the name of the user. If there are [resolvers],
+     * these DNS servers take the place of Android.
      */
-    fun forChecks(servers: List<Server>, door: String): JsonObject = json(
+    fun forChecks(servers: List<Server>, door: String, resolvers: List<String> = emptyList()): JsonObject = json(
         "log" to json("access" to "none", "loglevel" to "info"),
-        "dns" to json("servers" to listOf(serverOfNetwork(emptyList()))),
+        "dns" to json(
+            "servers" to resolvers.filter { settings.dns.direct.isEmpty() }.ifEmpty { listOf(dnsOfNetwork) }
+                .map { json("tag" to DNS_DIRECT, "address" to it, "queryStrategy" to "UseSystem") },
+        ),
         "inbounds" to listOf(
             json(
                 "listen" to "$door,0600", "protocol" to "http",
@@ -167,8 +171,7 @@ class XrayConfig(
     private fun dns(names: List<String>): JsonObject = json(
         "tag" to DNS_REMOTE,
         "hosts" to settings.dns.hosts.takeIf { it.isNotEmpty() },
-        "servers" to listOf(serverOfNetwork(names)) +
-            (if (vpn) listOf(serverOfNetwork(LOCAL_NAMES, "localhost")) else emptyList()) +
+        "servers" to listOf(asksNetwork(names, dnsOfNetwork), asksNetwork(LOCAL_NAMES, ANDROID)) +
             remoteDns.map { json("address" to it, "timeoutMs" to 3000, "queryStrategy" to "UseIPv4".takeIf { !ipv6 }) },
         "serveStale" to true,
         "serveExpiredTTL" to 86400,
@@ -181,7 +184,9 @@ class XrayConfig(
     private fun addressOf(server: String) = server.removePrefix("tcp://").removePrefix("udp://").takeIf(Checks::isIp)
 
     /** The DNS server that is asked without the proxy. */
-    private fun serverOfNetwork(names: List<String>, server: String = settings.dns.direct.ifEmpty { "localhost" }) = json(
+    private val dnsOfNetwork get() = settings.dns.direct.ifEmpty { ANDROID }
+
+    private fun asksNetwork(names: List<String>, server: String) = json(
         "tag" to DNS_DIRECT, "address" to server, "domains" to names,
         "skipFallback" to true, "finalQuery" to true, "queryStrategy" to "UseSystem",
     )
@@ -269,6 +274,9 @@ class XrayConfig(
         private const val DNS_LOOP = "dns-loop"
         private const val METRICS = "metrics"
         private const val METRICS_DOOR = "metrics-in"
+
+        /** Where Xray has no DNS server, but asks the system. The daemon knows better whom to ask. */
+        private const val ANDROID = "localhost"
 
         /** Some servers do not pass on UDP, so the second one is asked over TCP. */
         val USUAL_DNS = listOf("1.1.1.1", "tcp://8.8.8.8")

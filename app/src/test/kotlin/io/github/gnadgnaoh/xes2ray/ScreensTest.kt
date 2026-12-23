@@ -7,6 +7,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
+import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.os.Looper
 import android.os.SystemClock
 import androidx.compose.ui.test.hasAnyAncestor
@@ -51,6 +53,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.util.ReflectionHelpers
+import org.robolectric.util.ReflectionHelpers.ClassParameter
 
 /** Draws the screens on this computer. The pictures are in `app/build/screens`. */
 @RunWith(RobolectricTestRunner::class)
@@ -59,6 +63,7 @@ import org.robolectric.annotation.GraphicsMode
 class ScreensTest {
     @get:org.junit.Rule val compose = createComposeRule()
 
+    private val phone = ApplicationProvider.getApplicationContext<Application>()
     private val directory = kotlin.io.path.createTempDirectory("screens").toFile()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val daemon = FakeDaemon()
@@ -115,6 +120,17 @@ class ScreensTest {
         daemon.traffic = Traffic(23_556_789, 347_678_901)
         compose.mainClock.advanceTimeBy(1500)
         picture("home-on")
+    }
+
+    @Test
+    fun `home tells that private dns does not answer`() {
+        daemon.example = Status(Status.State.On, device = "wlan0", kind = Status.Kind.Wifi, silentProvider = "dns.example.com")
+        show { it.withServers() }
+        compose.runOnUiThread { model.proxy.enter(); model.proxy.switch(true) }
+        until { model.proxy.state.value.run { isOn && wanted == null } }
+        picture("home-silent-provider")
+        open("Mở cài đặt")
+        assertEquals(android.provider.Settings.ACTION_WIRELESS_SETTINGS, shadowOf(phone).nextStartedActivity.action)
     }
 
     @Test
@@ -202,7 +218,7 @@ class ScreensTest {
 
     @Test
     fun apps() {
-        val phone = ApplicationProvider.getApplicationContext<Application>().packageManager
+        val phone = phone.packageManager
         fun install(name: String, label: String, uid: Int, flags: Int = 0, icon: Boolean = true) {
             val info = PackageInfo().apply {
                 packageName = name
@@ -261,6 +277,17 @@ class ScreensTest {
         show()
         open("Cài đặt", "DNS")
         picture("dns")
+    }
+
+    @Test
+    fun `dns with a provider`() {
+        val network = LinkProperties()
+        ReflectionHelpers.callInstanceMethod<Unit>(network, "setPrivateDnsServerName", ClassParameter.from(String::class.java, "dns.example.com"))
+        phone.getSystemService(ConnectivityManager::class.java).run { shadowOf(this).setLinkProperties(activeNetwork, network) }
+        show()
+        open("Cài đặt", "DNS")
+        picture("dns-provider")
+        compose.onNodeWithText("dns.example.com", substring = true).assertExists()
     }
 
     @Test

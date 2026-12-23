@@ -15,7 +15,7 @@ use crate::network::Network;
 use crate::process::GROUP;
 use crate::route::{EXPLICIT, Family, NET_ID, TO_PROXY};
 use crate::sys;
-use crate::xray::{SOCKS_ADDRESS, dns_port};
+use crate::xray::{HIDDEN_ADDRESS, dns_port};
 
 /// Mark of every packet Xray sends. Its sockets carry it until the very last packet, also after
 /// Xray has closed them and nothing else tells whose they are.
@@ -253,11 +253,11 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
         let explicit = format!("-m mark --mark {EXPLICIT:#x}/{EXPLICIT:#x}");
         table.rule("XES_OUT", format_args!("{explicit} -m mark ! --mark {id:#x}/{NET_ID:#x} -g XES_DIRECT"));
     }
-    // The system asks DNS servers on behalf of all apps, also over TLS and HTTPS.
-    table.rule(
-        "XES_OUT",
-        format_args!("-m mark --mark {PROTECTED:#x}/{PROTECTED:#x} -m owner --uid-owner 0 -g {use_proxy}"),
-    );
+    // The system asks DNS servers on behalf of all apps, also over TLS. When HTTP/3 gets lost on the way it
+    // waits for half a minute each time, but if it is refused TLS takes over at once.
+    let system = format!("-m mark --mark {PROTECTED:#x}/{PROTECTED:#x} -m owner --uid-owner 0");
+    table.rule("XES_OUT", format_args!("{system} -p udp --dport 443 -g XES_REFUSE"));
+    table.rule("XES_OUT", format_args!("{system} -g {use_proxy}"));
     let listed = if policy.only_users { "XES_APP" } else { "XES_DIRECT" };
     for (first, last) in &policy.users {
         table.rule("XES_OUT", format_args!("-m owner --uid-owner {first}-{last} -g {listed}"));
@@ -375,11 +375,11 @@ fn filter(family: Family, policy: &Policy, network: &Network) -> Table {
             table.enter("INPUT", format_args!("! -i lo {others}"));
         }
     }
-    if family == Family::V4 && policy.uses_bridge() {
+    if family == Family::V4 {
         // Later packets of a connection may have no owner any more.
         for packets in ["-p tcp --syn", "-p udp"] {
             let others = format!("{packets} -m owner ! --gid-owner {GROUP}");
-            table.enter("OUTPUT", format_args!("-o lo -d {SOCKS_ADDRESS} {others} -j XES_REJECT"));
+            table.enter("OUTPUT", format_args!("-o lo -d {HIDDEN_ADDRESS} {others} -j XES_REJECT"));
         }
     }
     table

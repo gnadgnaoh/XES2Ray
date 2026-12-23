@@ -55,6 +55,8 @@ pub struct Status<'a> {
     /// Why there is no proxy right now.
     problem: Option<&'a str>,
     without_ipv6: Option<&'a str>,
+    /// The provider for private DNS, if apps find no names because it cannot be reached.
+    silent_provider: Option<&'a str>,
 }
 
 /// What has been replaced, but still has connections.
@@ -228,10 +230,14 @@ impl Engine {
 
     /// A VPN has to be there before Xray starts, and Xray cannot move to another one.
     fn open_way(&mut self, plan: &Plan) -> Result<()> {
+        // If the provider for private DNS did not answer, Android soon asks it only once in an hour. In
+        // another VPN it does so at once.
+        let is_stuck = self.network.silent.is_some();
         if let Way::Vpn(vpn) = &mut self.way
-            && !vpn.fits(plan)
+            && (is_stuck || !vpn.fits(plan))
         {
             vpn.open(plan)?;
+            self.network.silent = None;
             self.end_xray();
         }
         Ok(())
@@ -271,12 +277,13 @@ impl Engine {
             // Two of them would share the packets of the VPN.
             self.end_xray();
         }
-        let inlet = match &self.way {
-            Way::Root(root) => Inlet::Ports(root.port()),
-            Way::Vpn(vpn) => Inlet::Tunnel(vpn.device().context("there is no VPN")?),
+        let (inlet, resolvers) = match &mut self.way {
+            Way::Root(root) => (Inlet::Ports(root.port()), vec![root.resolver()?]),
+            Way::Vpn(vpn) => (Inlet::Tunnel(vpn.device().context("there is no VPN")?), self.network.resolvers()),
         };
         let directory = PathBuf::from(if self.turn { "run-1" } else { "run-0" });
-        let xray = Xray::start(&self.program, config, directory, inlet, &mut |printed| self.log.add(printed))?;
+        let mut log = |printed: &[u8]| self.log.add(printed);
+        let xray = Xray::start(&self.program, config, directory, inlet, resolvers, &mut log)?;
         self.poll.add(&xray.process, XRAY)?;
         self.turn = !self.turn;
         Ok(xray)
@@ -324,6 +331,13 @@ impl Engine {
             && let Some(end) = root.hear(&mut self.log)
         {
             self.fail(end);
+        }
+    }
+
+    /// There is something new about private DNS.
+    pub fn hear_private_dns(&mut self) {
+        if let Way::Root(root) = &mut self.way {
+            root.hear_private_dns();
         }
     }
 
@@ -432,9 +446,10 @@ impl Engine {
             return;
         }
         let Some(old) = self.move_to(network).filter(|_| self.state.on && self.retry.is_none()) else { return };
-        if old.id.is_some_and(|id| self.network.id != Some(id)) {
-            // Connections may never leave the old network, and without root nobody can close them one
-            // by one. When Xray ends, apps notice at once, and what they send waits for the next one.
+        // Connections may never leave the old network, and without root nobody can close them one by one.
+        // When Xray ends, apps notice at once, and what they send waits for the next one.
+        let moved = old.id.is_some_and(|id| self.network.id != Some(id));
+        if moved || self.xray.as_ref().is_some_and(|xray| xray.is_cut_off(&self.network.resolvers())) {
             self.end_xray();
         }
         if let Err(e) = self.restart() {
@@ -508,6 +523,10 @@ impl Engine {
             tethered: &self.network.tethered,
             problem: self.problem.as_deref(),
             without_ipv6: if let Way::Root(root) = &self.way { root.without_ipv6() } else { None },
+            silent_provider: match &self.way {
+                Way::Root(root) => root.silent_provider(),
+                Way::Vpn(_) => self.network.silent.as_deref(),
+            },
         }
     }
 

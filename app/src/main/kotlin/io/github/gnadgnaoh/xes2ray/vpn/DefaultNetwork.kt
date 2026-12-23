@@ -8,6 +8,7 @@ import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.Looper
 import io.github.gnadgnaoh.xes2ray.core.json
+import io.github.gnadgnaoh.xes2ray.system.resolvers
 import java.io.Closeable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -38,8 +39,11 @@ class DefaultNetwork(context: Context) : ConnectivityManager.NetworkCallback(), 
 
     /** For a new network this comes last. Without one everything stays as it is. */
     override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
-        // The upper half is the number that also netd uses.
-        news.value = json("interface" to properties.interfaceName, "kind" to kind, "id" to (network.networkHandle ushr 32))
+        news.value = json(
+            "interface" to properties.interfaceName, "kind" to kind,
+            // The upper half is the number that also netd uses.
+            "id" to (network.networkHandle ushr 32), "dns" to properties.resolvers,
+        )
     }
 
     override fun close() = manager.unregisterNetworkCallback(this)

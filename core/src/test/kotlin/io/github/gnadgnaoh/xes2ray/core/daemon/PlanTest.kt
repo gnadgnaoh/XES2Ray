@@ -17,13 +17,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlanTest {
-    private fun server(name: String, port: Int) = Server(
+    private fun server(name: String, port: Int, address: String = "10.77.0.1") = Server(
         id = name,
         name = name,
         outbound = json(
             "protocol" to "vless",
             // Xray only talks to private addresses without encryption.
-            "settings" to json("address" to "10.77.0.1", "port" to port, "id" to "00000000-0000-4000-8000-000000000001"),
+            "settings" to json("address" to address, "port" to port, "id" to "00000000-0000-4000-8000-000000000001"),
         ),
     )
 
@@ -37,9 +37,12 @@ class PlanTest {
                 mode = mode, apps = setOf("com.bank"), ipv6 = Auto.On, quic = Auto.On,
                 dns = Dns(hosts = mapOf("xes2ray.test" to "10.9.8.7")),
             )
+            // Somebody has to know where that is before there is a proxy.
+            val named = server("named", 8001, "server.lab.internal")
             val plans = mapOf(
                 "a" to Plan.of(settings, servers[0], servers, null),
                 "b" to Plan.of(settings, servers[1], servers, null),
+                "named" to Plan.of(settings, named, servers + named, null),
                 "careful" to Plan.of(settings.copy(ipv6 = Auto.Auto, quic = Auto.Auto), servers[0], servers, null),
             )
             for (plan in plans.values) assertNull(Xray.complaint(plan.config))

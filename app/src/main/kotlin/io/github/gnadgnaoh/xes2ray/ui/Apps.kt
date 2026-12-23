@@ -120,13 +120,12 @@ private fun FilterChoice(picked: AppFilter, onPick: (AppFilter) -> Unit) = Colum
             }
         }
     }
-    Text(
+    Note(
         if (picked == AppFilter.Exclude) {
             t("The chosen apps do not use the proxy.", "Các app được chọn không đi qua proxy.")
         } else {
             t("Only the chosen apps use the proxy.", "Chỉ các app được chọn đi qua proxy.")
         },
-        Modifier.padding(horizontal = 16.dp), MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
     )
 }
 

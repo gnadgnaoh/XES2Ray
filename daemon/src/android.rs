@@ -6,7 +6,11 @@ use std::fs::{self, File};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Duration;
+
+use anyhow::Result;
 
 use crate::sys::{self, check};
 
@@ -154,7 +158,7 @@ fn mounts<'a>(table: &'a str, kind: &str) -> impl Iterator<Item = &'a str> {
 
 /// Has the app show a notification. It may not be running, and then Android starts it.
 pub fn tell_app(problem: &str) {
-    let mut command = std::process::Command::new("cmd");
+    let mut command = Command::new("cmd");
     command.args(["activity", "broadcast", "--include-stopped-packages"]);
     command.args(["-n", &format!("{APP}/.ProblemReceiver"), "--es", "problem", problem]);
     // Nothing depends on it.
@@ -165,9 +169,45 @@ pub fn tell_app(problem: &str) {
 pub fn forget_names(network: u32) {
     /// Number of `flushNetworkCache` in `IDnsResolver`, which never changes.
     const FLUSH: &str = "11";
-    let mut command = std::process::Command::new("service");
+    let mut command = Command::new("service");
     command.args(["call", "dnsresolver", FLUSH, "i32", &network.to_string()]);
     let _ = sys::run(&mut command, &[], Duration::from_secs(2));
+}
+
+/// Whether private DNS exists in this version of Android. It does if there is nobody to ask.
+pub fn has_private_dns() -> bool {
+    const PIE: u32 = 28;
+    static KNOWN: OnceLock<bool> = OnceLock::new();
+    *KNOWN.get_or_init(|| {
+        let version = sys::run(Command::new("getprop").arg("ro.build.version.sdk"), &[], Duration::from_secs(2));
+        version.map_or(true, |output| text(&output.stdout).parse().is_ok_and(|version: u32| version >= PIE))
+    })
+}
+
+/// What Android has as `name` in its settings for the whole phone. That is "null" if there is nothing.
+pub fn setting(name: &str) -> Result<String> {
+    settings(&["get", "global", name])
+}
+
+/// Changes such a setting, or removes it if `value` is "null". Returns what was there before.
+pub fn change_setting(name: &str, value: &str) -> Result<String> {
+    let before = setting(name)?;
+    if value == "null" {
+        settings(&["delete", "global", name])?;
+    } else if value != before {
+        settings(&["put", "global", name, value])?;
+    }
+    Ok(before)
+}
+
+fn settings(arguments: &[&str]) -> Result<String> {
+    let mut command = Command::new("cmd");
+    let output = sys::run(command.arg("settings").args(arguments), &[], Duration::from_secs(10))?;
+    Ok(text(&output.stdout))
+}
+
+fn text(output: &[u8]) -> String {
+    String::from_utf8_lossy(output).trim().to_owned()
 }
 
 /// Asks this process to end when the one that started it does.

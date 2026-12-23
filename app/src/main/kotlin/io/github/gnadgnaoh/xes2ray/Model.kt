@@ -25,6 +25,8 @@ class Model(
     cache: File,
     val xray: XrayProgram,
     val scope: CoroutineScope,
+    /** Whom to ask for names without the proxy. If there is nobody, that is Android. */
+    resolvers: () -> List<String> = { emptyList() },
     /** Calls the daemon of a VPN. If there is none, it is started or this returns null. */
     private val vpn: (start: Boolean) -> Partner?,
     /** Runs xes2rayd as root with this argument. */
@@ -32,7 +34,7 @@ class Model(
 ) {
     val store = Store(files, scope)
     val proxy = Proxy(store, scope) { mode, start -> if (mode.needsRoot) daemon("ctl") else vpn(start) }
-    val checks = Checks(store, scope, xray, cache)
+    val checks = Checks(store, scope, xray, cache, resolvers)
     val subscriptions = Subscriptions(store, scope, "XES2Ray/${BuildConfig.VERSION_NAME}", ::tell)
 
     private val current = MutableSharedFlow<News>(extraBufferCapacity = 8)

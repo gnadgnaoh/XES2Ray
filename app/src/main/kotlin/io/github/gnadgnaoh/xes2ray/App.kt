@@ -9,6 +9,8 @@ import io.github.gnadgnaoh.xes2ray.proxy.ChildProgram
 import io.github.gnadgnaoh.xes2ray.proxy.Listener
 import io.github.gnadgnaoh.xes2ray.proxy.Partner
 import io.github.gnadgnaoh.xes2ray.system.ToggleTile
+import io.github.gnadgnaoh.xes2ray.system.network
+import io.github.gnadgnaoh.xes2ray.system.resolvers
 import io.github.gnadgnaoh.xes2ray.vpn.ProxyVpn
 import java.io.File
 import java.io.IOException
@@ -20,7 +22,9 @@ import kotlinx.coroutines.launch
 
 open class App : Application() {
     /** Everything behind the screens. The process of the VPN does without it. */
-    val model by lazy { Model(filesDir, cacheDir, XrayProgram(File(programs, "libxray.so")), MainScope(), ::vpn, ::daemon) }
+    val model by lazy {
+        Model(filesDir, cacheDir, XrayProgram(File(programs, "libxray.so")), MainScope(), { network?.resolvers.orEmpty() }, ::vpn, ::daemon)
+    }
 
     // Android only unpacks programs that look like libraries.
     private val programs get() = applicationInfo.nativeLibraryDir

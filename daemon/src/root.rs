@@ -1,17 +1,20 @@
 //! Leads the traffic of the phone into Xray with the rights of root: by the firewall alone, or by
 //! bpf2socks with the firewall's help.
 
+use std::net::SocketAddr;
 use std::path::Path;
 use std::rc::Rc;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use crate::bridge::{self, Bridge, Task};
 use crate::firewall::{Entrance, Policy};
 use crate::kernel::{self, Kernel};
 use crate::log::Log;
+use crate::names::Names;
 use crate::network::Network;
 use crate::plan::{Mode, Plan};
+use crate::private_dns::{self, Watch};
 use crate::probe::{self, Verdict};
 use crate::process::{Program, hear};
 use crate::route::Family;
@@ -20,8 +23,9 @@ use crate::sys::Poll;
 use crate::xray::Xray;
 use crate::{android, tether};
 
-/// Number of the output of bpf2socks in [`Poll`].
+/// Number of the output of bpf2socks in [`Poll`], and of what there is to say about private DNS.
 pub const BRIDGE: u64 = 5;
+pub const PRIVATE_DNS: u64 = 6;
 
 /// What decides about the way of connections.
 pub struct Situation<'a> {
@@ -37,12 +41,16 @@ pub struct Root {
     program: Program,
     kernel: Kernel,
     bridge: Option<Bridge>,
+    /// Answers the questions of Xray.
+    names: Option<Names>,
     /// User IDs of the apps in the plan.
     users: Vec<(u32, u32)>,
     /// The mode in which connections have proven to arrive at Xray.
     tested: Option<Mode>,
     /// The network on which Android gets its answers about names through the proxy.
     asks: Option<u32>,
+    /// None if apps find names there, or if nobody has private DNS.
+    watch: Option<Watch>,
 }
 
 impl Root {
@@ -53,9 +61,11 @@ impl Root {
             program: Program::open(programs, "bpf2socks")?,
             kernel: Kernel::open()?,
             bridge: None,
+            names: None,
             users: Vec::new(),
             tested: None,
             asks: None,
+            watch: None,
         })
     }
 
@@ -84,8 +94,26 @@ impl Root {
         self.bridge.as_ref().map(|bridge| bridge.task.socks)
     }
 
+    /// Who tells Xray about names that it has to know before the proxy works.
+    pub fn resolver(&mut self) -> Result<SocketAddr> {
+        let names = match self.names.take() {
+            Some(names) => names,
+            None => Names::serve().context("cannot answer questions about names")?,
+        };
+        Ok(self.names.insert(names).address)
+    }
+
+    /// The provider for private DNS, if it cannot be reached through the proxy.
+    pub fn silent_provider(&self) -> Option<&str> {
+        self.watch.as_ref()?.silent.as_deref()
+    }
+
     /// Prepares the phone for `plan`. `state` remembers how things were before.
     pub fn prepare(&mut self, plan: &Plan, state: &mut State, log: &mut Log) {
+        if let Some(watch) = &mut self.watch {
+            // With another server they may be there at once.
+            watch.hurry();
+        }
         self.count_apps(plan);
         kernel::tune(&mut state.settings);
         set_hardware_offload(!plan.hotspot, state, log);
@@ -126,19 +154,32 @@ impl Root {
         if !needed {
             self.end_bridge(log);
         }
-        self.renew_names(if now.plan.is_some() && now.xray.is_some() { now.network.id } else { None });
-        Ok(())
+        self.renew_names(if now.plan.is_some() && now.xray.is_some() { now.network.id } else { None })
     }
 
     /// Android remembers names, and those it could not find for up to a day. What it has learned
     /// without the proxy is not true with it, and the other way round.
-    fn renew_names(&mut self, asks: Option<u32>) {
+    fn renew_names(&mut self, asks: Option<u32>) -> Result<()> {
         let before = std::mem::replace(&mut self.asks, asks);
-        if before != asks
-            && let Some(network) = asks.or(before)
-        {
-            android::forget_names(network);
+        let Some(network) = asks.or(before).filter(|_| before != asks) else { return Ok(()) };
+        android::forget_names(network);
+        let trouble = self.watch.take().is_some();
+        if !android::has_private_dns() {
+            return Ok(());
         }
+        if asks.is_some() {
+            let watch = Watch::start()?;
+            self.poll.add(&watch, PRIVATE_DNS)?;
+            self.watch = Some(watch);
+        } else if trouble {
+            private_dns::start_over();
+        }
+        Ok(())
+    }
+
+    /// There is something new about private DNS.
+    pub fn hear_private_dns(&mut self) {
+        self.watch = self.watch.take().and_then(|mut watch| watch.hear().then_some(watch));
     }
 
     /// What bpf2socks has to do, if it is needed.
@@ -219,7 +260,8 @@ impl Root {
             }
         }
         self.end_bridge(log);
-        self.renew_names(None);
+        self.names = None;
+        let _ = self.renew_names(None);
         kernel::restore(&mut state.settings);
         set_hardware_offload(true, state, log);
     }

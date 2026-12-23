@@ -10,6 +10,8 @@ import io.github.gnadgnaoh.xes2ray.core.model.Server
 import io.github.gnadgnaoh.xes2ray.core.model.Settings
 import java.io.File
 import java.io.IOException
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -20,6 +22,7 @@ import java.nio.channels.Channels
 import java.nio.channels.SocketChannel
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.concurrent.schedule
+import kotlin.concurrent.thread
 import kotlinx.serialization.json.JsonObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -79,14 +82,13 @@ class ServerCheckTest {
         directory.deleteRecursively()
     }
 
-    private fun server(id: String, port: Int, query: String, user: String = ID, via: String? = null) =
-        Server(id, id, VlessLink.read("vless://$user@127.0.0.1:$port?$query").outbound, via = via)
+    private fun server(id: String, port: Int, query: String, user: String = ID, via: String? = null, address: String = "127.0.0.1") =
+        Server(id, id, VlessLink.read("vless://$user@$address:$port?$query").outbound, via = via)
 
-    private fun check(servers: List<Server>, tested: List<Server> = servers): Map<String, Check> {
+    private fun check(servers: List<Server>, resolvers: List<String> = emptyList()): Map<String, Check> {
         val results = ConcurrentHashMap<String, Check>()
-        ServerChecks(Xray.program, ::connect).run(tested, XrayConfig(Settings(), servers, ipv6 = true), File(directory, "door")) { server, check ->
-            results[server.id] = check
-        }
+        val config = XrayConfig(Settings(), servers, ipv6 = true)
+        ServerChecks(Xray.program, ::connect).run(servers, config, File(directory, "door"), resolvers) { server, check -> results[server.id] = check }
         return results
     }
 
@@ -129,12 +131,42 @@ class ServerCheckTest {
         assertEquals(mapOf("near" to true, "old" to false, "far" to true), checks.mapValues { it.value.ipv6 })
     }
 
+    /** Says that every name belongs to this computer, until nobody needs that any more. */
+    private fun answer(questions: DatagramSocket) {
+        val packet = DatagramPacket(ByteArray(512), 512)
+        while (true) {
+            try {
+                questions.receive(packet)
+            } catch (_: IOException) {
+                return
+            }
+            // There may be more after the question, which ends with its type and class.
+            val end = (12..<packet.length).first { packet.data[it] == 0.toByte() } + 5
+            val address = if (packet.data[end - 3] == 1.toByte()) byteArrayOf(0xc0.toByte(), 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1) else byteArrayOf()
+            val head = packet.data.copyOf(end)
+            byteArrayOf(0x81.toByte(), 0x80.toByte(), 0, 1, 0, (address.size / 16).toByte(), 0, 0, 0, 0).copyInto(head, 2)
+            questions.send(DatagramPacket(head + address, end + address.size, packet.socketAddress))
+        }
+    }
+
+    @Test
+    fun `servers are found without the help of the system`() {
+        DatagramSocket(0, InetAddress.getLoopbackAddress()).use { questions ->
+            thread(isDaemon = true) { answer(questions) }
+            // The first one never answers.
+            val resolvers = listOf(ports[2], questions.localPort).map { "udp://127.0.0.1:$it" }
+            val check = check(listOf(server("named", ports[0], "type=tcp", address = "server.lab.internal")), resolvers).getValue("named")
+            assertNull(check.details)
+            assertEquals("VN", check.country)
+        }
+    }
+
     @Test
     fun `it tells what is wrong`() {
         val checks = check(
             listOf(
                 server("port", ports[2], "type=tcp"),
-                server("name", 443, "type=tcp").let { it.copy(outbound = VlessLink.read("vless://$ID@nothing.invalid:443?type=tcp").outbound) },
+                server("name", 443, "type=tcp", address = "nothing.invalid"),
                 server("user", ports[0], "type=tcp", user = "99999999-0000-4000-8000-000000000000"),
                 server("path", ports[1], "type=ws&path=%2Fwrong"),
                 server("tls", ports[0], "type=tcp&security=tls&sni=a.example.com"),

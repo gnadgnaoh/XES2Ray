@@ -1,6 +1,7 @@
 package io.github.gnadgnaoh.xes2ray.ui
 
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
 import android.provider.Settings.ACTION_VPN_SETTINGS
 import androidx.compose.material3.Scaffold
@@ -109,12 +110,15 @@ private fun AlwaysOn() {
         t("In the settings of Android. It can also block everything outside of the VPN.", "Nằm trong cài đặt của Android, có thể chặn mọi kết nối ngoài VPN."),
         R.drawable.ic_settings,
     ) {
-        try {
-            context.startActivity(Intent(ACTION_VPN_SETTINGS))
-        } catch (_: ActivityNotFoundException) {
-            // Nobody has seen such a phone yet.
-        }
+        context.open(ACTION_VPN_SETTINGS)
     }
+}
+
+/** Shows a page in the settings of Android. */
+fun Context.open(page: String) = try {
+    startActivity(Intent(page))
+} catch (_: ActivityNotFoundException) {
+    // Nobody has seen such a phone yet.
 }
 
 @Composable

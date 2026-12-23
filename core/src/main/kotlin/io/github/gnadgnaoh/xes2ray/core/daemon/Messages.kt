@@ -36,6 +36,8 @@ data class Status(
     /** Why there is no proxy right now. */
     val problem: String? = null,
     val withoutIpv6: String? = null,
+    /** The provider for Android's private DNS, if apps find no names because it cannot be reached. */
+    val silentProvider: String? = null,
 ) {
     @Serializable
     enum class State {

@@ -131,6 +131,11 @@ fun Group(title: String? = null, content: @Composable ColumnScope.() -> Unit) {
 fun GroupTitle(title: String, modifier: Modifier = Modifier) =
     Text(title, modifier.padding(horizontal = 16.dp), MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleSmallEmphasized)
 
+/** Something to know about what follows. */
+@Composable
+fun Note(text: String) =
+    Text(text, Modifier.padding(horizontal = 16.dp), MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+
 @Composable
 fun Entry(
     title: String,

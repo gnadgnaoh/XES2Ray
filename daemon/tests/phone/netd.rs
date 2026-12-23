@@ -1,0 +1,235 @@
+//! How Android finds names, with private DNS and the settings for it.
+//!
+//! The real one asks the provider only after it has once answered. If it has not, there is a long wait
+//! before the next try, unless private DNS was off in between. Here that wait never ends.
+
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use std::{fs, thread};
+
+use socket2::{Socket, Type};
+
+use crate::app::{ADDRESS, App, describe_address, question_about};
+use crate::world::{current_network, find, name_of, run};
+use crate::{DIRECT, EXPLICIT, HOST, PROTECTED};
+
+/// Programs that only Android has.
+pub const PROGRAMS: &str = "/data/bin";
+
+/// Where the settings of the phone are.
+const SETTINGS: &str = "/data/settings";
+
+/// Reads and writes them for whoever has the rights of root.
+const CMD: &str = "#!/bin/sh
+file=/data/settings/$4
+case \"$1 $2 $3\" in
+    'settings get global') cat $file 2> /dev/null || echo null ;;
+    'settings put global') echo $5 > $file.new && mv $file.new $file ;;
+    'settings delete global') rm -f $file ;;
+    *) exit 1 ;;
+esac
+";
+
+const MODE: &str = "private_dns_mode";
+const PROVIDER: &str = "private_dns_specifier";
+const STRICT: &str = "hostname";
+
+/// There is private DNS on the internet under any name, but not under this one.
+pub const SILENT: &str = "silent.example.org";
+
+pub const DNS_OVER_TLS: u16 = 853;
+
+/// Added to the number of a network it leads past private DNS.
+const PAST_PRIVATE_DNS: u32 = 1 << 31;
+
+/// Android waits longer, but that is all the same here.
+const PATIENCE: Duration = Duration::from_secs(1);
+
+/// Whether the provider has answered, if there is one.
+static VALIDATED: Mutex<Option<bool>> = Mutex::new(None);
+
+/// How often it was asked whether it is there.
+static TRIES: AtomicUsize = AtomicUsize::new(0);
+
+pub fn tries() -> usize {
+    TRIES.load(Ordering::Relaxed)
+}
+
+pub fn setting(name: &str) -> Option<String> {
+    Some(fs::read_to_string(format!("{SETTINGS}/{name}")).ok()?.trim().to_owned())
+}
+
+/// Whether private DNS is the way the user wants it.
+pub fn is_strict() -> bool {
+    setting(MODE).as_deref() == Some(STRICT)
+}
+
+/// The user has chosen this provider, or the automatic mode. Returns once Android knows whether there is
+/// an answer.
+pub fn use_provider(provider: Option<&str>) {
+    let put = |name: &str, value: &str| fs::write(format!("{SETTINGS}/{name}"), value).unwrap();
+    let _ = fs::remove_file(format!("{SETTINGS}/{MODE}"));
+    let _ = fs::remove_file(format!("{SETTINGS}/{PROVIDER}"));
+    while VALIDATED.lock().unwrap().is_some() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    if let Some(provider) = provider {
+        put(PROVIDER, provider);
+        put(MODE, STRICT);
+        while VALIDATED.lock().unwrap().is_none() {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// Starts what Android has for names.
+pub fn serve() {
+    for directory in [PROGRAMS, SETTINGS, "/dev/socket"] {
+        fs::create_dir_all(directory).unwrap();
+    }
+    let cmd = format!("{PROGRAMS}/cmd");
+    fs::write(&cmd, CMD).unwrap();
+    fs::set_permissions(&cmd, fs::Permissions::from_mode(0o755)).unwrap();
+    run("mount -t tmpfs phone /dev/socket");
+    let door = UnixListener::bind("/dev/socket/dnsproxyd").unwrap();
+    thread::spawn(move || {
+        for client in door.incoming().flatten() {
+            thread::spawn(|| answer(client));
+        }
+    });
+    thread::spawn(|| {
+        loop {
+            let provider = setting(PROVIDER).filter(|_| is_strict());
+            let known = *VALIDATED.lock().unwrap();
+            if provider.is_some() != known.is_some() {
+                let answers = provider.map(|provider| {
+                    TRIES.fetch_add(1, Ordering::Relaxed);
+                    call(&provider).is_ok()
+                });
+                *VALIDATED.lock().unwrap() = answers;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+}
+
+/// Netd itself asks on behalf of apps. Its sockets belong to a network.
+fn netd(network: u32) -> App {
+    App { mark: EXPLICIT | PROTECTED | network, ..App::of(0) }
+}
+
+/// What an app hears from Android about a name: which way the question went, or the address.
+pub fn finds(name: &str) -> String {
+    let ask = || -> io::Result<String> {
+        let mut android = UnixStream::connect("/dev/socket/dnsproxyd")?;
+        android.write_all(format!("getaddrinfo {name} ^ 0 2 1 6 0\0").as_bytes())?;
+        let mut answer = Vec::new();
+        android.read_to_end(&mut answer)?;
+        // After a few numbers and the port there is the address.
+        Ok(answer.get(32..36).map_or("nothing".into(), |address| describe_address(address.try_into().unwrap())))
+    };
+    ask().unwrap()
+}
+
+/// Like the real one it wants to have the whole question at once.
+fn answer(mut client: UnixStream) -> io::Result<()> {
+    let mut question = [0; 512];
+    let count = client.read(&mut question)?;
+    let words = question[..count].strip_suffix(b"\0").and_then(|text| str::from_utf8(text).ok());
+    let words: Vec<_> = words.unwrap_or_default().split(' ').collect();
+    let ["getaddrinfo", name, "^", "0", family, "1", "6", network] = words[..] else {
+        return client.write_all(b"501 Invalid arguments\0");
+    };
+    let past_private_dns = network.parse() == Ok(PAST_PRIVATE_DNS);
+    let found = if family == "2" { look_up(name, past_private_dns) } else { None };
+    let Some(address) = found else {
+        // Nobody has this name, or nobody has answered. Some versions do not tell the difference.
+        return client.write_all(&[&b"401\0\0\0\0\x04"[..], &7i32.to_ne_bytes()].concat());
+    };
+    let numbers = [1, 0, 2, 1, 6, 16].map(u32::to_be_bytes).concat();
+    let place = [&2u16.to_ne_bytes()[..], &[0; 2], &address.octets(), &[0; 8]].concat();
+    client.write_all(&[&b"222\0"[..], &numbers, &place, &[0; 8]].concat())
+}
+
+fn look_up(name: &str, past_private_dns: bool) -> Option<Ipv4Addr> {
+    let question = question_about(name, ADDRESS);
+    let (network, server) = current_network();
+    let answer = if past_private_dns || !is_strict() {
+        netd(network).asks_dns(&question, server).ok()?
+    } else if *VALIDATED.lock().unwrap() == Some(true) {
+        let mut provider = call(&setting(PROVIDER)?).ok()?;
+        provider.write_all(&[&(question.len() as u16).to_be_bytes(), &question[..]].concat()).ok()?;
+        let mut answer = vec![0; 512];
+        let count = provider.read(&mut answer).ok()?;
+        answer.truncate(count);
+        answer
+    } else {
+        thread::sleep(PATIENCE);
+        return None;
+    };
+    answer.last_chunk::<4>().map(|&address| address.into())
+}
+
+/// Opens a connection to the provider for private DNS.
+fn call(provider: &str) -> io::Result<Socket> {
+    let mut socket =
+        netd(current_network().0).socket(SocketAddr::new(HOST.parse().unwrap(), DNS_OVER_TLS), Type::STREAM)?;
+    socket.set_read_timeout(Some(PATIENCE))?;
+    socket.write_all(&hello(provider))?;
+    socket.read_exact(&mut [0])?;
+    Ok(socket)
+}
+
+/// The first message of TLS, as far as Xray looks at it. What follows is not encrypted here.
+fn hello(name: &str) -> Vec<u8> {
+    fn sized(size: usize, content: &[u8]) -> Vec<u8> {
+        [&(content.len() as u32).to_be_bytes()[4 - size..], content].concat()
+    }
+    let names = sized(2, &[&[0][..], &sized(2, name.as_bytes())].concat());
+    let extensions = sized(2, &[&[0, 0][..], &sized(2, &names)].concat());
+    let hello = [&[3, 3][..], &[7; 32], &[0], &sized(2, &[0x13, 1]), &sized(1, &[0]), &extensions].concat();
+    let handshake = [&[1][..], &sized(3, &hello)].concat();
+    [&[22, 3, 1][..], &sized(2, &handshake)].concat()
+}
+
+/// The provider. Only the proxy server gets through to it.
+pub fn answer_for_provider(mut client: TcpStream) -> io::Result<()> {
+    let from = client.peer_addr()?.ip();
+    let mut head = [0; 5];
+    client.read_exact(&mut head)?;
+    let mut hello = vec![0; u16::from_be_bytes([head[3], head[4]]).into()];
+    client.read_exact(&mut hello)?;
+    if name_of(from).trim() == DIRECT || hello.windows(SILENT.len()).any(|part| part == SILENT.as_bytes()) {
+        // The other side gives up at some time.
+        return client.read_exact(&mut [0]);
+    }
+    client.write_all(&[0])?;
+    answer_questions(client)
+}
+
+/// Questions about names in a connection come with their length.
+pub fn answer_questions(mut client: TcpStream) -> io::Result<()> {
+    let from = client.peer_addr()?.ip();
+    let mut length = [0; 2];
+    loop {
+        client.read_exact(&mut length)?;
+        let mut question = vec![0; u16::from_be_bytes(length).into()];
+        client.read_exact(&mut question)?;
+        let answer = find(&question, from);
+        client.write_all(&[&(answer.len() as u16).to_be_bytes(), &answer[..]].concat())?;
+    }
+}
+
+/// The port at which the daemon answers the questions of Xray about names.
+pub fn hidden_port() -> Option<u16> {
+    let list = fs::read_to_string("/proc/net/udp").unwrap();
+    // The bytes of 127.86.0.1 are in the order of the computer.
+    let place = format!("{:08X}:", u32::from_ne_bytes([127, 86, 0, 1]));
+    let port = list.lines().find_map(|line| line.split_whitespace().nth(1)?.strip_prefix(&place))?;
+    u16::from_str_radix(port, 16).ok()
+}

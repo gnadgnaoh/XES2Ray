@@ -5,11 +5,10 @@ use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::time::Duration;
 
 use crate::bpf::{self, Question};
 use crate::netlink::{Netlink, Request, put};
-use crate::{bridge, sys};
+use crate::{android, bridge};
 
 /// `TC_H_CLSACT`, the place where programs can look at packets before and after everything else.
 const HOOKS: u32 = 0xffff_fff1;
@@ -113,20 +112,8 @@ fn local_routing(interface: &str) -> String {
     format!("/proc/sys/net/ipv4/conf/{interface}/route_localnet")
 }
 
-const SETTING: &str = "tether_offload_disabled";
-
 /// Switches the shortcut through the modem's hardware off or back to `value`. Returns what was set
 /// before. Android reads this when a hotspot starts, so one that is on already keeps its shortcut.
 pub fn set_hardware_offload(value: &str) -> anyhow::Result<String> {
-    let settings = |arguments: &[&str]| {
-        let mut command = std::process::Command::new("cmd");
-        sys::run(command.arg("settings").args(arguments), &[], Duration::from_secs(10))
-    };
-    let before = String::from_utf8_lossy(&settings(&["get", "global", SETTING])?.stdout).trim().to_owned();
-    if value == "null" {
-        settings(&["delete", "global", SETTING])?;
-    } else if value != before {
-        settings(&["put", "global", SETTING, value])?;
-    }
-    Ok(before)
+    android::change_setting("tether_offload_disabled", value)
 }

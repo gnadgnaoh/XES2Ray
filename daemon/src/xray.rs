@@ -2,7 +2,7 @@
 
 use std::fs::{self, Permissions};
 use std::io::{self, BufRead, BufReader, Write};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::AddAssign;
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::fs::PermissionsExt;
@@ -44,9 +44,9 @@ pub const fn dns_port(port: u16) -> u16 {
     port + 1
 }
 
-/// Where Xray talks SOCKS. An address of its own lets the firewall tell what goes there, also the
-/// packets for ports that Xray opens later.
-pub const SOCKS_ADDRESS: Ipv4Addr = Ipv4Addr::new(127, 86, 0, 1);
+/// Where Xray talks SOCKS, and where we answer its questions. An address of its own lets the firewall
+/// tell what goes there, also the packets for ports that are opened later. To everyone else it is closed.
+pub const HIDDEN_ADDRESS: Ipv4Addr = Ipv4Addr::new(127, 86, 0, 1);
 
 /// Outbounds that belong to a server have one of these at the start of their tag.
 const SERVER_TAGS: [&str; 2] = ["px-", "hop-"];
@@ -77,6 +77,8 @@ pub struct Xray {
     /// Without IPv6 support in the kernel it only listens on IPv4.
     pub ipv6: bool,
     config: Value,
+    /// The DNS servers that it asks in place of Android.
+    resolvers: Vec<SocketAddr>,
     /// Tags of the outbounds of the current server.
     server: Vec<String>,
     changes: u32,
@@ -84,12 +86,14 @@ pub struct Xray {
 
 impl Xray {
     /// Starts Xray and waits until it takes connections. If there is another one at the same port, all
-    /// new ones go to this one from then on. `log` gets what it prints.
+    /// new ones go to this one from then on. It asks `resolvers` where the config wants it to ask
+    /// Android, unless there are none. `log` gets what it prints.
     pub fn start(
         program: &Program,
         config: &Value,
         directory: PathBuf,
         inlet: Inlet,
+        resolvers: Vec<SocketAddr>,
         log: &mut dyn FnMut(&[u8]),
     ) -> Result<Self> {
         let user = match inlet {
@@ -106,6 +110,7 @@ impl Xray {
         }
         let mut complete = config.clone();
         prepare_outbounds(&mut complete, user.is_some(), congestion_control());
+        prepare_names(&mut complete, &resolvers);
         let (mut port, mut ipv6) = (0, false);
         match inlet {
             Inlet::Ports(taken) => {
@@ -132,7 +137,12 @@ impl Xray {
         process.wait_until(ready, log)?;
 
         let server = tags(&complete);
-        Ok(Self { process, user, directory, port, ipv6, config: config.clone(), server, changes: 0 })
+        Ok(Self { process, user, directory, port, ipv6, config: config.clone(), resolvers, server, changes: 0 })
+    }
+
+    /// Whether all DNS servers that it asks are gone when there are only `resolvers`.
+    pub fn is_cut_off(&self, resolvers: &[SocketAddr]) -> bool {
+        self.resolvers != resolvers && !self.resolvers.iter().any(|resolver| resolvers.contains(resolver))
     }
 
     /// Whether `config` only differs in the server, so that it can be swapped in place.
@@ -256,7 +266,7 @@ fn prepare_ports(config: &mut Value, port: u16, ipv6: bool) {
             TPROXY4 | TPROXY6 => inbound["port"] = port.into(),
             DNS4 | DNS6 => inbound["port"] = dns_port(port).into(),
             SOCKS => {
-                inbound["listen"] = SOCKS_ADDRESS.to_string().into();
+                inbound["listen"] = HIDDEN_ADDRESS.to_string().into();
                 inbound["port"] = port.into();
                 continue;
             }
@@ -264,6 +274,30 @@ fn prepare_ports(config: &mut Value, port: u16, ipv6: bool) {
         }
         choose(&mut inbound["streamSettings"], "mark", FROM_PROXY);
     }
+}
+
+/// Has Xray ask `resolvers`, one after the other, instead of Android. For apps Android may only know a
+/// private DNS provider, which cannot help to find the server that leads to it.
+fn prepare_names(config: &mut Value, resolvers: &[SocketAddr]) {
+    let Some(last) = resolvers.last() else { return };
+    let Some(servers) = config["dns"]["servers"].as_array_mut() else { return };
+    let replace = |server: Value| {
+        if server["address"] != "localhost" {
+            return vec![server];
+        }
+        let ask = |resolver| {
+            let mut server = server.clone();
+            server["address"] = SocketAddr::ip(resolver).to_string().into();
+            server["port"] = resolver.port().into();
+            // With this one Xray would give up.
+            server["finalQuery"] = (resolver == last).into();
+            // Android has a memory of its own, and another one for each network.
+            server["disableCache"] = (resolver.ip() == HIDDEN_ADDRESS).into();
+            server
+        };
+        resolvers.iter().map(ask).collect()
+    };
+    *servers = std::mem::take(servers).into_iter().flat_map(replace).collect();
 }
 
 /// Has Xray read packets from `device` instead of making one of its own.
@@ -456,6 +490,27 @@ mod tests {
         assert_eq!(stream["xhttpSettings"]["downloadSettings"]["sockopt"]["tcpCongestion"], "bbr");
         assert_eq!(config["outbounds"][1]["streamSettings"]["sockopt"]["tcpCongestion"], "cubic");
         assert!(config["outbounds"][2]["streamSettings"].is_null());
+    }
+
+    #[test]
+    fn names_are_asked_at_the_servers_of_the_network() {
+        let android = json!({ "address": "localhost", "domains": ["full:a.org"], "finalQuery": true });
+        let mut config = json!({ "dns": { "servers": [android, { "address": "1.1.1.1" }] } });
+        let before = config.clone();
+        prepare_names(&mut config, &[]);
+        assert_eq!(config, before);
+
+        let resolvers = ["192.168.1.1:53", "[fd00::1]:53"].map(|address| address.parse().unwrap());
+        let mut both = config.clone();
+        prepare_names(&mut both, &resolvers);
+        let ask = |address: &str, port: u16, last: bool, ours: bool| json!({ "address": address, "port": port, "domains": ["full:a.org"], "finalQuery": last, "disableCache": ours });
+        let last = json!({ "address": "1.1.1.1" });
+        assert_eq!(
+            both["dns"]["servers"],
+            json!([ask("192.168.1.1", 53, false, false), ask("fd00::1", 53, true, false), last])
+        );
+        prepare_names(&mut config, &[(HIDDEN_ADDRESS, 999).into()]);
+        assert_eq!(config["dns"]["servers"], json!([ask("127.86.0.1", 999, true, true), last]));
     }
 
     #[test]

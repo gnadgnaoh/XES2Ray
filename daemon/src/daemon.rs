@@ -81,6 +81,7 @@ pub fn work() -> Result<()> {
                 }
             }
             root::BRIDGE => engine.hear_bridge(),
+            root::PRIVATE_DNS => engine.hear_private_dns(),
             _ => {}
         }
         Ok(true)

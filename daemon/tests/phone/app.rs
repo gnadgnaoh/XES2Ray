@@ -84,26 +84,21 @@ impl App {
     /// Asks a DNS server for something about a name. This tells which way the question went, unless the
     /// answer comes from Xray.
     pub fn looks_up(self, name: &str, kind: u16, server: &str) -> String {
-        let mut question = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00".to_vec();
-        for part in name.split('.') {
-            question.push(part.len() as u8);
-            question.extend(part.as_bytes());
+        let question = question_about(name, kind);
+        match self.asks_dns(&question, server.parse().unwrap()) {
+            Ok(answer) if answer.len() > question.len() => describe_address(*answer.last_chunk().unwrap()),
+            Ok(answer) => String::from_utf8_lossy(&answer).trim().to_owned(),
+            Err(e) => describe(e),
         }
-        question.extend([0, 0, kind as u8, 0, 1]);
-        let ask = || -> io::Result<String> {
-            let mut socket = self.socket(SocketAddr::new(server.parse().unwrap(), 53), Type::DGRAM)?;
-            let mut answer = [0; 512];
-            socket.write_all(&question)?;
-            let count = socket.read(&mut answer)?;
-            Ok(match answer[..count].last_chunk::<4>() {
-                Some(address) if count > question.len() => {
-                    let from = IpAddr::from(*address);
-                    if address.starts_with(&NAMES) { name_of(from).trim().to_owned() } else { from.to_string() }
-                }
-                _ => String::from_utf8_lossy(&answer[..count]).trim().to_owned(),
-            })
-        };
-        ask().unwrap_or_else(describe)
+    }
+
+    pub fn asks_dns(self, question: &[u8], server: IpAddr) -> io::Result<Vec<u8>> {
+        let mut socket = self.socket(SocketAddr::new(server, 53), Type::DGRAM)?;
+        let mut answer = vec![0; 512];
+        socket.write_all(question)?;
+        let count = socket.read(&mut answer)?;
+        answer.truncate(count);
+        Ok(answer)
     }
 
     /// The same with a single packet. The answer has to come from the address it was sent to.
@@ -125,6 +120,23 @@ impl App {
         let host = host.parse().unwrap();
         (10_000..30_000).find(|&port| self.socket(SocketAddr::new(host, port), Type::STREAM).is_ok())
     }
+}
+
+/// What a DNS server gets.
+pub fn question_about(name: &str, kind: u16) -> Vec<u8> {
+    let mut question = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00".to_vec();
+    for part in name.split('.') {
+        question.push(part.len() as u8);
+        question.extend(part.as_bytes());
+    }
+    question.extend([0, 0, kind as u8, 0, 1]);
+    question
+}
+
+/// The one who has asked for it, if the address tells.
+pub fn describe_address(address: [u8; 4]) -> String {
+    let from = IpAddr::from(address);
+    if address.starts_with(&NAMES) { name_of(from).trim().to_owned() } else { from.to_string() }
 }
 
 /// A name on the internet that nobody has asked for yet, so that no cache knows it.

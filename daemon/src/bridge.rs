@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use crate::network::{self, Network, Range};
 use crate::process::{self, Process, Program, Rights, free_port, listeners};
 use crate::route::Family;
-use crate::xray::SOCKS_ADDRESS;
+use crate::xray::HIDDEN_ADDRESS;
 use crate::{android, bpf, state, sys};
 
 /// Where its programs and tables have names.
@@ -166,7 +166,7 @@ fn config(task: &Task, port: u16) -> Result<Value> {
     }
     let private = |family| network::private(family).map(Range::to_string).collect::<Vec<_>>();
     Ok(json!({
-        "socksHost": SOCKS_ADDRESS,
+        "socksHost": HIDDEN_ADDRESS,
         "socksPort": task.socks,
         "bridgeListenAddress": Ipv4Addr::UNSPECIFIED,
         "bridgePort": port,

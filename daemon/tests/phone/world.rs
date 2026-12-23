@@ -3,11 +3,12 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::net::{IpAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use std::{io, thread};
 
@@ -15,10 +16,12 @@ use serde_json::{Value, json};
 use socket2::{Domain, Socket, Type};
 
 use crate::daemon::xray;
+use crate::netd::{self, DNS_OVER_TLS};
 use crate::{A, B, DIRECT, EXPLICIT, HOST, HOST6, MOBILE, PACKAGES, WIFI};
 
-/// Where the plans expect the proxy server.
+/// Where the plans expect the proxy server. One of them only knows its name.
 pub const SERVER: &str = "10.77.0.1";
+const SERVER_NAME: &[u8] = b"\x06server\x03lab\x08internal\0";
 pub const ID: &str = "00000000-0000-4000-8000-000000000001";
 
 /// A proxy server. Its connections to the internet come from addresses that end with `exit`.
@@ -28,14 +31,21 @@ pub fn server_config(port: u16, exit: u16) -> Value {
         let settings = json!({ "firewall": [{ "action": "allow" }] });
         json!({ "tag": tag, "protocol": "freedom", "sendThrough": address, "settings": settings })
     };
+    let (v4, v6) = (format!("203.0.113.{exit}"), format!("2001:db8:ff::{exit}"));
+    // Xray tells the server the name of the provider for private DNS, which nobody knows here.
+    let mut provider = outbound("provider", v4.clone());
+    provider["settings"]["redirect"] = format!("{HOST}:{DNS_OVER_TLS}").into();
     json!({
         "log": { "loglevel": "warning", "access": "none" },
         "inbounds": [{
             "listen": SERVER, "port": port, "protocol": "vless",
             "settings": { "clients": [{ "id": ID }], "decryption": "none" },
         }],
-        "outbounds": [outbound("v4", format!("203.0.113.{exit}")), outbound("v6", format!("2001:db8:ff::{exit}"))],
-        "routing": { "rules": [{ "ip": ["::/0"], "outboundTag": "v6" }] },
+        "outbounds": [outbound("v4", v4), outbound("v6", v6), provider],
+        "routing": { "rules": [
+            { "port": DNS_OVER_TLS, "outboundTag": "provider" },
+            { "ip": ["::/0"], "outboundTag": "v6" },
+        ] },
     })
 }
 
@@ -160,6 +170,7 @@ impl Phone {
         run6("sysctl -qw net.ipv6.conf.all.forwarding=1 net.ipv6.fwmark_reflect=1");
         netd_starts();
         default_network("rmnet0");
+        netd::serve();
 
         inside("internet", || {
             for host in [HOST, HOST6, "10.0.0.1", "2001:db8:a::1", "10.1.0.1"].into_iter().chain(DNS_SERVERS) {
@@ -184,6 +195,12 @@ impl Phone {
                     });
                 }
             }
+            let provider = TcpListener::bind((HOST, DNS_OVER_TLS)).unwrap();
+            thread::spawn(move || {
+                for client in provider.incoming().flatten() {
+                    thread::spawn(|| netd::answer_for_provider(client));
+                }
+            });
             let servers = [server_config(8001, 101), server_config(8002, 102)].map(|config| {
                 let mut command = Command::new(xray());
                 let mut xray = command.args(["run", "-c", "stdin:"]).stdin(Stdio::piped()).spawn().expect("Xray");
@@ -211,28 +228,22 @@ fn serve_names(server: IpAddr) {
     });
     let listener = TcpListener::bind((server, 53)).unwrap();
     thread::spawn(move || {
-        for mut client in listener.incoming().flatten() {
-            thread::spawn(move || -> io::Result<()> {
-                let from = client.peer_addr()?.ip();
-                let mut length = [0; 2];
-                loop {
-                    client.read_exact(&mut length)?;
-                    let mut question = vec![0; u16::from_be_bytes(length).into()];
-                    client.read_exact(&mut question)?;
-                    let answer = find(&question, from);
-                    client.write_all(&[&(answer.len() as u16).to_be_bytes(), &answer[..]].concat())?;
-                }
-            });
+        for client in listener.incoming().flatten() {
+            thread::spawn(|| netd::answer_questions(client));
         }
     });
 }
 
 /// Every name has an IPv4 address, whatever was asked for.
-fn find(question: &[u8], from: IpAddr) -> Vec<u8> {
+pub fn find(question: &[u8], from: IpAddr) -> Vec<u8> {
     let end = 12 + question[12..].iter().position(|&length| length == 0).unwrap() + 5;
     let mut answer = question[..end].to_vec();
     answer[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
     answer.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+    if question[12..].starts_with(SERVER_NAME) {
+        answer.extend(SERVER.parse::<Ipv4Addr>().unwrap().octets());
+        return answer;
+    }
     answer.extend(NAMES);
     // As in the addresses of the proxy servers.
     answer.push(match name_of(from).trim() {
@@ -298,8 +309,19 @@ pub fn netd_starts() {
     }
 }
 
+/// Which of the networks apps use.
+static CURRENT: AtomicUsize = AtomicUsize::new(0);
+
+/// Its number, and its DNS server.
+pub fn current_network() -> (u32, IpAddr) {
+    let (_, id, _, v4, _) = NETWORKS[CURRENT.load(Ordering::Relaxed)];
+    (id, format!("{v4}.1").parse().unwrap())
+}
+
 pub fn default_network(name: &str) {
-    let table = NETWORKS.iter().find(|network| network.0 == name).unwrap().2;
+    let current = NETWORKS.iter().position(|network| network.0 == name).unwrap();
+    CURRENT.store(current, Ordering::Relaxed);
+    let table = NETWORKS[current].2;
     for family in families() {
         for rule in ["pref 21000 iif wlan1", "pref 31000 fwmark 0x0/0xffff iif lo"] {
             let _ =
@@ -331,6 +353,10 @@ pub fn traces() -> BTreeSet<String> {
     for setting in ["tcp_mtu_probing", "tcp_slow_start_after_idle", "conf/wlan1/route_localnet"] {
         let value = fs::read_to_string(format!("/proc/sys/net/ipv4/{setting}")).unwrap_or_default();
         lines.insert(format!("{setting} {}", value.trim()));
+    }
+    for entry in fs::read_dir("/data/settings").into_iter().flatten().flatten() {
+        let value = fs::read_to_string(entry.path()).unwrap_or_default();
+        lines.insert(format!("{} {}", entry.file_name().display(), value.trim()));
     }
     for directory in ["/sys/fs/bpf", "/data/adb/xes2ray"] {
         for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
@@ -373,9 +399,11 @@ pub fn inside<T: Send>(namespace: &str, action: impl FnOnce() -> T + Send) -> T 
     })
 }
 
-/// Not every kernel has a list of them for each network, so there is only one way to find out.
+/// Before Linux 4.13 it needs a queue that phones do not have. Not every kernel has a list of what it
+/// offers in each network, so there is only one way to find out.
 pub fn offers_bbr() -> bool {
-    Socket::new(Domain::IPV4, Type::STREAM, None).unwrap().set_tcp_congestion(b"bbr").is_ok()
+    let version: Vec<u32> = kernel().split('.').take(2).map(|part| part.parse().unwrap()).collect();
+    version >= vec![4, 13] && Socket::new(Domain::IPV4, Type::STREAM, None).unwrap().set_tcp_congestion(b"bbr").is_ok()
 }
 
 pub fn output(command: &str) -> String {

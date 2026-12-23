@@ -33,7 +33,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonNull
@@ -54,6 +56,7 @@ class ProxyVpn : VpnService() {
     private val notices by lazy { Notices(this) }
     private lateinit var door: Door
     private lateinit var network: DefaultNetwork
+    private lateinit var own: OwnNetwork
     private lateinit var keeper: Keeper
     private var work: Job? = null
     private var newest = 0
@@ -65,8 +68,10 @@ class ProxyVpn : VpnService() {
         home.mkdirs()
         door = Door(File(home, "vpn.sock"), ::open)
         network = DefaultNetwork(this)
+        own = OwnNetwork(this)
+        val news = network.current.filterNotNull().onEach { own.hurry() }
         val command = listOf("${applicationInfo.nativeLibraryDir}/libxes2rayd.so", "vpn")
-        keeper = Keeper({ ChildProgram(command, home) }, network.current.filterNotNull(), ::plan, ::show, ::complain, ::excuse)
+        keeper = Keeper({ ChildProgram(command, home) }, news.combine(own.silent, ::describe), ::plan, ::show, ::complain, ::excuse)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, id: Int): Int {
@@ -89,6 +94,7 @@ class ProxyVpn : VpnService() {
         scope.cancel()
         door.close()
         network.close()
+        own.close()
         if (state != Status.State.Off) tellScreens()
     }
 
@@ -98,7 +104,10 @@ class ProxyVpn : VpnService() {
         return AppJson.encodeToJsonElement(Plan.of(library) ?: throw Refusal("there is no server")).jsonObject
     }
 
+    private fun describe(network: JsonObject, silent: String?) = JsonObject(network + ("silent" to JsonPrimitive(silent)))
+
     private fun show(status: Status) {
+        own.hurry()
         val before = state
         state = status.state
         if (state == before) return

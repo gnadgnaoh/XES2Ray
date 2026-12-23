@@ -3,6 +3,7 @@ package io.github.gnadgnaoh.xes2ray.ui
 import android.Manifest
 import android.os.Build
 import android.os.SystemClock
+import android.provider.Settings
 import android.text.format.DateUtils
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
@@ -41,6 +42,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -222,6 +224,7 @@ private fun Problems(model: Model, library: Library, state: ProxyState, go: (Pla
             status.problem, showLog,
         )
     }
+    if (state.wanted == null && status?.state == Status.State.On && status.silentProvider != null) SilentProvider(status.silentProvider!!)
     if (state.isOn && status?.withoutIpv6 != null) {
         ProblemCard(
             t("IPv6 is off", "IPv6 đang tắt"),
@@ -231,12 +234,27 @@ private fun Problems(model: Model, library: Library, state: ProxyState, go: (Pla
     }
 }
 
+@Composable
+private fun SilentProvider(provider: String) {
+    val context = LocalContext.current
+    ProblemCard(
+        t("Private DNS does not answer", "DNS riêng tư không trả lời"),
+        t(
+            "Android asks only $provider for the names of websites, but this server does not get through to it. " +
+                "Pick another server, or turn private DNS off in the settings of Android.",
+            "Android chỉ hỏi địa chỉ trang web ở $provider, mà máy chủ này không kết nối được tới đó. " +
+                "Hãy chọn máy chủ khác, hoặc tắt DNS riêng tư trong cài đặt của Android.",
+        ),
+        button = t("Open the settings", "Mở cài đặt") to { context.open(Settings.ACTION_WIRELESS_SETTINGS) },
+    )
+}
+
 /** [details] are in the words of the programs. */
 @Composable
-private fun ProblemCard(
+fun ProblemCard(
     title: String,
     text: String?,
-    details: String?,
+    details: String? = null,
     button: Pair<String, () -> Unit>? = null,
     close: (() -> Unit)? = null,
     serious: Boolean = true,

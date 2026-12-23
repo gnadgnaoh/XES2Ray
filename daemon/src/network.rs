@@ -3,7 +3,7 @@
 use std::fmt;
 use std::fs;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -89,6 +89,11 @@ pub struct Network {
     pub connected: Vec<Range>,
     /// The phone's own addresses towards the internet.
     pub addresses: Vec<IpAddr>,
+    /// Its DNS servers, if there is private DNS that keeps apps from asking them. With root there is
+    /// another way to them.
+    pub dns: Vec<IpAddr>,
+    /// The provider for private DNS, if Android finds that it does not answer in the VPN.
+    pub silent: Option<String>,
 }
 
 impl Network {
@@ -120,7 +125,14 @@ impl Network {
                 .flat_map(|way| addresses.iter().filter(move |at| (Family::of(&at.address), at.interface) == way))
                 .map(|address| address.address)
                 .collect(),
+            ..Self::default()
         })
+    }
+
+    /// Where the DNS servers take questions.
+    pub fn resolvers(&self) -> Vec<SocketAddr> {
+        const DNS: u16 = 53;
+        self.dns.iter().map(|&address| (address, DNS).into()).collect()
     }
 
     /// Destinations that stay outside the proxy because they are nearby.

@@ -14,6 +14,7 @@
 
 mod app;
 mod daemon;
+mod netd;
 mod vpn;
 mod world;
 
@@ -136,7 +137,11 @@ fn everything(test: &mut Test) {
     test.section("off", |daemon| {
         vec![expect("a new daemon does nothing", daemon.status()["state"] == "off"), all_go(BROWSER, DIRECT)]
     });
-    let start = test.daemon.start(plan(A));
+    let start = if in_vpn() && !vpn::is_possible() {
+        Err("this kernel cannot tell apps apart, unless it is one of Android".into())
+    } else {
+        test.daemon.start(plan(A))
+    };
     if let Some(why) = start.err().filter(|why| why.contains("this kernel cannot")) {
         println!("  skipped: {why}");
         let can_skip = std::env::var_os("CI").is_none();
@@ -147,9 +152,11 @@ fn everything(test: &mut Test) {
     test.section("on", on);
     if in_vpn() {
         test.section("DNS", |_| dns_in_vpn());
+        test.section("private DNS", private_dns_in_vpn);
         test.section("the user says no", user_says_no);
     } else {
         test.section("DNS", |_| dns());
+        test.section("private DNS", private_dns);
         test.section("apps close connections", apps_close_connections);
         test.section("hotspot", hotspot);
         test.section("apps come and go", apps_come_and_go);
@@ -269,6 +276,110 @@ fn dns_in_vpn() -> Vec<Check> {
         arrives("something else about it", BROWSER.looks_up(&fresh_name(), TEXT, vpn::DNS), A),
         arrives("an excluded app asks the network", BANK.resolves("10.0.0.1"), DIRECT),
     ]
+}
+
+/// The user has chosen a provider that only the proxy gets through to. The proxy itself does not know the
+/// address of its server.
+fn private_dns(daemon: &mut Daemon) -> Vec<Check> {
+    const PROVIDER: &str = "dns.example.org";
+    let name = || netd::finds(&fresh_name());
+    let stop = |daemon: &mut Daemon| daemon.call("stop", Value::Null).unwrap();
+    let silent = |daemon: &mut Daemon| daemon.status()["silentProvider"].as_str().map(String::from);
+
+    let asks = |app: App, host, port, kind| app.asks(host, port, kind);
+    let netd = App { mark: EXPLICIT | PROTECTED | MOBILE, ..App::of(0) };
+    let began = Instant::now();
+    let refused = asks(netd, NEIGHBOUR, 853, Type::STREAM);
+    let took = began.elapsed();
+    let mut checks = vec![
+        expect(
+            format!("in the automatic mode Android hears a no after {took:?}: {refused}"),
+            took < Duration::from_secs(1),
+        ),
+        // Otherwise it would wait for answers over QUIC that get lost.
+        arrives("the system does not use QUIC", asks(netd, HOST, 443, Type::DGRAM), if bridge() { A } else { REFUSED }),
+    ];
+
+    stop(daemon);
+    netd::use_provider(Some(PROVIDER));
+    checks.push(arrives("without the proxy there are no names", name(), "nothing"));
+    let result = daemon.start(plan("named"));
+    let began = Instant::now();
+    checks.extend([
+        expect(format!("the proxy starts: {result:?}"), result.is_ok()),
+        all_go(BROWSER, A),
+        // For a moment there is no private DNS, and they do so without it.
+        expect("apps find names", eventually(|| netd::is_strict() && name() == A && netd::is_strict())),
+        expect(format!("that takes {:?}", began.elapsed()), began.elapsed() < Duration::from_secs(8)),
+        expect("the app does not hear of any trouble", silent(daemon).is_none()),
+        arrives(
+            "where Xray asks for names",
+            asks(BROWSER, "127.86.0.1", netd::hidden_port().unwrap(), Type::DGRAM),
+            REFUSED,
+        ),
+    ]);
+
+    stop(daemon);
+    netd::use_provider(Some(netd::SILENT));
+    daemon.start(plan("named")).unwrap();
+    let heard = eventually(|| silent(daemon).as_deref() == Some(netd::SILENT));
+    let tries = netd::tries();
+    checks.extend([expect("the app hears about a provider that does not answer", heard), all_go(BROWSER, A)]);
+    stop(daemon);
+    checks.extend([
+        expect("then Android starts over without the proxy", eventually(|| netd::tries() > tries)),
+        expect("private DNS is on again", netd::is_strict()),
+        expect("there is no trouble while it is off", silent(daemon).is_none()),
+    ]);
+
+    netd::use_provider(Some(netd::SILENT));
+    daemon.start(plan("named")).unwrap();
+    let between = eventually(|| !netd::is_strict());
+    run(&format!("kill -9 {}", processes(worker())[0]));
+    checks.extend([
+        expect("a crash comes while private DNS is off", between && !netd::is_strict()),
+        expect("it is switched on all the same", eventually(netd::is_strict)),
+    ]);
+    netd::use_provider(None);
+    let _ = daemon.process.wait();
+    *daemon = Daemon::connect();
+    checks.extend([expect("back again", daemon.start(plan(A)).is_ok()), all_go(BROWSER, A)]);
+    checks
+}
+
+/// Only Android itself could switch private DNS off and on, but the app knows how things are.
+fn private_dns_in_vpn(daemon: &mut Daemon) -> Vec<Check> {
+    const PROVIDER: &str = "dns.example.org";
+    let mobile = |daemon: &mut Daemon, dns: &[&str], silent| {
+        daemon.hears_from_android("rmnet0", dns, silent);
+        daemon.status()["silentProvider"].as_str().map(String::from)
+    };
+    let before = processes("libxray.so");
+    let heard = mobile(daemon, &[NEIGHBOUR], None);
+    let mut checks = vec![
+        expect("the app says that Android does not find names", heard.is_none()),
+        expect("Xray has nobody to ask any more, so there is a new one", processes("libxray.so") != before),
+        all_go(BROWSER, A),
+    ];
+    let result = daemon.start(plan("named"));
+    let (before, vpn) = (processes("libxray.so"), vpn::device());
+    let heard = mobile(daemon, &[NEIGHBOUR, HOST], Some(PROVIDER));
+    checks.extend([
+        expect(format!("the server is found by its name: {result:?}"), result.is_ok()),
+        all_go(BROWSER, A),
+        expect("the provider does not answer", heard.as_deref() == Some(PROVIDER)),
+        expect("that does not disturb anybody", processes("libxray.so") == before && vpn::device() == vpn),
+    ]);
+    let result = daemon.start(plan(B));
+    checks.extend([
+        expect(format!("the user tries another server: {result:?}"), result.is_ok()),
+        expect("in another VPN Android asks it at once", vpn::device() != vpn),
+        expect("nobody knows yet whether it answers", daemon.status()["silentProvider"].is_null()),
+        all_go(BROWSER, B),
+    ]);
+    mobile(daemon, &[], None);
+    checks.extend([expect("back again", daemon.start(plan(A)).is_ok()), all_go(BROWSER, A)]);
+    checks
 }
 
 fn user_says_no(daemon: &mut Daemon) -> Vec<Check> {
@@ -579,6 +690,7 @@ fn netd_restarts(daemon: &mut Daemon) -> Vec<Check> {
 fn xray_crashes(daemon: &mut Daemon) -> Vec<Check> {
     // Now it has a clean record, and the last change is over.
     daemon.start(plan(A)).unwrap();
+    daemon.catch_up();
     eventually(|| processes("libxray.so").len() == 1);
     let log = daemon.call("log", json!({ "follow": true })).unwrap();
     let crash = |daemon: &mut Daemon| {
@@ -659,7 +771,7 @@ fn daemon_crashes(daemon: &mut Daemon) -> Vec<Check> {
 }
 
 fn without_daemon() -> Vec<Check> {
-    let ends = eventually(|| !vpn::is_open() && processes("libxray.so").is_empty());
+    let ends = eventually(|| vpn::device().is_none() && processes("libxray.so").is_empty());
     vec![expect("its VPN ends", ends), all_go(BROWSER, DIRECT)]
 }
 
@@ -679,7 +791,7 @@ fn off_again(daemon: &mut Daemon, untouched: &BTreeSet<String>) -> Vec<Check> {
     let result = daemon.call("stop", Value::Null);
     let took = began.elapsed();
     // Android's own rules for a VPN go a moment after it.
-    eventually(|| !vpn::is_open());
+    eventually(|| vpn::device().is_none());
     let left: Vec<_> = traces().symmetric_difference(untouched).cloned().collect();
     let mut checks = vec![
         expect(format!("it stops in {took:?}: {result:?}"), result.is_ok()),
