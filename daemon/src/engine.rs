@@ -33,9 +33,6 @@ const RESTLESS: Duration = Duration::from_millis(500);
 /// After it has worked for this long, earlier failures no longer count.
 const STABLE: Duration = Duration::from_secs(60);
 
-/// Connections through something that has been replaced get this long to finish.
-const GRACE: Duration = Duration::from_secs(5);
-
 /// After this many failures in a row apps are no longer kept waiting for the next attempt.
 const PATIENCE: u32 = 3;
 
@@ -65,6 +62,14 @@ enum Old {
     Process(Xray),
     /// A server, by the names that the current process has for it.
     Server(Vec<String>),
+}
+
+impl Old {
+    /// Until when its connections may finish. Questions about names stay with a server as long as it is
+    /// there, and it may have been replaced because it does not answer.
+    fn end(&self) -> Instant {
+        Instant::now() + Duration::from_secs(if matches!(self, Self::Server(_)) { 1 } else { 5 })
+    }
 }
 
 /// How traffic gets into Xray.
@@ -170,9 +175,9 @@ impl Engine {
         self.save();
 
         self.lead()?;
-        if let Some((_, until)) = &mut self.old {
+        if let Some((old, until)) = &mut self.old {
             // Only from now on it gets no new ones.
-            *until = Instant::now() + GRACE;
+            *until = old.end();
         }
         self.fine = Some(Instant::now());
         Ok(())
@@ -241,7 +246,7 @@ impl Engine {
         if let Some(xray) = self.xray.as_mut().filter(|xray| xray.can_become(config)) {
             match xray.change_server(&self.program, config) {
                 Ok(old) => {
-                    self.old = Some((Old::Server(old), Instant::now() + GRACE));
+                    self.replaced(Old::Server(old));
                     return Ok(());
                 }
                 Err(e) => self.log.say("Warning", format!("cannot change the server in place: {e:#}")),
@@ -250,9 +255,14 @@ impl Engine {
         let new = self.launch(config)?;
         if let Some(old) = self.xray.replace(new) {
             self.poll.remove(&old.process)?;
-            self.old = Some((Old::Process(old), Instant::now() + GRACE));
+            self.replaced(Old::Process(old));
         }
         Ok(())
+    }
+
+    fn replaced(&mut self, old: Old) {
+        let until = old.end();
+        self.old = Some((old, until));
     }
 
     fn launch(&mut self, config: &Value) -> Result<Xray> {
@@ -422,8 +432,10 @@ impl Engine {
             return;
         }
         let Some(old) = self.move_to(network).filter(|_| self.state.on && self.retry.is_none()) else { return };
-        if old.id != self.network.id || !old.addresses.iter().any(|address| self.network.addresses.contains(address)) {
-            self.reconnect();
+        if old.id.is_some_and(|id| self.network.id != Some(id)) {
+            // Connections may never leave the old network, and without root nobody can close them one
+            // by one. When Xray ends, apps notice at once, and what they send waits for the next one.
+            self.end_xray();
         }
         if let Err(e) = self.restart() {
             self.fail(format!("{e:#}"));
@@ -441,18 +453,6 @@ impl Engine {
             self.log.say("Info", format!("the network is now {}", self.network.interface.as_deref().unwrap_or("none")));
         }
         Some(old)
-    }
-
-    /// Has Xray connect to the server anew. The connections it has may never leave the old network, and
-    /// without root nobody can close them one by one.
-    fn reconnect(&mut self) {
-        self.end_old();
-        let (Some(xray), Some(plan)) = (&mut self.xray, &self.state.plan) else { return };
-        let changed = xray.change_server(&self.program, &plan.config);
-        if let Err(e) = changed.and_then(|old| xray.forget(&self.program, &old)) {
-            self.log.say("Warning", format!("Xray starts again, as it does not leave the old network: {e:#}"));
-            self.end_xray();
-        }
     }
 
     /// Apps were installed or removed. Returns whether ours is still there.
