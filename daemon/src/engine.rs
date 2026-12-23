@@ -18,7 +18,7 @@ use crate::root::{Root, Situation};
 use crate::state::{self, State};
 use crate::sys::Poll;
 use crate::vpn::Vpn;
-use crate::xray::{Inlet, Traffic, Xray};
+use crate::xray::{HIDDEN_ADDRESS, Inlet, Traffic, Xray};
 
 /// Number of the output of Xray in [`Poll`].
 pub const XRAY: u64 = 1;
@@ -455,6 +455,10 @@ impl Engine {
         // IPv6 do not always move at the same time, so the interface does not tell.
         let mut left = old.addresses;
         left.retain(|address| !self.network.addresses.contains(address));
+        if !left.is_empty() && self.state.plan.as_ref().is_some_and(|plan| plan.mode == Mode::Bpf2socks) {
+            // Its connections for DNS lead to a server of the old network.
+            left.push(HIDDEN_ADDRESS.into());
+        }
         if !left.is_empty()
             && let Some(xray) = &self.xray
             && let Err(e) = xray.close_connections(&left)

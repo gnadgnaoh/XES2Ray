@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::route::Family;
 use crate::sys;
 
-/// Port for the TCP test. Xray is told to drop what arrives there.
+/// A port for tests. Xray is told to drop TCP that arrives there, and to answer DNS.
 pub const PORT: u16 = 9;
 
 const LIMIT: Duration = Duration::from_secs(2);
@@ -29,14 +29,17 @@ pub enum Verdict {
     Unknown,
 }
 
+/// A test for connections that a user opens to a port.
+pub type Test = fn(Family, u32, u16) -> Verdict;
+
 /// Opens a connection as `user`. Xray answers it no matter whether the server can be reached.
-pub fn tcp(family: Family, user: u32) -> Verdict {
-    let address = SocketAddr::new(address(family), PORT);
+pub fn tcp(family: Family, user: u32, port: u16) -> Verdict {
+    let address = SocketAddr::new(address(family), port);
     verdict(as_user(user, || TcpStream::connect_timeout(&address, LIMIT)).map(drop))
 }
 
 /// Asks for a kind of DNS record that Xray answers by itself.
-pub fn udp(family: Family, user: u32) -> Verdict {
+pub fn udp(family: Family, user: u32, port: u16) -> Verdict {
     /// ID, flags, one question: HTTPS record of `xes2ray.invalid`.
     const QUESTION: &[u8] =
         b"\x58\x32\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07xes2ray\x07invalid\x00\x00\x41\x00\x01";
@@ -44,7 +47,7 @@ pub fn udp(family: Family, user: u32) -> Verdict {
         let any: IpAddr =
             if family == Family::V4 { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
         let socket = as_user(user, || UdpSocket::bind((any, 0)))?;
-        socket.connect((address(family), 53))?;
+        socket.connect((address(family), port))?;
         socket.send(QUESTION)?;
         sys::read_until(&socket, &mut [0; 512], Instant::now() + LIMIT).map(drop)
     };

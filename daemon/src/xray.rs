@@ -1,5 +1,6 @@
 //! The Xray process and its control sockets.
 
+use std::collections::BTreeMap;
 use std::fs::{self, Permissions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -19,7 +20,8 @@ use serde_json::{Value, json};
 use crate::bpf::{self, Question};
 use crate::firewall::FROM_PROXY;
 use crate::process::{self, GROUP, Process, Program, Rights, free_port, listeners};
-use crate::{diag, sys};
+use crate::route::Family;
+use crate::{diag, probe, sys};
 
 /// User of the Xray process. Android keeps no firewall rules for it because it is below 10000, and
 /// does not count it as part of an app.
@@ -121,6 +123,7 @@ impl Xray {
             Inlet::Ports(taken) => {
                 port = taken.map_or_else(|| free_port(ipv6), Ok)?;
                 prepare_ports(&mut complete, port, ipv6);
+                prepare_test(&mut complete);
                 // Those that come later join the group of the first one.
                 if listeners("tcp", port) == 0 {
                     lead_to_newest(&mut complete, &mut command);
@@ -132,10 +135,12 @@ impl Xray {
             }
         }
 
+        // Sockets for every address may be in the list for IPv6, although they also take IPv4.
+        let waiting = |(protocol, port)| listeners(protocol, port) + listeners(&format!("{protocol}6"), port);
         let entrances: Vec<_> =
-            entrances(&complete, port).into_iter().map(|(table, port)| (table, port, listeners(table, port))).collect();
+            entrances(&complete, port).into_iter().map(|(at, sockets)| (at, waiting(at) + sockets)).collect();
         let ready = || {
-            entrances.iter().all(|&(table, port, before)| listeners(table, port) > before)
+            entrances.iter().all(|&(at, sockets)| waiting(at) >= sockets)
                 // Nothing shows that it reads from a device, but its inbounds start right after one another.
                 && UnixStream::connect(directory.join(METRICS)).is_ok()
         };
@@ -299,6 +304,14 @@ fn prepare_ports(config: &mut Value, port: u16, ipv6: bool) {
     }
 }
 
+/// Has Xray also answer the test for UDP at a port that is not the one of DNS.
+fn prepare_test(config: &mut Value) {
+    let addresses = Family::BOTH.map(|family| probe::address(family).to_string());
+    if let Some(rules) = config["routing"]["rules"].as_array_mut() {
+        rules.insert(0, json!({ "network": "udp", "ip": addresses, "port": probe::PORT, "outboundTag": "dns" }));
+    }
+}
+
 /// Has Xray ask `resolvers`, one after the other, instead of Android. For apps Android may only know a
 /// private DNS provider, which cannot help to find the server that leads to it.
 fn prepare_names(config: &mut Value, resolvers: &[SocketAddr]) {
@@ -396,19 +409,20 @@ fn lead_to_newest(config: &mut Value, command: &mut Command) {
     sys::pass_on(command, second);
 }
 
-/// The ports at which Xray takes connections, and the kernel's lists in which they show up.
-fn entrances(config: &Value, port: u16) -> Vec<(&'static str, u16)> {
+/// The protocols and ports at which Xray takes connections, and how many sockets it has there.
+fn entrances(config: &Value, port: u16) -> BTreeMap<(&'static str, u16), usize> {
     let of = |inbound: &Value| match tag(inbound) {
         TPROXY4 if inbound["settings"]["allowedNetwork"] == "udp" => vec![("udp", port)],
-        TPROXY4 => vec![("tcp", port), ("udp", port)],
-        REDIRECT4 => vec![("tcp", port)],
-        TPROXY6 => vec![("tcp6", port), ("udp6", port)],
-        DNS4 => vec![("udp", dns_port(port))],
-        DNS6 => vec![("udp6", dns_port(port))],
-        SOCKS => vec![("tcp", port)],
+        TPROXY4 | TPROXY6 => vec![("tcp", port), ("udp", port)],
+        REDIRECT4 | SOCKS => vec![("tcp", port)],
+        DNS4 | DNS6 => vec![("udp", dns_port(port))],
         _ => vec![],
     };
-    config["inbounds"].as_array().into_iter().flatten().flat_map(of).collect()
+    let mut entrances = BTreeMap::new();
+    for entrance in config["inbounds"].as_array().into_iter().flatten().flat_map(of) {
+        *entrances.entry(entrance).or_default() += 1;
+    }
+    entrances
 }
 
 fn outbounds(config: &Value) -> impl Iterator<Item = &Value> {
@@ -496,7 +510,7 @@ mod tests {
         assert_eq!(config["inbounds"][3], json!({ "tag": "metrics" }));
         assert_eq!(
             entrances(&config, 12345),
-            [("tcp", 12345), ("udp", 12345), ("udp", 12346), ("tcp6", 12345), ("udp6", 12345)]
+            BTreeMap::from([(("tcp", 12345), 2), (("udp", 12345), 2), (("udp", 12346), 1)])
         );
         let stream = &config["outbounds"][0]["streamSettings"];
         assert_eq!(stream["sockopt"]["mark"], FROM_PROXY);

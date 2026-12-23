@@ -577,7 +577,15 @@ fn hotspot(daemon: &mut Daemon) -> Vec<Check> {
         arrives("the laptop asks someone else", inside("laptop", || SYSTEM.resolves(HOST)), PROXY_DNS),
         expect("Android's shortcut is held", shortcuts() == possible),
         all_go(BROWSER, A),
+        no_port("our ports look closed to it", || inside("laptop", || SYSTEM.finds_port("192.168.43.1"))),
+        no_port("and to apps", || BROWSER.finds_port("192.168.43.1")),
     ]);
+    if has_ipv6() {
+        checks.extend([
+            no_port("also over IPv6", || inside("laptop", || SYSTEM.finds_port("2001:db8:43::1"))),
+            no_port("and to apps", || BROWSER.finds_port("2001:db8:43::1")),
+        ]);
+    }
 
     let result = daemon.start(shared(CAREFUL));
     checks.extend([
@@ -746,6 +754,10 @@ fn another_network(daemon: &mut Daemon) -> Vec<Check> {
             arrives("push messages", BROWSER.asks(HOST, 5228, Type::STREAM), DIRECT),
         ]);
     } else {
+        // Xray leaves these to the DNS server that was asked. bpf2socks takes turns with a few connections.
+        let netd = App { mark: EXPLICIT | PROTECTED | WIFI, ..App::of(0) };
+        checks
+            .extend((0..8).map(|_| arrives("something nearby", netd.looks_up("nas.lan", ADDRESS, "10.1.0.1"), DIRECT)));
         checks.extend([
             goes("an app that insists on mobile data", App { mark: EXPLICIT | MOBILE, ..BROWSER }, HOST, DIRECT),
             goes("an app that insists on Wi-Fi", on_wifi, HOST, A),

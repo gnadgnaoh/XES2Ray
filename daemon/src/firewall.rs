@@ -537,17 +537,19 @@ fn filter(family: Family, policy: &Policy, network: &Network) -> Table {
             table.enter("INPUT", format_args!("! -i lo {others}"));
         }
     }
-    if policy.redirects(family)
-        && let Some(port) = policy.port(family)
-    {
-        // For clients of the hotspot Xray listens at every address.
+    if let Entrance::Redirect { port, .. } = policy.entrance {
+        // For clients of the hotspot Xray listens at every address, also at those of IPv6.
         let ours = format!("-p tcp --dport {port}");
         table.enter("OUTPUT", format_args!("-o lo {ours} -j XES_REJECT"));
-        table.enter("INPUT", format_args!("! -i lo {ours} -m conntrack ! --ctstate DNAT -j XES_REJECT"));
-        // Only the first packet of a connection can get a new destination. What was on its way before that
-        // would go nowhere, so apps have to start over.
-        let late = format!("-p tcp -m mark --mark {TO_PROXY:#x}/{TO_PROXY:#x} -m conntrack ! --ctstate DNAT");
-        table.enter("INPUT", format_args!("{late} -j XES_REJECT"));
+        let marked = format!("--mark {TO_PROXY:#x}/{TO_PROXY:#x}");
+        if policy.redirects(family) {
+            table.enter("INPUT", format_args!("! -i lo {ours} -m conntrack ! --ctstate DNAT -j XES_REJECT"));
+            // Only the first packet of a connection can get a new destination. What was on its way before
+            // that would go nowhere, so apps have to start over.
+            table.enter("INPUT", format_args!("-p tcp -m mark {marked} -m conntrack ! --ctstate DNAT -j XES_REJECT"));
+        } else {
+            table.enter("INPUT", format_args!("! -i lo {ours} -m mark ! {marked} -j XES_REJECT"));
+        }
     }
     if family == Family::V4 {
         // Later packets of a connection may have no owner any more.

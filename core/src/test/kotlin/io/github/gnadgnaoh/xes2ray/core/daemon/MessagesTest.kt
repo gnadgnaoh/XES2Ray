@@ -29,14 +29,14 @@ class MessagesTest {
     fun `everything the daemon says is understood`() {
         val messages = hearing(
             """{"event":"status","data":null}""",
-            """{"event":"status","data":{"state":"on","plan":"f00d","name":"Hà Nội","since":1234,"interface":"wlan0","kind":"wifi","tethered":["ap0"],"problem":null,"withoutIpv6":null}}""",
+            """{"event":"status","data":{"state":"on","plan":"f00d","name":"Hà Nội","since":1234,"interface":"wlan0","kind":"wifi","wifi":"Nhà","tethered":["ap0"],"problem":null,"withoutIpv6":null}}""",
             """{"event":"log","data":"a\nb\n"}""",
             """{"id":1,"result":null}""",
             """{"id":2,"error":"no such app"}""",
             """{"event":"failure","data":"no kernel"}""",
         )
         assertEquals(Status(), (messages.next() as Message.NewStatus).status)
-        val status = Status(Status.State.On, "f00d", "Hà Nội", 1234, "wlan0", Status.Kind.Wifi, listOf("ap0"))
+        val status = Status(Status.State.On, "f00d", "Hà Nội", 1234, "wlan0", Status.Kind.Wifi, "Nhà", listOf("ap0"))
         assertEquals(status, (messages.next() as Message.NewStatus).status)
         assertEquals("a\nb\n", (messages.next() as Message.NewLog).lines)
         assertEquals(JsonNull, (messages.next() as Message.Answer).result)

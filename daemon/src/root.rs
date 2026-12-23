@@ -275,13 +275,17 @@ impl Root {
         let user = if policy.only_users { policy.users.first().map(|users| users.0) } else { Some(9999) };
         let Some(user) = user.filter(|_| policy.entrance != Entrance::Closed) else { return Ok(()) };
         let mut works = true;
-        let test = |name: &str, test: fn(Family, u32) -> Verdict, family| {
-            let verdict = test(family, user);
+        // Bpf2socks asks all DNS servers through a few connections, and in each of them Xray sends what it
+        // cannot answer itself to the server that was the first. That must not be the one of the test.
+        let udp_port = if policy.uses_bridge() { probe::PORT } else { 53 };
+        let test = |(name, test, port): (&str, probe::Test, u16), family| {
+            let verdict = test(family, user, port);
             debug!("{name} over {family:?} as user {user}: {verdict:?}");
             verdict
         };
-        for (name, probe) in [("TCP", probe::tcp as fn(Family, u32) -> Verdict), ("UDP", probe::udp)] {
-            match test(name, probe, Family::V4) {
+        for probe in [("TCP", probe::tcp as _, probe::PORT), ("UDP", probe::udp as _, udp_port)] {
+            let (name, ..) = probe;
+            match test(probe, Family::V4) {
                 Verdict::Works => {}
                 Verdict::Broken(why) => {
                     // The next one may have more luck. Some kernels forget the programs of the first.
@@ -292,7 +296,7 @@ impl Root {
             }
             if policy.ipv6
                 && self.kernel.without_ipv6.is_none()
-                && let Verdict::Broken(why) = test(name, probe, Family::V6)
+                && let Verdict::Broken(why) = test(probe, Family::V6)
             {
                 warn!("IPv6 cannot use the proxy: {why}");
                 self.kernel.without_ipv6 = Some(format!("{name}: {why}"));
