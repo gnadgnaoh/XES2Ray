@@ -230,8 +230,9 @@ class XrayConfig(
             add(rule(PROXY, "network" to "tcp,udp"))
         }
         return json(
-            // Rules with addresses need them for connections known by name. The answer is in the DNS cache.
-            "domainStrategy" to if (settings.rules.any { it.enabled && it.ips.isNotEmpty() }) "IPIfNonMatch" else "AsIs",
+            // Rules with addresses need them for connections known by name. The answer is in the DNS cache. With
+            // IPIfNonMatch Xray would only look for them if no rule matched, but the last one always does.
+            "domainStrategy" to if (settings.rules.any { it.enabled && it.ips.isNotEmpty() }) "IPOnDemand" else "AsIs",
             "balancers" to listOf(json("tag" to PROXY, "selector" to listOf(SERVER))),
             "rules" to rules,
         )
