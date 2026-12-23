@@ -424,8 +424,9 @@ fn private_dns(daemon: &mut Daemon) -> Vec<Check> {
     ]);
     netd::use_provider(None);
     let _ = daemon.process.wait();
-    netd::doubts();
     *daemon = Daemon::connect();
+    stop(daemon);
+    netd::doubts();
     checks.extend([
         expect("back again", daemon.start(plan(A)).is_ok()),
         all_go(BROWSER, A),
@@ -491,10 +492,11 @@ fn soon() {
 /// host the address of the phone, and Xray waits for it in vain.
 fn apps_close_connections(daemon: &mut Daemon) -> Vec<Check> {
     let all_end = |name| {
-        // Behind a device nobody says goodbye to a connection that was closing when Xray was replaced.
-        // The kernel forgets it after a minute.
-        let left =
-            || closing().into_iter().filter(|line| !(has_device() && line.ends_with(" 05 0"))).collect::<Vec<_>>();
+        // Behind a device nobody says goodbye to a connection that was closing when Xray was replaced,
+        // and with an older kernel neither after a crash. The kernel forgets it after a minute or two.
+        let is_forgotten =
+            |line: &String| has_device() && line.ends_with(" 05 0") || !is_since(4, 5) && line.ends_with(" 09 0");
+        let left = || closing().into_iter().filter(|line| !is_forgotten(line)).collect::<Vec<_>>();
         let end = eventually(|| left().is_empty());
         expect(format!("{name}: {:?}", left()), end)
     };
