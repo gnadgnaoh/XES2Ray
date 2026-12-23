@@ -1,12 +1,12 @@
 {
   "a": {
-    "id": "88e981c294544e12",
+    "id": "91431ab8209964f3",
     "name": "a",
     "config": {
       "log": {
-        "access": "none",
-        "loglevel": "warning",
-        "dnsLog": false
+        "access": "",
+        "loglevel": "debug",
+        "dnsLog": true
       },
       "api": {
         "tag": "api",
@@ -305,13 +305,13 @@
     "autostart": false
   },
   "b": {
-    "id": "4ad76eca68678c3d",
+    "id": "16fe3499d5ec392f",
     "name": "b",
     "config": {
       "log": {
-        "access": "none",
-        "loglevel": "warning",
-        "dnsLog": false
+        "access": "",
+        "loglevel": "debug",
+        "dnsLog": true
       },
       "api": {
         "tag": "api",
@@ -610,13 +610,13 @@
     "autostart": false
   },
   "named": {
-    "id": "65ddd7dd4658958e",
+    "id": "709a681aec209e0f",
     "name": "named",
     "config": {
       "log": {
-        "access": "none",
-        "loglevel": "warning",
-        "dnsLog": false
+        "access": "",
+        "loglevel": "debug",
+        "dnsLog": true
       },
       "api": {
         "tag": "api",
@@ -920,13 +920,13 @@
     "autostart": false
   },
   "careful": {
-    "id": "25cbdf83e09212da",
+    "id": "aeee72174a123b16",
     "name": "a",
     "config": {
       "log": {
-        "access": "none",
-        "loglevel": "warning",
-        "dnsLog": false
+        "access": "",
+        "loglevel": "debug",
+        "dnsLog": true
       },
       "api": {
         "tag": "api",

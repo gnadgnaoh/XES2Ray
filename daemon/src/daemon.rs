@@ -12,6 +12,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use log::{debug, error, info, warn};
 
 use crate::android::{self, PackageWatch};
 use crate::engine::{self, Engine, Way};
@@ -39,21 +40,28 @@ pub fn guard() -> Result<()> {
     const SHORT: Duration = Duration::from_secs(10);
 
     android::leave_app();
+    let mut last = None;
     loop {
         let started = Instant::now();
-        let mut worker = Command::new("/proc/self/exe").arg("work").stdin(Stdio::null()).spawn()?;
+        let mut worker = Command::new("/proc/self/exe").arg("work").args(&last).stdin(Stdio::null()).spawn()?;
         // Whoever started us listens to the worker's first words until all copies are closed.
         let _ = silence();
-        if worker.wait()?.code().is_some() {
+        let end = worker.wait()?;
+        if end.code().is_some() {
             return Ok(());
         }
+        last = Some(end.to_string());
         std::thread::sleep(SHORT.saturating_sub(started.elapsed()));
     }
 }
 
-/// The worker that has root, and works for the whole phone.
-pub fn work() -> Result<()> {
+/// The worker that has root, and works for the whole phone. If there was one before that has crashed,
+/// `last` tells how.
+pub fn work(last: Option<String>) -> Result<()> {
     android::end_with_parent()?;
+    if let Some(end) = last {
+        error!("the last daemon has crashed: {end}");
+    }
     fs::DirBuilder::new().recursive(true).mode(0o700).create(state::DIRECTORY)?;
     env::set_current_dir(state::DIRECTORY)?;
     let lock = lock()?;
@@ -74,6 +82,7 @@ pub fn work() -> Result<()> {
                 engine.hear_network();
             }
             PACKAGES => {
+                debug!("apps were installed or removed");
                 packages.follow();
                 if !engine.hear_packages() {
                     engine.vanish()?;
@@ -116,6 +125,7 @@ fn serve(
 ) -> Result<()> {
     let signals = sys::signal_fd(&[libc::SIGTERM, libc::SIGINT, libc::SIGHUP])?;
     poll.add(&signals, SIGNALS)?;
+    info!("xes2rayd {} starts. {}", env!("CARGO_PKG_VERSION"), android::describe());
     let mut engine = Engine::new(poll.clone(), &programs()?, way, state)?;
     let mut server = Server::new(poll.clone(), Path::new("ctl.sock"))?;
     match owner {
@@ -132,13 +142,16 @@ fn serve(
         if !idle {
             busy = Instant::now();
         } else if busy.elapsed() > IDLE {
+            info!("there is nothing left to do");
             return Ok(());
         }
         let leave = idle.then(|| busy + IDLE);
         for number in poll.wait(engine.deadline().into_iter().chain(leave).min())? {
             match number {
                 SIGNALS => {
-                    if !sys::signals(&signals).is_empty() {
+                    let signals = sys::signals(&signals);
+                    if !signals.is_empty() {
+                        info!("the daemon has to end, because of the signals {signals:?}");
                         engine.leave();
                         return Ok(());
                     }
@@ -146,7 +159,7 @@ fn serve(
                 engine::XRAY => engine.hear_xray(),
                 server::DOOR => {
                     if let Err(e) = server.accept() {
-                        engine.log.say("Warning", format!("cannot take a client: {e}"));
+                        warn!("cannot take a client: {e}");
                     }
                 }
                 client if client > server::DOOR => server.hear(client, &mut engine),
@@ -161,6 +174,7 @@ fn serve(
         engine.work();
         server.tell(&mut engine);
         if server.is_abandoned() {
+            info!("the app has gone");
             engine.leave();
             return Ok(());
         }

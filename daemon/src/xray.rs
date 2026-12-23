@@ -13,6 +13,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use log::{debug, info};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -87,14 +88,13 @@ pub struct Xray {
 impl Xray {
     /// Starts Xray and waits until it takes connections. If there is another one at the same port, all
     /// new ones go to this one from then on. It asks `resolvers` where the config wants it to ask
-    /// Android, unless there are none. `log` gets what it prints.
+    /// Android, unless there are none.
     pub fn start(
         program: &Program,
         config: &Value,
         directory: PathBuf,
         inlet: Inlet,
         resolvers: Vec<SocketAddr>,
-        log: &mut dyn FnMut(&[u8]),
     ) -> Result<Self> {
         let user = match inlet {
             // Without ambient capabilities only root can use transparent sockets.
@@ -134,9 +134,12 @@ impl Xray {
         };
         let rights = Rights { user, capabilities: &CAPABILITIES, last_signal: libc::SIGKILL };
         let mut process = Process::start(program, command, &serde_json::to_vec(&complete)?, rights)?;
-        process.wait_until(ready, log)?;
+        process.wait_until(ready)?;
 
         let server = tags(&complete);
+        info!(
+            "Xray takes connections at port {port}, with IPv6: {ipv6}. It asks {resolvers:?} for names, and uses {server:?}"
+        );
         Ok(Self { process, user, directory, port, ipv6, config: config.clone(), resolvers, server, changes: 0 })
     }
 
@@ -167,6 +170,7 @@ impl Xray {
         let outbounds: Vec<_> =
             outbounds(&complete).filter(|outbound| new.iter().any(|name| tag(outbound) == name)).collect();
 
+        info!("Xray gets another server: {new:?} instead of {:?}", self.server);
         self.api(program, "ado", &[], &serde_json::to_vec(&json!({ "outbounds": outbounds }))?)?;
         self.api(program, "bo", &["-b", BALANCER, &first], &[])?;
         self.config = config.clone();
@@ -175,6 +179,7 @@ impl Xray {
 
     /// Closes everything that still goes through an old server.
     pub fn forget(&self, program: &Program, old: &[String]) -> Result<()> {
+        debug!("connections through {old:?} end");
         let tags: Vec<_> = old.iter().map(String::as_str).collect();
         self.api(program, "rmo", &tags, &[])
     }

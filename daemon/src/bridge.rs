@@ -12,6 +12,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use log::debug;
 use serde_json::{Value, json};
 
 use crate::network::{self, Network, Range};
@@ -73,17 +74,19 @@ impl AsRawFd for Bridge {
 }
 
 impl Bridge {
-    /// Starts bpf2socks and waits until it takes connections. `log` gets what it prints.
-    pub fn start(program: &Program, task: Task, log: &mut dyn FnMut(&[u8])) -> Result<Self> {
+    /// Starts bpf2socks and waits until it takes connections.
+    pub fn start(program: &Program, task: Task) -> Result<Self> {
         clean_up(program)?;
         let ipv6 = process::has_ipv6();
         let port = free_port(ipv6)?;
-        fs::write(config_file(), config(&task, port)?.to_string())?;
+        let config = config(&task, port)?.to_string();
+        debug!("bpf2socks gets {config}");
+        fs::write(config_file(), config)?;
 
         let rights = Rights { user: Some(0), capabilities: &CAPABILITIES, last_signal: libc::SIGTERM };
         let mut process = Process::start(program, command(program, "--start"), &[], rights)?;
         let tables: &[&str] = if ipv6 { &["tcp", "udp", "tcp6", "udp6"] } else { &["tcp", "udp"] };
-        if let Err(e) = process.wait_until(|| tables.iter().all(|table| listeners(table, port) > 0), log) {
+        if let Err(e) = process.wait_until(|| tables.iter().all(|table| listeners(table, port) > 0)) {
             bail!("{}", missing(program).unwrap_or_else(|| format!("bpf2socks does not start: {e:#}")));
         }
         Ok(Self { process, task, port, neighbours: Vec::new() })
@@ -94,6 +97,7 @@ impl Bridge {
         if self.neighbours == network.connected {
             return Ok(());
         }
+        debug!("bpf2socks leaves out {:?} instead of {:?}", network.connected, self.neighbours);
         let table = |range: &Range| {
             let name = if range.address.is_ipv4() { "local_addr_v4" } else { "local_addr_v6" };
             bpf::open(&Path::new(PINS).join(name))
@@ -139,6 +143,7 @@ pub fn clean_up(program: &Program) -> Result<()> {
 fn missing(program: &Program) -> Option<String> {
     let mut command = command(program, "--probe");
     let answer = command.output().ok()?.stdout;
+    debug!("bpf2socks says about the kernel: {}", String::from_utf8_lossy(&answer));
     let answer: Value = serde_json::from_slice(&answer).ok()?;
     let reason = answer["message"].as_str()?;
     (answer["supported"] == false).then(|| format!("this kernel cannot run bpf2socks: {reason}"))

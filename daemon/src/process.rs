@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 use std::{env, io};
 
 use anyhow::{Context, Result, bail};
+use log::{debug, info};
 
-use crate::log::Log;
+use crate::journal;
 use crate::sys::{self, check};
 use crate::xray::dns_port;
 
@@ -87,6 +88,13 @@ impl Process {
         command.stdin(Stdio::piped()).stdout(writer.try_clone()?).stderr(writer);
         unsafe { command.pre_exec(move || confine(rights, memory, parent)) };
         let mut child = command.spawn().with_context(|| format!("cannot run {}", program.name))?;
+        info!(
+            "{} is process {}, as user {:?} with rights {:?}",
+            program.name,
+            child.id(),
+            rights.user,
+            rights.capabilities
+        );
         // If it ends without reading everything, what it prints tells why.
         let _ = child.stdin.take().unwrap().write_all(input);
         // The command holds the other end of the pipe, and would keep us from noticing that the
@@ -94,16 +102,17 @@ impl Process {
         Ok(Self { name: program.name, child, output, started: Instant::now() })
     }
 
-    /// Waits until `ready` is true. `log` gets what the process prints in the meantime.
-    pub fn wait_until(&mut self, ready: impl Fn() -> bool, log: &mut dyn FnMut(&[u8])) -> Result<()> {
+    /// Waits until `ready` is true.
+    pub fn wait_until(&mut self, ready: impl Fn() -> bool) -> Result<()> {
         const LIMIT: Duration = Duration::from_secs(20);
         let mut printed = Vec::new();
         loop {
             let ready = ready();
             let before = printed.len();
             let alive = self.read_output(&mut printed);
-            log(&printed[before..]);
+            journal::add(&printed[before..]);
             if ready && alive {
+                info!("{} is ready after {:?}", self.name, self.started.elapsed());
                 return Ok(());
             }
             if !alive || self.started.elapsed() > LIMIT {
@@ -128,6 +137,7 @@ impl Process {
         let asked = Instant::now();
         // The number of a process that has ended may belong to another one by now.
         if matches!(self.child.try_wait(), Ok(None)) {
+            debug!("process {} of {} has to end", self.child.id(), self.name);
             unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
         }
         loop {
@@ -136,7 +146,10 @@ impl Process {
                     let _ = self.child.kill();
                 }
                 Ok(None) => {}
-                Ok(Some(status)) => return format!("{} ended with {status}", self.name),
+                Ok(Some(status)) => {
+                    debug!("process {} of {} has ended with {status}", self.child.id(), self.name);
+                    return format!("{} ended with {status}", self.name);
+                }
                 Err(e) => return format!("{} is lost: {e}", self.name),
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -144,11 +157,11 @@ impl Process {
     }
 }
 
-/// Passes on what `process` has printed. Once it is gone this returns how it ended.
-pub fn hear(process: &mut Process, log: &mut Log) -> Option<String> {
+/// Writes down what `process` has printed. Once it is gone this returns how it ended.
+pub fn hear(process: &mut Process) -> Option<String> {
     let mut printed = Vec::new();
     let alive = process.read_output(&mut printed);
-    log.add(&printed);
+    journal::add(&printed);
     (!alive).then(|| process.stop())
 }
 

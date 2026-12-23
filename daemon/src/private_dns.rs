@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 
 use socket2::{Domain, Socket, Type};
 
+use log::{debug, info, warn};
+
 use crate::firewall::PROTECTED;
 use crate::names::{Kind, Source, ask, found};
 use crate::{android, sys};
@@ -132,12 +134,14 @@ impl AsRawFd for Watch {
 
 /// The proxy has gone before the provider has answered. Has Android start over without waiting for it.
 pub fn start_over() {
+    info!("Android starts over with private DNS, now without the proxy");
     let script = format!("{TOOLS}([ \"$(mode)\" = {STRICT} ] || exit\n{START_OVER}) < /dev/null > /dev/null 2>&1 &");
     let _ = sys::run(Command::new("sh").args(["-c", &script]), &[], Duration::from_secs(2));
 }
 
 fn run(script: &str) {
-    let _ = Command::new("sh").args(["-c", &format!("{TOOLS}{script}")]).status();
+    let result = Command::new("sh").args(["-c", &format!("{TOOLS}{script}")]).output();
+    debug!("{script}: {result:?}");
 }
 
 fn watch(news: &Receiver<News>, mut engine: UnixStream) {
@@ -146,6 +150,7 @@ fn watch(news: &Receiver<News>, mut engine: UnixStream) {
     let mut next = Instant::now();
     loop {
         let (apps, network) = who_finds_names();
+        info!("apps find names: {apps}, and without private DNS: {network}");
         if apps {
             run(RECHECK);
             if comes_back() {
@@ -157,14 +162,17 @@ fn watch(news: &Receiver<News>, mut engine: UnixStream) {
         if network && android::has_private_dns() {
             let provider = provider();
             if Instant::now() >= next && provider.as_deref().is_none_or(answers_us) {
+                info!("private DNS starts over, with the provider {provider:?}");
                 run(START_OVER);
                 if apps_find_names() {
+                    info!("apps find names now");
                     return;
                 }
                 next = Instant::now() + rest;
                 rest = LONGEST.min(rest * 2);
             }
             if let Some(provider) = provider {
+                warn!("the provider {provider} does not answer");
                 let _ = writeln!(engine, "{provider}");
             }
         }

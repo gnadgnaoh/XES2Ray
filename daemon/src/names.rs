@@ -15,6 +15,8 @@ use std::os::unix::net::UnixStream;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use log::{debug, warn};
+
 use crate::android;
 use crate::sys::{self, Poll};
 use crate::xray::HIDDEN_ADDRESS;
@@ -244,7 +246,12 @@ impl Desk {
 
     /// Android has not answered in time.
     fn go_on_without(&mut self, number: u64) {
-        let Some(mut waiting) = self.waiting.remove(&number).filter(|waiting| !waiting.late) else { return };
+        let Some(mut waiting) = self.waiting.remove(&number) else { return };
+        let (name, kind) = (&waiting.question.name, waiting.kind);
+        if waiting.late {
+            return warn!("Android has not found {name} ({kind:?}) after {:?}", waiting.since.elapsed());
+        }
+        debug!("Android needs time for {name} ({kind:?}). Known is {:?}", self.memory.recall(name, kind));
         waiting.late = true;
         if let Some(known) = self.memory.recall(&waiting.question.name, waiting.kind)
             && let Some(from) = waiting.from.take()
@@ -262,7 +269,8 @@ impl Desk {
             None if goes_on => return,
             None => Answer::Nothing,
         };
-        let Some(Waiting { question, kind, from, .. }) = self.waiting.remove(&number) else { return };
+        let Some(Waiting { question, kind, from, since, .. }) = self.waiting.remove(&number) else { return };
+        debug!("Android says about {} ({kind:?}) after {:?}: {answer:?}", question.name, since.elapsed());
         match &answer {
             Answer::Addresses(found) if !found.is_empty() => self.memory.keep(&question.name, kind, found),
             // Some versions of Android do not tell whether anybody has answered.

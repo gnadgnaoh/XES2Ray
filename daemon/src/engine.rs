@@ -6,11 +6,12 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use log::{debug, error, info, warn};
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::android;
-use crate::log::Log;
+use crate::journal;
 use crate::network::{Kind, Network};
 use crate::plan::Plan;
 use crate::process::{Program, hear};
@@ -92,7 +93,6 @@ pub struct Engine {
     poll: Rc<Poll>,
     program: Program,
     way: Way,
-    pub log: Log,
     state: State,
     since: Option<u64>,
     network: Network,
@@ -115,11 +115,13 @@ pub struct Engine {
 impl Engine {
     /// `programs` is the directory with Xray.
     pub fn new(poll: Rc<Poll>, programs: &Path, way: Way, state: State) -> Result<Self> {
+        if let Some(plan) = &state.plan {
+            journal::limit(plan.log_level());
+        }
         Ok(Self {
             poll,
             program: Program::open(programs, "xray")?,
             way,
-            log: Log::default(),
             state,
             since: None,
             network: Network::default(),
@@ -138,6 +140,7 @@ impl Engine {
     /// Goes on where an earlier daemon stopped.
     pub fn resume(&mut self) {
         let dirty = if let Way::Root(root) = &mut self.way { root.is_dirty() } else { false };
+        info!("before, the proxy was on: {}, and something is left of it: {dirty}", self.state.on);
         if self.state.resumes() {
             let plan = self.state.plan.clone().unwrap();
             if let Err(e) = self.enter(plan) {
@@ -156,7 +159,8 @@ impl Engine {
     /// Switches the proxy on or changes how it works. If that fails, it goes on with the last plan.
     pub fn start(&mut self, plan: Plan) -> Result<()> {
         let old = self.state.plan.clone().filter(|_| self.state.on);
-        self.enter(plan).inspect_err(|_| {
+        self.enter(plan).inspect_err(|e| {
+            error!("this plan does not work: {e:#}");
             if old.is_none_or(|old| self.enter(old).is_err()) {
                 self.stop();
             }
@@ -164,6 +168,8 @@ impl Engine {
     }
 
     fn enter(&mut self, plan: Plan) -> Result<()> {
+        journal::limit(plan.log_level());
+        info!("{plan:?}");
         if let Way::Root(root) = &mut self.way
             && self.xray.is_none()
         {
@@ -178,7 +184,7 @@ impl Engine {
         self.problem = None;
         self.since.get_or_insert_with(uptime);
         if let Way::Root(root) = &mut self.way {
-            root.prepare(&plan, &mut self.state, &mut self.log);
+            root.prepare(&plan, &mut self.state);
         }
         self.state.plan = Some(plan);
         self.state.on = true;
@@ -194,6 +200,7 @@ impl Engine {
     }
 
     pub fn stop(&mut self) {
+        info!("the proxy is switched off");
         self.state.on = false;
         self.clear();
         self.save();
@@ -203,6 +210,7 @@ impl Engine {
     pub fn leave(&mut self) {
         let strict = self.state.on && self.state.plan.as_ref().is_some_and(|plan| plan.strict);
         if strict && matches!(self.way, Way::Root(_)) {
+            info!("the rules stay, so apps have no network without the proxy");
             self.end_xray();
             let _ = self.follow();
         } else {
@@ -213,7 +221,7 @@ impl Engine {
 
     fn clear(&mut self) {
         match &mut self.way {
-            Way::Root(root) => root.clear(&mut self.state, &mut self.log),
+            Way::Root(root) => root.clear(&mut self.state),
             Way::Vpn(vpn) => vpn.close(),
         }
         self.end_xray();
@@ -227,7 +235,7 @@ impl Engine {
         if matches!(self.way, Way::Root(_))
             && let Err(e) = self.state.save()
         {
-            self.log.say("Warning", format!("{e:#}"));
+            warn!("{e:#}");
         }
     }
 
@@ -263,7 +271,7 @@ impl Engine {
                     self.replaced(Old::Server(old));
                     return Ok(());
                 }
-                Err(e) => self.log.say("Warning", format!("cannot change the server in place: {e:#}")),
+                Err(e) => warn!("cannot change the server in place: {e:#}"),
             }
         }
         let new = self.launch(config)?;
@@ -290,8 +298,7 @@ impl Engine {
             Way::Vpn(vpn) => (Inlet::Tunnel(vpn.device().context("there is no VPN")?), self.network.resolvers()),
         };
         let directory = PathBuf::from(if self.turn { "run-1" } else { "run-0" });
-        let mut log = |printed: &[u8]| self.log.add(printed);
-        let xray = Xray::start(&self.program, config, directory, inlet, resolvers, &mut log)?;
+        let xray = Xray::start(&self.program, config, directory, inlet, resolvers)?;
         self.poll.add(&xray.process, XRAY)?;
         self.turn = !self.turn;
         Ok(xray)
@@ -311,7 +318,7 @@ impl Engine {
                 if let Some(xray) = &self.xray
                     && let Err(e) = xray.forget(&self.program, &old)
                 {
-                    self.log.say("Warning", format!("the old server may still be in use: {e:#}"));
+                    warn!("the old server may still be in use: {e:#}");
                 }
             }
             None => {}
@@ -327,7 +334,7 @@ impl Engine {
     /// Xray has printed something, or it is gone.
     pub fn hear_xray(&mut self) {
         let Some(xray) = &mut self.xray else { return };
-        if let Some(end) = hear(&mut xray.process, &mut self.log) {
+        if let Some(end) = hear(&mut xray.process) {
             self.xray = None;
             self.fail(end);
         }
@@ -336,7 +343,7 @@ impl Engine {
     /// The same for bpf2socks.
     pub fn hear_bridge(&mut self) {
         if let Way::Root(root) = &mut self.way
-            && let Some(end) = root.hear(&mut self.log)
+            && let Some(end) = root.hear()
         {
             self.fail(end);
         }
@@ -350,11 +357,11 @@ impl Engine {
     }
 
     fn fail(&mut self, reason: String) {
-        self.log.say("Error", &reason);
         if self.fine.take().is_some_and(|since| since.elapsed() > STABLE) {
             self.failures = 0;
         }
         self.failures += 1;
+        error!("{reason} (failure {} in a row)", self.failures);
         // An app that has a VPN is there and sees the status.
         if self.failures == PATIENCE && matches!(self.way, Way::Root(_)) {
             android::tell_app(&reason);
@@ -364,10 +371,12 @@ impl Engine {
             return self.revive();
         }
         let longer = 2u32.saturating_pow(self.failures - PATIENCE);
-        self.retry = Some(Instant::now() + FIRST_BREAK.saturating_mul(longer).min(LONGEST_BREAK));
+        let pause = FIRST_BREAK.saturating_mul(longer).min(LONGEST_BREAK);
+        warn!("there is no proxy for {pause:?}");
+        self.retry = Some(Instant::now() + pause);
         // From now on apps go on without the proxy, or without a network if that is what the user wants.
         if let Err(e) = self.follow() {
-            self.log.say("Error", format!("{e:#}"));
+            error!("{e:#}");
         }
     }
 
@@ -375,6 +384,7 @@ impl Engine {
         self.retry = None;
         match self.restart() {
             Ok(()) => {
+                info!("the proxy works again");
                 self.problem = None;
                 self.fine = Some(Instant::now());
             }
@@ -396,7 +406,7 @@ impl Engine {
     fn lead(&mut self) -> Result<()> {
         let now = situation(&self.way, &self.state, &self.network, &self.xray, self.retry);
         match &mut self.way {
-            Way::Root(root) => root.lead(&now, &mut self.log),
+            Way::Root(root) => root.lead(&now),
             Way::Vpn(_) => self.follow(),
         }
     }
@@ -406,12 +416,13 @@ impl Engine {
         let now = situation(&self.way, &self.state, &self.network, &self.xray, self.retry);
         let wanted = now.plan.is_some_and(|plan| now.xray.is_some() || plan.strict);
         match &mut self.way {
-            Way::Root(root) => root.follow(&now, &mut self.log)?,
+            Way::Root(root) => root.follow(&now)?,
             Way::Vpn(_) if wanted => {}
             // Nobody can tell yet whether the one of an earlier daemon is still good for something.
             Way::Vpn(Vpn::Unknown) if self.network.kind.is_none() => {}
             // A VPN that leads nowhere would leave apps without a network.
             Way::Vpn(vpn) => {
+                info!("there is no VPN, as the proxy is not wanted here or does not work");
                 vpn.close();
                 self.end_xray();
             }
@@ -443,7 +454,7 @@ impl Engine {
             && let Err(e) = xray.close_connections(&left)
         {
             // Not every kernel can do that, but a new process does not have any.
-            self.log.say("Info", format!("Xray starts again, as its old connections cannot be closed: {e}"));
+            info!("Xray starts again, as its old connections cannot be closed: {e}");
             self.end_xray();
             return self.restart();
         }
@@ -460,6 +471,7 @@ impl Engine {
         // When Xray ends, apps notice at once, and what they send waits for the next one.
         let moved = old.id.is_some_and(|id| self.network.id != Some(id));
         if moved || self.xray.as_ref().is_some_and(|xray| xray.is_cut_off(&self.network.resolvers())) {
+            info!("Xray starts again for this network");
             self.end_xray();
         }
         if let Err(e) = self.restart() {
@@ -471,11 +483,12 @@ impl Engine {
     /// one again.
     fn move_to(&mut self, network: Network) -> Option<Network> {
         if network.interface.is_none() && self.network.interface.is_some() {
+            debug!("there is no network for the moment");
             return None;
         }
         let old = std::mem::replace(&mut self.network, network);
-        if old.interface != self.network.interface {
-            self.log.say("Info", format!("the network is now {}", self.network.interface.as_deref().unwrap_or("none")));
+        if old != self.network {
+            info!("{:?}", self.network);
         }
         Some(old)
     }

@@ -6,6 +6,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use log::debug;
 
 pub fn check(result: libc::c_int) -> io::Result<libc::c_int> {
     if result < 0 { Err(io::Error::last_os_error()) } else { Ok(result) }
@@ -200,6 +201,7 @@ pub fn set_nonblocking(fd: &impl AsRawFd) -> io::Result<()> {
 /// Runs a helper program to its end, feeding it `input`. It is killed if it takes longer than `limit`.
 pub fn run(command: &mut Command, input: &[u8], limit: Duration) -> Result<Output> {
     let name = command.get_program().to_string_lossy().into_owned();
+    let started = Instant::now();
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -208,9 +210,8 @@ pub fn run(command: &mut Command, input: &[u8], limit: Duration) -> Result<Outpu
         .with_context(|| format!("cannot run {name}"))?;
     // All input is small enough for the pipe, so none of this can block on a helper that hangs.
     let sent = std::io::Write::write_all(&mut child.stdin.take().unwrap(), input);
-    let end = Instant::now() + limit;
     while child.try_wait()?.is_none() {
-        if Instant::now() > end {
+        if started.elapsed() > limit {
             child.kill()?;
             child.wait()?;
             bail!("{name} did not finish");
@@ -218,6 +219,7 @@ pub fn run(command: &mut Command, input: &[u8], limit: Duration) -> Result<Outpu
         std::thread::sleep(Duration::from_millis(1));
     }
     let output = child.wait_with_output()?;
+    debug!("{command:?} took {:?}: {}", started.elapsed(), output.status);
     if output.status.success() {
         sent.with_context(|| format!("{name} did not read its input"))?;
         return Ok(output);

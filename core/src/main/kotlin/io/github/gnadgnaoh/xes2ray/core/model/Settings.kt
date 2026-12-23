@@ -110,5 +110,6 @@ data class Settings(
     val rules: List<Rule> = emptyList(),
     val whenDown: WhenDown = WhenDown.Direct,
     val autostart: Boolean = false,
-    val logLevel: LogLevel = LogLevel.Warning,
+    /** As long as this app is being tested it writes down everything. Later warnings will do. */
+    val logLevel: LogLevel = LogLevel.Debug,
 )

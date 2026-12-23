@@ -174,6 +174,13 @@ pub fn forget_names(network: u32) {
     let _ = sys::run(&mut command, &[], Duration::from_secs(2));
 }
 
+/// For the log: what we are on this phone.
+pub fn describe() -> String {
+    let read = |path: &str| fs::read_to_string(path).unwrap_or_default().trim().trim_end_matches('\0').to_owned();
+    let user = unsafe { libc::getuid() };
+    format!("Linux {}, user {user}, {}", read("/proc/sys/kernel/osrelease"), read("/proc/self/attr/current"))
+}
+
 /// Whether private DNS exists in this version of Android. It does if there is nobody to ask.
 pub fn has_private_dns() -> bool {
     const PIE: u32 = 28;

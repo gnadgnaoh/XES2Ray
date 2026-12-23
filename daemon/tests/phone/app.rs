@@ -22,11 +22,13 @@ pub struct App {
     pub mark: u32,
     /// Where its UDP packets come from, if that matters.
     pub port: u16,
+    /// How long it waits for a connection or an answer.
+    pub patience: Duration,
 }
 
 impl App {
     pub const fn of(uid: u32) -> Self {
-        Self { uid, mark: 0, port: 0 }
+        Self { uid, mark: 0, port: 0, patience: Duration::from_secs(3) }
     }
 
     /// Runs `action` as this app. The firewall goes by the user who made a socket, which is the one for
@@ -57,8 +59,8 @@ impl App {
                 let port = if self.port == 0 { fresh_port() } else { self.port };
                 socket.bind(&SocketAddr::new(any, port).into())?;
             }
-            socket.set_read_timeout(Some(Duration::from_secs(3)))?;
-            socket.connect_timeout(&to.into(), Duration::from_secs(3))?;
+            socket.set_read_timeout(Some(self.patience))?;
+            socket.connect_timeout(&to.into(), self.patience)?;
             Ok(socket)
         })
     }
@@ -106,7 +108,7 @@ impl App {
         let to = SocketAddr::new(host.parse().unwrap(), port);
         let ask = || -> io::Result<String> {
             let socket = UdpSocket::bind(("0.0.0.0", fresh_port()))?;
-            socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+            socket.set_read_timeout(Some(self.patience))?;
             socket.send_to(&QUESTION, to)?;
             let mut answer = [0; 8];
             let (_, from) = socket.recv_from(&mut answer)?;

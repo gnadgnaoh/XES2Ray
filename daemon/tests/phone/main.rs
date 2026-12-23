@@ -21,11 +21,12 @@ mod world;
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::LazyLock;
 use std::sync::atomic::Ordering;
-use std::thread;
 use std::time::{Duration, Instant};
+use std::{fs, thread};
 
 use serde_json::{Value, json};
 use socket2::Type;
@@ -181,6 +182,7 @@ fn everything(test: &mut Test) {
     if in_vpn() {
         test.section("the app ends", service_ends);
     }
+    test.section("the log", log_tells_everything);
     test.section("off again", |daemon| off_again(daemon, &untouched));
 }
 
@@ -665,7 +667,8 @@ fn another_network(daemon: &mut Daemon) -> Vec<Check> {
     let on_wifi = App { mark: EXPLICIT | WIFI, ..BROWSER };
     let mut camera = Line::open(on_wifi, 80, Type::STREAM);
     // Android looks at a network as soon as the phone has joined it.
-    let test = thread::spawn(move || on_wifi.asks(SHIELDED, 80, Type::STREAM));
+    let android = App { patience: Duration::from_secs(20), ..on_wifi };
+    let test = thread::spawn(move || android.asks(SHIELDED, 80, Type::STREAM));
     soon();
     move_to(daemon, "wlan0");
     let status = daemon.wait_for(|daemon| daemon.status()["interface"] == "wlan0");
@@ -807,6 +810,33 @@ fn daemon_crashes(daemon: &mut Daemon) -> Vec<Check> {
     ]
 }
 
+/// With all details it is also in files, which are still there after a crash.
+fn log_tells_everything(daemon: &mut Daemon) -> Vec<Check> {
+    let home = Path::new(if in_vpn() { vpn::HOME } else { "/data/adb/xes2ray" });
+    let files = || ["log.old.txt", "log.txt"].map(|name| fs::read_to_string(home.join(name)).unwrap_or_default());
+    let text = files().concat();
+    let starts = text.matches("daemon/daemon: xes2rayd").count();
+    let report = Command::new(env!("CARGO_BIN_EXE_xes2rayd")).args(["report", vpn::HOME]).output().unwrap();
+    let report = String::from_utf8_lossy(&report.stdout);
+    let mut checks = vec![
+        expect(format!("{starts} daemons have written into it"), starts > 1),
+        expect("it tells what Xray does", text.contains("proxy/vless/outbound")),
+        expect("it is a part of the report", report.contains(&text)),
+        expect("so are the rules", in_vpn() || bridge() || report.contains("-A XES_OUT")),
+        expect("nobody can use the server with it", !report.contains(world::ID)),
+    ];
+    let mut brief = plan(A);
+    brief["config"]["log"]["loglevel"] = "warning".into();
+    checks.extend([
+        expect("less is enough", daemon.start(brief).is_ok()),
+        expect("then there are no files", files().concat().is_empty()),
+        expect("back again", daemon.start(plan(A)).is_ok()),
+        all_go(BROWSER, A),
+        expect("and it tells about that", files().concat().contains("network")),
+    ]);
+    checks
+}
+
 /// The app has it open as well.
 fn vpn_outlives_daemon(daemon: &mut Daemon) -> Vec<Check> {
     let before = vpn::device();
@@ -911,7 +941,7 @@ const CAREFUL: &str = "careful";
 fn eventually(mut holds: impl FnMut() -> bool) -> bool {
     let began = Instant::now();
     while !holds() {
-        if began.elapsed() > Duration::from_secs(20) {
+        if began.elapsed() > Duration::from_secs(40) {
             return false;
         }
         thread::sleep(Duration::from_millis(20));

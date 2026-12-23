@@ -3,6 +3,8 @@
 use std::io;
 use std::net::IpAddr;
 
+use log::debug;
+
 use crate::netlink::{Message, Netlink, Request, u32_at};
 use crate::route::Family;
 
@@ -30,6 +32,7 @@ pub fn close(uid: u32, addresses: &[IpAddr]) -> io::Result<()> {
             if socket.uid != uid || !addresses.contains(&socket.source) {
                 continue;
             }
+            debug!("a connection of user {uid} from {} ends", socket.source);
             let mut body = request(family, u32::MAX);
             body[REQUEST_ID..].copy_from_slice(&socket.id);
             match netlink.change(Request::new(SOCK_DESTROY, 0, &body)) {

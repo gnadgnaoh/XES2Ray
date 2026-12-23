@@ -6,11 +6,11 @@ use std::path::Path;
 use std::rc::Rc;
 
 use anyhow::{Context, Result, bail};
+use log::{debug, error, warn};
 
 use crate::bridge::{self, Bridge, Task};
 use crate::firewall::{Entrance, Policy};
 use crate::kernel::{self, Kernel};
-use crate::log::Log;
 use crate::names::Names;
 use crate::network::Network;
 use crate::plan::{Mode, Plan};
@@ -109,7 +109,7 @@ impl Root {
     }
 
     /// Prepares the phone for `plan`. `state` remembers how things were before.
-    pub fn prepare(&mut self, plan: &Plan, state: &mut State, log: &mut Log) {
+    pub fn prepare(&mut self, plan: &Plan, state: &mut State) {
         match &mut self.watch {
             // With another server they may be there at once.
             Some(watch) => watch.hurry(),
@@ -118,7 +118,7 @@ impl Root {
         }
         self.count_apps(plan);
         kernel::tune(&mut state.settings);
-        set_hardware_offload(!plan.hotspot, state, log);
+        set_hardware_offload(!plan.hotspot, state);
     }
 
     /// Finds out which users the apps in `plan` are.
@@ -129,22 +129,23 @@ impl Root {
             apps.push(android::APP.to_owned());
         }
         self.users = android::users_of(&apps);
+        debug!("{} apps are the users {:?}", apps.len(), self.users);
     }
 
     /// Leads connections to Xray, and makes sure that they arrive.
-    pub fn lead(&mut self, now: &Situation, log: &mut Log) -> Result<()> {
-        self.follow(now, log)?;
-        self.test(now, log)
+    pub fn lead(&mut self, now: &Situation) -> Result<()> {
+        self.follow(now)?;
+        self.test(now)
     }
 
     /// Makes bpf2socks and the rules fit the situation.
-    pub fn follow(&mut self, now: &Situation, log: &mut Log) -> Result<()> {
+    pub fn follow(&mut self, now: &Situation) -> Result<()> {
         let task = self.task(now);
         let needed = task.is_some();
         if let Some(task) = task.filter(|task| self.bridge.as_ref().is_none_or(|bridge| bridge.task != *task)) {
             // There can only be one, and what slips through in between is refused.
             self.bridge = None;
-            let bridge = Bridge::start(&self.program, task, &mut |printed| log.add(printed))?;
+            let bridge = Bridge::start(&self.program, task)?;
             self.poll.add(&bridge, BRIDGE)?;
             self.bridge = Some(bridge);
         }
@@ -154,7 +155,7 @@ impl Root {
         let policy = self.policy(now);
         self.kernel.follow(policy.as_ref().map(|policy| (policy, now.network)))?;
         if !needed {
-            self.end_bridge(log);
+            self.end_bridge();
         }
         self.renew_names(if now.plan.is_some() && now.xray.is_some() { now.network.id } else { None })
     }
@@ -164,6 +165,7 @@ impl Root {
     fn renew_names(&mut self, asks: Option<u32>) -> Result<()> {
         let before = std::mem::replace(&mut self.asks, asks);
         let Some(network) = asks.or(before).filter(|_| before != asks) else { return Ok(()) };
+        debug!("Android's answers about names used the proxy on network {before:?}, and now do so on {asks:?}");
         android::forget_names(network);
         match (&mut self.watch, asks) {
             // It remembers what it has tried.
@@ -224,65 +226,71 @@ impl Root {
     }
 
     /// Finds out whether connections really arrive at Xray. Once is enough, but it takes a network.
-    fn test(&mut self, now: &Situation, log: &mut Log) -> Result<()> {
+    fn test(&mut self, now: &Situation) -> Result<()> {
         let mode = now.plan.map(|plan| plan.mode);
         let Some(policy) = self.policy(now).filter(|_| self.tested != mode) else { return Ok(()) };
         // User 9999 is nobody on Android.
         let user = if policy.only_users { policy.users.first().map(|users| users.0) } else { Some(9999) };
         let Some(user) = user.filter(|_| policy.entrance != Entrance::Closed) else { return Ok(()) };
         let mut works = true;
-        for (name, test) in [("TCP", probe::tcp as fn(Family, u32) -> Verdict), ("UDP", probe::udp)] {
-            match test(Family::V4, user) {
+        let test = |name: &str, test: fn(Family, u32) -> Verdict, family| {
+            let verdict = test(family, user);
+            debug!("{name} over {family:?} as user {user}: {verdict:?}");
+            verdict
+        };
+        for (name, probe) in [("TCP", probe::tcp as fn(Family, u32) -> Verdict), ("UDP", probe::udp)] {
+            match test(name, probe, Family::V4) {
                 Verdict::Works => {}
                 Verdict::Broken(why) => bail!("the kernel does not hand over {name} connections: {why}"),
                 Verdict::Unknown => works = false,
             }
             if policy.ipv6
                 && self.kernel.without_ipv6.is_none()
-                && let Verdict::Broken(why) = test(Family::V6, user)
+                && let Verdict::Broken(why) = test(name, probe, Family::V6)
             {
+                warn!("IPv6 cannot use the proxy: {why}");
                 self.kernel.without_ipv6 = Some(format!("{name}: {why}"));
             }
         }
         if works {
             self.tested = mode;
         }
-        self.follow(now, log)
+        self.follow(now)
     }
 
     /// Bpf2socks has printed something, or it is gone. Then this returns how it ended.
-    pub fn hear(&mut self, log: &mut Log) -> Option<String> {
-        let end = hear(&mut self.bridge.as_mut()?.process, log)?;
+    pub fn hear(&mut self) -> Option<String> {
+        let end = hear(&mut self.bridge.as_mut()?.process)?;
         self.bridge = None;
         Some(end)
     }
 
     /// Leaves the phone as it was before.
-    pub fn clear(&mut self, state: &mut State, log: &mut Log) {
+    pub fn clear(&mut self, state: &mut State) {
         // Without Xray the rules would leave apps without a network.
         for _ in 0..3 {
             match self.kernel.follow(None) {
                 Ok(()) => break,
-                Err(e) => log.say("Error", format!("cannot remove the rules: {e:#}")),
+                Err(e) => error!("cannot remove the rules: {e:#}"),
             }
         }
-        self.end_bridge(log);
+        self.end_bridge();
         self.names = None;
         let _ = self.renew_names(None);
         kernel::restore(&mut state.settings);
-        set_hardware_offload(true, state, log);
+        set_hardware_offload(true, state);
     }
 
-    fn end_bridge(&mut self, log: &mut Log) {
+    fn end_bridge(&mut self) {
         self.bridge = None;
         if let Err(e) = bridge::clean_up(&self.program) {
-            log.say("Error", format!("cannot remove what bpf2socks has left: {e:#}"));
+            error!("cannot remove what bpf2socks has left: {e:#}");
         }
     }
 }
 
 /// Android's shortcut through the modem's hardware. It would lead hotspot clients past the proxy.
-fn set_hardware_offload(allowed: bool, state: &mut State, log: &mut Log) {
+fn set_hardware_offload(allowed: bool, state: &mut State) {
     let wanted = match (allowed, &state.hardware_offload) {
         (false, None) => "1".to_owned(),
         (true, Some(before)) => before.clone(),
@@ -290,6 +298,6 @@ fn set_hardware_offload(allowed: bool, state: &mut State, log: &mut Log) {
     };
     match tether::set_hardware_offload(&wanted) {
         Ok(before) => state.hardware_offload = (!allowed).then_some(before),
-        Err(e) => log.say("Warning", format!("cannot change the hotspot's hardware shortcut: {e:#}")),
+        Err(e) => warn!("cannot change the hotspot's hardware shortcut: {e:#}"),
     }
 }

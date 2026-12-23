@@ -1,5 +1,7 @@
 //! What the app asks for.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -70,6 +72,33 @@ pub struct Plan {
     /// Whether to go on after a restart of the phone.
     #[serde(default)]
     pub autostart: bool,
+}
+
+impl Plan {
+    /// What the log is about, in Xray's words.
+    pub fn log_level(&self) -> &str {
+        self.config["log"]["loglevel"].as_str().unwrap_or_default()
+    }
+}
+
+/// For the log. In the config there are secrets.
+impl fmt::Debug for Plan {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("Plan")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("mode", &self.mode)
+            .field("networks", &self.networks)
+            .field("apps", &self.apps)
+            .field("only_apps", &self.only_apps)
+            .field("hotspot", &self.hotspot)
+            .field("ipv6", &self.ipv6)
+            .field("quic", &self.quic)
+            .field("direct_ports", &self.direct_ports)
+            .field("strict", &self.strict)
+            .field("autostart", &self.autostart)
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(test)]

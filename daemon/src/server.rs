@@ -13,10 +13,12 @@ use std::time::Duration;
 use std::{fs, io};
 
 use anyhow::{Context, Result, bail};
+use log::debug;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::engine::Engine;
+use crate::journal;
 use crate::sys::{self, Poll};
 
 /// Number of the listening socket in [`Poll`]. Those of clients are higher.
@@ -78,6 +80,7 @@ impl Server {
     pub fn accept(&mut self) -> io::Result<()> {
         let (socket, _) = self.listener.accept()?;
         self.newest += 1;
+        debug!("client {} has come", self.newest);
         self.add(self.newest, socket.try_clone()?.into(), socket.into())
     }
 
@@ -99,10 +102,11 @@ impl Server {
 
     /// Does what a client asks for. It is dropped if it is gone or talks nonsense.
     pub fn hear(&mut self, number: u64, engine: &mut Engine) {
-        if let Some(mut client) = self.clients.remove(&number)
-            && client.hear(engine).unwrap_or(false)
-        {
-            self.clients.insert(number, client);
+        if let Some(mut client) = self.clients.remove(&number) {
+            match client.hear(engine) {
+                Ok(true) => drop(self.clients.insert(number, client)),
+                end => debug!("client {number} has gone: {end:?}"),
+            }
         }
     }
 
@@ -110,10 +114,11 @@ impl Server {
     pub fn tell(&mut self, engine: &mut Engine) {
         let status = json!(engine.status());
         if status != self.status {
+            debug!("{status}");
             self.send(&json!({ "event": "status", "data": status }), |_| true);
             self.status = status;
         }
-        let news = engine.log.news();
+        let news = journal::news();
         if !news.is_empty() && self.clients.values().any(|client| client.follows_log) {
             self.send(&json!({ "event": "log", "data": news }), |client| client.follows_log);
         }
@@ -132,6 +137,10 @@ impl Client {
         }
         while let Some(message) = take_message(&mut self.unread)? {
             let call: Call = serde_json::from_slice(&message)?;
+            // The app asks for this all the time.
+            if call.method != "traffic" {
+                debug!("the app wants: {}", call.method);
+            }
             let answer = match self.answer(&call.method, call.params, engine) {
                 Ok(result) => json!({ "id": call.id, "result": result }),
                 Err(e) => json!({ "id": call.id, "error": format!("{e:#}") }),
@@ -157,7 +166,7 @@ impl Client {
             // Answers with everything so far. What comes later is sent as events.
             "log" => {
                 self.follows_log = params["follow"] == true;
-                Ok(engine.log.all().into())
+                Ok(journal::all().into())
             }
             _ => bail!("unknown method {method}"),
         }

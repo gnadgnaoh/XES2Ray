@@ -4,6 +4,7 @@ import io.github.gnadgnaoh.xes2ray.core.EmptyObject
 import io.github.gnadgnaoh.xes2ray.core.at
 import io.github.gnadgnaoh.xes2ray.core.json
 import io.github.gnadgnaoh.xes2ray.core.link.inUse
+import io.github.gnadgnaoh.xes2ray.core.model.LogLevel
 import io.github.gnadgnaoh.xes2ray.core.model.Mode
 import io.github.gnadgnaoh.xes2ray.core.model.Route
 import io.github.gnadgnaoh.xes2ray.core.model.Rule
@@ -35,8 +36,10 @@ class XrayConfig(
      */
     fun of(server: Server): JsonObject {
         val names = namesForNetwork(servers + server)
+        // Then the log also tells about each connection and each name.
+        val everything = settings.logLevel == LogLevel.Debug
         return json(
-            "log" to json("access" to "none", "loglevel" to settings.logLevel.name.lowercase(), "dnsLog" to false),
+            "log" to json("access" to if (everything) "" else "none", "loglevel" to settings.logLevel.name.lowercase(), "dnsLog" to everything),
             "api" to json("tag" to "api", "listen" to socket("api.sock"), "services" to listOf("HandlerService", "RoutingService")),
             "metrics" to json("tag" to METRICS),
             "stats" to EmptyObject,

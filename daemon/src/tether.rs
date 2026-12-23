@@ -6,6 +6,8 @@ use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 
+use log::debug;
+
 use crate::bpf::{self, Question};
 use crate::netlink::{Netlink, Request, put};
 use crate::{android, bridge};
@@ -38,6 +40,7 @@ const TC_ACT_OK: u32 = 0;
 /// network changes. A filter in front of it that accepts everything makes sure it never runs.
 pub fn hold(netlink: &mut Netlink, interface: &str, bridge: bool) -> io::Result<()> {
     let Some(index) = index(interface)? else { return Ok(()) };
+    debug!("clients of {interface} use the proxy, through bpf2socks: {bridge}");
     if bridge {
         let place = place(index, HOOKS, HOOKS_NUMBER, 0);
         let request = Request::new(libc::RTM_NEWQDISC, libc::NLM_F_CREATE | libc::NLM_F_EXCL, &place);
@@ -61,6 +64,7 @@ pub fn hold(netlink: &mut Netlink, interface: &str, bridge: bool) -> io::Result<
 /// Undoes [`hold`]. The place for programs stays, because others may be using it by now.
 pub fn release(netlink: &mut Netlink, interface: &str, bridge: bool) -> io::Result<()> {
     let Some(index) = index(interface)? else { return Ok(()) };
+    debug!("clients of {interface} no longer use the proxy");
     if bridge {
         fs::write(local_routing(interface), "0")?;
     }

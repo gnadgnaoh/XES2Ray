@@ -6,6 +6,7 @@ use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use log::info;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -20,7 +21,7 @@ const DOOR: &str = "vpn.sock";
 const PATIENCE: Duration = Duration::from_secs(10);
 
 /// What the app has to know to open a VPN.
-#[derive(Clone, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Wish {
     apps: Vec<String>,
@@ -64,15 +65,20 @@ impl Vpn {
         let wish = Wish::of(plan);
         let mut message = serde_json::to_value(&wish)?;
         message["another"] = matches!(self, Self::Open { .. }).into();
+        info!("the app has to open a VPN: {message}");
         let device = ask(&message).and_then(|device| device.context("the app did not pass it on"));
-        *self = Self::Open { device: device.context("there is no VPN")?, wish };
+        let device = device.context("there is no VPN")?;
+        info!("the VPN is {:?}", sys::device_name(&device));
+        *self = Self::Open { device, wish };
         Ok(())
     }
 
     /// Once also Xray has closed the device, apps have the network that they had before.
     pub fn close(&mut self) {
         if !matches!(self, Self::Closed) {
-            *self = if ask(&Value::Null).is_ok() { Self::Closed } else { Self::Unknown };
+            let answer = ask(&Value::Null);
+            info!("the app has to close the VPN: {answer:?}");
+            *self = if answer.is_ok() { Self::Closed } else { Self::Unknown };
         }
     }
 }

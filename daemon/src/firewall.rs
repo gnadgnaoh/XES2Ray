@@ -9,6 +9,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
+use log::{debug, warn};
 
 use crate::bridge::tokens;
 use crate::network::Network;
@@ -106,8 +107,10 @@ pub fn apply(family: Family, policy: Option<(&Policy, &Network, u8)>) -> Result<
     let mut current = save(family)?;
     for _ in 0..10 {
         let script = script(&current, &wanted);
+        debug!("{family:?} {script}");
         let result = sys::run(tool(family, "restore").args(["--noflush", "-w"]), script.as_bytes(), LIMIT);
         let Err(e) = result else { return Ok(()) };
+        warn!("{e:#}");
         // If Android has changed something in the meantime, our changes may not fit any more.
         let now = save(family)?;
         if now == current {

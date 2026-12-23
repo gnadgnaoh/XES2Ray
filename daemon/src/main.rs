@@ -8,8 +8,8 @@ mod daemon;
 mod diag;
 mod engine;
 mod firewall;
+mod journal;
 mod kernel;
-mod log;
 mod names;
 mod netlink;
 mod network;
@@ -17,6 +17,7 @@ mod plan;
 mod private_dns;
 mod probe;
 mod process;
+mod report;
 mod root;
 mod route;
 mod server;
@@ -29,14 +30,16 @@ mod xray;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    journal::open();
     let result = match std::env::args().nth(1).as_deref() {
         Some("ctl") => ctl::relay(),
         Some("boot") => ctl::boot(),
         Some("stop") => ctl::stop(),
         Some("run") => daemon::guard(),
-        Some("work") => daemon::work(),
+        Some("work") => daemon::work(std::env::args().nth(2)),
         Some("vpn") => daemon::vpn(),
-        _ => Err(anyhow::anyhow!("usage: xes2rayd ctl | boot | stop | vpn")),
+        Some("report") => report::write(std::env::args().skip(2)),
+        _ => Err(anyhow::anyhow!("usage: xes2rayd ctl | boot | stop | vpn | report")),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

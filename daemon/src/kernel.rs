@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::{fs, io};
 
 use anyhow::{Context, Result};
+use log::{debug, info, warn};
 
 use crate::firewall::{self, Entrance, Policy};
 use crate::netlink::Netlink;
@@ -52,6 +53,7 @@ impl Kernel {
         if !self.stale && policy == self.current.as_ref().map(|(policy, network)| (policy, network)) {
             return Ok(());
         }
+        info!("rules for {policy:?}");
         self.stale = true;
         let held = policy.map_or_else(Vec::new, |(policy, network)| {
             let tethered = network.tethered.iter().filter(|_| policy.hotspot);
@@ -68,6 +70,7 @@ impl Kernel {
                 self.enforce(Family::V4, policy, network)?;
                 // Phones where IPv6 cannot be handed over still need a proxy, and IPv6 has to stay shut.
                 if let Err(e) = self.enforce(Family::V6, policy, network) {
+                    warn!("IPv6 cannot use the proxy: {e:#}");
                     self.without_ipv6 = Some(format!("{e:#}"));
                     let closed = Policy { entrance: Entrance::Closed, ..policy.clone() };
                     let _ = self.enforce(Family::V6, &closed, network);
@@ -116,6 +119,7 @@ pub fn tune(before: &mut BTreeMap<String, String>) {
             && value.trim() != wanted
             && fs::write(path, wanted).is_ok()
         {
+            debug!("{path} is now {wanted} instead of {}", value.trim());
             before.entry(path.to_owned()).or_insert(value.trim().to_owned());
         }
     }
@@ -123,6 +127,7 @@ pub fn tune(before: &mut BTreeMap<String, String>) {
 
 pub fn restore(before: &mut BTreeMap<String, String>) {
     for (path, value) in std::mem::take(before) {
+        debug!("{path} is {value} again");
         let _ = fs::write(path, value);
     }
 }
