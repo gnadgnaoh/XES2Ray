@@ -184,13 +184,18 @@ pub fn has_ipv6() -> bool {
 
 /// How many sockets wait at `port`. `table` is one of tcp, udp, tcp6 and udp6.
 pub fn listeners(table: &str, port: u16) -> usize {
-    // States of listening TCP sockets and of UDP sockets without a peer.
-    let state = if table.starts_with("tcp") { "0A" } else { "07" };
+    listed(table, &fs::read_to_string(format!("/proc/net/{table}")).unwrap_or_default(), port)
+}
+
+fn listed(table: &str, list: &str, port: u16) -> usize {
+    // States of listening TCP sockets and of UDP sockets without a peer. That is only the last digit, as
+    // some kernels of Android use the other one to mark sockets that take connections to any address.
+    let state = if table.starts_with("tcp") { 'A' } else { '7' };
     let end = format!(":{port:04X}");
-    let list = fs::read_to_string(format!("/proc/net/{table}")).unwrap_or_default();
     let waits = |line: &&str| {
         let mut fields = line.split_ascii_whitespace().skip(1);
-        fields.next().is_some_and(|local| local.ends_with(&end)) && fields.nth(1) == Some(state)
+        let is_here = fields.next().is_some_and(|local| local.ends_with(&end));
+        is_here && fields.nth(1).is_some_and(|found| found.ends_with(state))
     };
     list.lines().filter(waits).count()
 }
@@ -300,5 +305,20 @@ mod tests {
         assert_eq!(listeners("tcp", port), 1);
         drop(listener);
         assert_eq!(listeners("tcp", port), 0);
+    }
+
+    #[test]
+    fn kernels_of_android_mark_some_listeners() {
+        let list = |state: &str| {
+            format!(
+                "  sl  local_address rem_address   st\n   0: 00000000:3039 00000000:0000 {state} 00000000:00000000\n"
+            )
+        };
+        for (table, state, count) in
+            [("tcp", "0A", 1), ("tcp", "8A", 1), ("tcp", "81", 0), ("udp", "07", 1), ("udp", "87", 1), ("udp", "01", 0)]
+        {
+            assert_eq!(listed(table, &list(state), 0x3039), count, "{table} {state}");
+            assert_eq!(listed(table, &list(state), 0x3038), 0);
+        }
     }
 }

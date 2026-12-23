@@ -184,9 +184,10 @@ fn everything(test: &mut Test) {
 fn on(daemon: &mut Daemon) -> Vec<Check> {
     let began = Instant::now();
     let result = daemon.start(plan(A));
+    let took = began.elapsed();
     let status = daemon.status();
     let mut checks = vec![
-        expect(format!("it starts in {:?}: {result:?}", began.elapsed()), result.is_ok()),
+        expect(format!("it starts in {took:?}: {result:?}"), result.is_ok()),
         expect(format!("the status is on: {status}"), status["state"] == "on" && status["problem"].is_null()),
         expect("the network is known", status["interface"] == "rmnet0" && status["kind"] == "mobile"),
         // For a VPN Android does all of this.

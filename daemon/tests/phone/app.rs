@@ -235,7 +235,8 @@ impl Sniffer {
 pub fn closing() -> usize {
     let lists = ["/proc/net/tcp", "/proc/net/tcp6"].map(|list| fs::read_to_string(list).unwrap_or_default());
     let states = lists.iter().flat_map(|list| list.lines()).filter_map(|line| line.split_whitespace().nth(3));
-    states.filter(|state| ["04", "05", "08", "09", "0B"].contains(state)).count()
+    // Some kernels of Android use the first digit for something else.
+    states.filter(|state| state.ends_with(['4', '5', '8', '9', 'B'])).count()
 }
 
 /// Opens one connection after the other during `action`. Returns which ways they went.

@@ -163,7 +163,9 @@ impl Talk {
         self.call("start", plan)
     }
 
+    /// It does one thing after the other. So with an answer to this it has told what came of the last one.
     pub fn status(&mut self) -> Value {
+        let _ = self.call("traffic", Value::Null);
         while self.hear(Duration::from_millis(20)).is_some() {}
         self.status.clone()
     }
