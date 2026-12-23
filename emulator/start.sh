@@ -1,9 +1,10 @@
 #!/bin/sh
-# Starts an Android emulator with root by Magisk: start.sh <API level> <kind of image>
-# It needs KVM, and goes on running when this is done.
+# Starts an Android emulator with root by Magisk: start.sh <API level> <kind of image> [options]
+# It needs KVM, and goes on running when this is done. The options are for the emulator.
 set -eu
 
 package="system-images;android-$1;$2;x86_64"
+shift 2
 magisk=v31.1
 work=$(mktemp -d)
 tools="$ANDROID_HOME/cmdline-tools/latest/bin"
@@ -18,7 +19,7 @@ yes 2> /dev/null | "$tools/sdkmanager" --licenses > /dev/null || true
 sudo ip address add 198.51.100.7/32 dev lo
 echo no | "$tools/avdmanager" --silent create avd --force --name phone --package "$package"
 nohup emulator -avd phone -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics \
-    -gpu swiftshader_indirect -memory 4096 -cores 4 > emulator.log 2>&1 &
+    -gpu swiftshader -memory 4096 -cores 4 "$@" > emulator.log 2>&1 &
 emulator=$!
 
 booted() {

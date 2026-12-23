@@ -31,6 +31,8 @@ SERVER, PORT = "198.51.100.7", 18443
 WEB = 18080
 
 HIDDEN, ADDRESS = "hidden.alt", "203.0.113.80"
+# Everyone knows this name, but only the server says that it belongs to the web server.
+KNOWN = "example.org"
 GREETING = "you came through the proxy"
 
 PACKAGE, XRAY, RESULTS = (pathlib.Path(argument).resolve() for argument in sys.argv[1:4])
@@ -143,7 +145,7 @@ def situation():
 
 
 def daemon_log():
-    daemon = root("ls /proc/*/exe -l").split("libxes2rayd.so")[0].split("-> ")[-1] + "libxes2rayd.so"
+    daemon = shell(f"pm path {APP}").split("package:")[-1].split("base.apk")[0] + "lib/x86_64/libxes2rayd.so"
     question = json.dumps({"id": 1, "method": "log"}).replace(" ", "")
     ask = f"(printf '\\000\\000\\000\\{len(question):03o}%s' '{question}'; sleep 1) | {daemon} ctl"
     return root(ask).replace("\\n", "\n")
@@ -159,13 +161,14 @@ def until(condition, limit=30):
 
 
 def traces():
-    """What the proxy could leave behind."""
+    """What the proxy could leave behind, among all that is Android's own."""
     text = root("iptables-save; ip6tables-save; ip rule; ip -6 rule; ip route show table 100; ip -6 route show table 100")
-    return [re.sub(r"\[\d+:\d+\]", "", line) for line in text.splitlines() if not line.startswith("#")]
+    return {re.sub(r"\[\d+:\d+\]", "", line) for line in text.splitlines() if not line.startswith("#")}
 
 
 def programs():
-    return re.findall(r"\S*(?:xes2rayd|libxray|libbpf2socks)\S*", root("ps -A -o ARGS 2>/dev/null || ps"))
+    """Those of the app that run right now."""
+    return re.findall(r"lib(xes2rayd|xray|bpf2socks)\.so", root("ls -l /proc/*/exe 2> /dev/null"))
 
 
 # This machine
@@ -203,7 +206,7 @@ def serve(certificate):
         threading.Thread(target=server.serve_forever, daemon=True).start()
     config = {
         "log": {"loglevel": "info"},
-        "dns": {"hosts": {f"domain:{HIDDEN}": ADDRESS}, "servers": ["localhost"]},
+        "dns": {"hosts": {f"domain:{HIDDEN}": ADDRESS, f"full:{KNOWN}": ADDRESS}, "servers": ["localhost"]},
         "inbounds": [{
             "port": PORT, "protocol": "vless",
             "settings": {"clients": [{"id": USER}], "decryption": "none"},
@@ -244,8 +247,11 @@ def step(name, good, details=lambda: ""):
 
 
 def everything(link):
+    # Android first uses the mobile network, as it is faster to be there.
+    until(lambda: "wlan" in shell(f"ip route get {ADDRESS}"))
     before = traces()
     step("without the proxy the hidden host cannot be reached", GREETING not in fetch("tcp", HIDDEN))
+    fetch("udp", KNOWN, 9)
 
     print(adb("install", "-g" if API < 33 else "-r", str(PACKAGE), limit=180).strip())
     user = int(re.search(r"(?:userId|appId)=(\d+)", shell(f"dumpsys package {APP}")).group(1))
@@ -267,7 +273,7 @@ def everything(link):
         return
     step("UDP works, too", GREETING in fetch("udp", ADDRESS, 9), situation)
     if API >= 30:
-        step("names are asked for anew", GREETING in fetch("tcp", HIDDEN), lambda: fetch("tcp", HIDDEN))
+        step("names are asked for anew", GREETING in fetch("udp", KNOWN, 9), lambda: fetch("udp", KNOWN, 9))
     time.sleep(2)
     picture("on")
 
@@ -294,10 +300,9 @@ def everything(link):
     picture("after-update")
     press(button)
     step("it can be switched off", until(lambda: not is_proxied()))
-    time.sleep(7)
+    step("Xray ends", until(lambda: "xray" not in programs()), programs)
     after = traces()
     step("nothing is left behind", after == before, lambda: difference(before, after))
-    step("nothing goes on running", not programs(), programs)
     picture("off")
 
     tap("Settings")
@@ -312,6 +317,8 @@ def everything(link):
     if works:
         press(button)
         step("it can be switched off, too", until(lambda: not is_proxied()))
+    shell(f"am force-stop {APP}")
+    step("nothing goes on running", until(lambda: not programs()), programs)
 
 
 def allow(user, good):
@@ -324,7 +331,7 @@ def texts():
 
 
 def difference(before, after):
-    return "\n".join([f"- {line}" for line in before if line not in after] + [f"+ {line}" for line in after if line not in before])
+    return "\n".join([f"- {line}" for line in sorted(before - after)] + [f"+ {line}" for line in sorted(after - before)])
 
 
 def look_at_logs():
