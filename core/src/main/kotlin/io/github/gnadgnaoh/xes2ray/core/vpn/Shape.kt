@@ -9,6 +9,8 @@ data class VpnWish(
     val apps: List<String>,
     val onlyApps: Boolean,
     val ipv6: Boolean,
+    /** Whether it has to be a new one, even if there is one like this. */
+    val another: Boolean = false,
 )
 
 /** All addresses that start with the first [length] bits of [address]. */

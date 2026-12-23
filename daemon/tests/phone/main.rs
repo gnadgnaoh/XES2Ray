@@ -773,12 +773,7 @@ fn daemon_crashes(daemon: &mut Daemon) -> Vec<Check> {
     run(&format!("kill -9 {old}"));
     let _ = daemon.process.wait();
     if in_vpn() {
-        let mut checks = without_daemon();
-        *daemon = Daemon::connect();
-        // Only the app still knows what to do.
-        let result = daemon.start(plan(A));
-        checks.extend([expect(format!("a new one can start: {result:?}"), result.is_ok()), all_go(BROWSER, A)]);
-        return checks;
+        return vpn_outlives_daemon(daemon);
     }
     *daemon = Daemon::connect();
     vec![
@@ -790,15 +785,51 @@ fn daemon_crashes(daemon: &mut Daemon) -> Vec<Check> {
     ]
 }
 
-fn without_daemon() -> Vec<Check> {
-    let ends = eventually(|| vpn::device().is_none() && processes("libxray.so").is_empty());
-    vec![expect("its VPN ends", ends), all_go(BROWSER, DIRECT)]
+/// The app has it open as well.
+fn vpn_outlives_daemon(daemon: &mut Daemon) -> Vec<Check> {
+    let before = vpn::device();
+    let gone = || eventually(|| processes("libxray.so").is_empty());
+    let mut checks = vec![
+        expect("Xray is gone, too", gone()),
+        all_go(BROWSER, LOST),
+        all_go(BANK, DIRECT),
+        expect("the VPN is still there", vpn::device() == before),
+    ];
+    // Only the app knows what to do. If there are no news about the network, there is nothing to change.
+    let only_wifi = || with(plan(A), json!({ "networks": "wifi" }));
+    *daemon = Daemon::connect_without_network();
+    let paused = daemon.start(only_wifi());
+    checks.extend([
+        expect(format!("the next one waits for the network: {paused:?}"), daemon.status()["state"] == "paused"),
+        expect("the VPN stays until then", vpn::device() == before),
+    ]);
+    daemon.use_network("wlan0");
+    checks.extend([
+        expect(format!("it goes on: {}", daemon.status()), daemon.status()["state"] == "on"),
+        expect("that is in the same VPN", before.is_some() && vpn::device() == before),
+        all_go(BROWSER, A),
+    ]);
+
+    run(&format!("kill -9 {}", processes(worker())[0]));
+    let _ = daemon.process.wait();
+    gone();
+    *daemon = Daemon::connect();
+    let result = daemon.start(only_wifi());
+    checks.extend([
+        expect(format!("another one has no use for it: {result:?}"), eventually(|| vpn::device().is_none())),
+        all_go(BROWSER, DIRECT),
+        expect("the user changes that", daemon.start(plan(A)).is_ok()),
+        all_go(BROWSER, A),
+    ]);
+    checks
 }
 
 /// Android has stopped the app, or it has crashed.
 fn service_ends(daemon: &mut Daemon) -> Vec<Check> {
     drop(daemon.service.take());
-    let mut checks = without_daemon();
+    vpn::app_ends();
+    let ends = eventually(|| vpn::device().is_none() && processes("libxray.so").is_empty());
+    let mut checks = vec![expect("its VPN ends", ends), all_go(BROWSER, DIRECT)];
     checks.push(expect("the daemon as well", eventually(|| processes("libxes2rayd.so").is_empty())));
     *daemon = Daemon::connect();
     checks.extend([expect("a new one can start", daemon.start(plan(A)).is_ok()), all_go(BROWSER, A)]);

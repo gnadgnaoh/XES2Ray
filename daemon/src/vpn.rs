@@ -22,7 +22,7 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// What the app has to know to open a VPN.
 #[derive(Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Wish {
+pub struct Wish {
     apps: Vec<String>,
     only_apps: bool,
     ipv6: bool,
@@ -34,48 +34,61 @@ impl Wish {
     }
 }
 
+/// The app opens the VPN, and has its device open just as we do. So there is a VPN also while a daemon that
+/// has crashed gets replaced: apps have to wait then, but nothing gets past it.
 #[derive(Default)]
-pub struct Vpn {
-    /// The device of the VPN, which lasts as long as someone has it open.
-    device: Option<OwnedFd>,
-    wish: Option<Wish>,
+pub enum Vpn {
+    /// There may be one of an earlier daemon.
+    #[default]
+    Unknown,
+    Open {
+        device: OwnedFd,
+        wish: Wish,
+    },
+    Closed,
 }
 
 impl Vpn {
     pub fn device(&self) -> Option<BorrowedFd<'_>> {
-        self.device.as_ref().map(AsFd::as_fd)
+        if let Self::Open { device, .. } = self { Some(device.as_fd()) } else { None }
     }
 
     /// Whether the VPN is there and as `plan` wants it.
     pub fn fits(&self, plan: &Plan) -> bool {
-        self.device.is_some() && self.wish.as_ref() == Some(&Wish::of(plan))
+        matches!(self, Self::Open { wish, .. } if *wish == Wish::of(plan))
     }
 
-    /// Has the app open a VPN. Android ends the one from before.
+    /// Has the app open a VPN. If we have one, this is another one, and Android ends the first. Otherwise
+    /// it may be the one of an earlier daemon.
     pub fn open(&mut self, plan: &Plan) -> Result<()> {
         let wish = Wish::of(plan);
-        self.device = Some(ask(&wish).context("there is no VPN")?);
-        self.wish = Some(wish);
+        let mut message = serde_json::to_value(&wish)?;
+        message["another"] = matches!(self, Self::Open { .. }).into();
+        let device = ask(&message).and_then(|device| device.context("the app did not pass it on"));
+        *self = Self::Open { device: device.context("there is no VPN")?, wish };
         Ok(())
     }
 
-    /// Once Xray has closed the device, too, apps have the network that they had before.
+    /// Once also Xray has closed the device, apps have the network that they had before.
     pub fn close(&mut self) {
-        self.device = None;
+        if !matches!(self, Self::Closed) {
+            *self = if ask(&Value::Null).is_ok() { Self::Closed } else { Self::Unknown };
+        }
     }
 }
 
-/// The answer is either the device, along with a message without content, or what has gone wrong.
-fn ask(wish: &Wish) -> Result<OwnedFd> {
+/// Tells the app what kind of VPN there has to be, or null if there should be none. The answer has no
+/// content, but may come with a device, unless it is about what has gone wrong.
+fn ask(message: &Value) -> Result<Option<OwnedFd>> {
     let mut app = UnixStream::connect(DOOR).context("the app does not answer")?;
-    app.write_all(&frame(&serde_json::to_value(wish)?))?;
+    app.write_all(&frame(message))?;
     let end = Instant::now() + PATIENCE;
     let (mut answer, mut device) = (Vec::new(), None);
     loop {
         if let Some(message) = take_message(&mut answer)? {
             return match serde_json::from_slice(&message)? {
                 Value::String(problem) => bail!(problem),
-                _ => device.context("the app did not pass it on"),
+                _ => Ok(device),
             };
         }
         let (count, passed) = sys::receive(&app, &mut answer, end).context("the app does not answer")?;

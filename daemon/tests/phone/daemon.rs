@@ -68,8 +68,16 @@ impl DerefMut for Daemon {
 }
 
 impl Daemon {
-    /// With root `ctl` passes messages on. In a VPN there is a socket for the screens.
     pub fn connect() -> Self {
+        let mut daemon = Self::connect_without_network();
+        if in_vpn() {
+            daemon.use_network("rmnet0");
+        }
+        daemon
+    }
+
+    /// With root `ctl` passes messages on. In a VPN there is a socket for the screens.
+    pub fn connect_without_network() -> Self {
         let mut command = Command::new(program("xes2rayd", daemon()));
         program("xray", xray());
         program("bpf2socks", bpf2socks());
@@ -87,9 +95,7 @@ impl Daemon {
         }
         let socket = UnixStream::connect(Path::new(vpn::HOME).join("ctl.sock")).unwrap();
         let screens = Talk::over(Socket(socket.try_clone().unwrap()), socket);
-        let mut daemon = Self { process, screens, service: Some(first) };
-        daemon.use_network("rmnet0");
-        daemon
+        Self { process, screens, service: Some(first) }
     }
 
     /// Without root the daemon only knows from the app which network there is.

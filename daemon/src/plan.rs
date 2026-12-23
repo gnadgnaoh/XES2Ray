@@ -28,12 +28,12 @@ pub enum Networks {
 }
 
 impl Networks {
-    /// Without a connection the answer is yes, so that nothing slips through once there is one.
-    pub fn include(self, kind: Option<Kind>) -> bool {
-        match (self, kind) {
-            (Self::All, _) | (_, None) => true,
-            (Self::Wifi, Some(kind)) => kind != Kind::Mobile,
-            (Self::Mobile, Some(kind)) => kind == Kind::Mobile,
+    /// None if nobody can tell without a network.
+    pub fn include(self, kind: Option<Kind>) -> Option<bool> {
+        match self {
+            Self::All => Some(true),
+            Self::Wifi => kind.map(|kind| kind != Kind::Mobile),
+            Self::Mobile => kind.map(|kind| kind == Kind::Mobile),
         }
     }
 }
@@ -78,9 +78,11 @@ mod tests {
 
     #[test]
     fn network_modes_include_what_their_name_says() {
-        assert!(Networks::All.include(Some(Kind::Vpn)));
-        assert!(Networks::Wifi.include(Some(Kind::Wired)) && !Networks::Wifi.include(Some(Kind::Mobile)));
-        assert!(Networks::Mobile.include(Some(Kind::Mobile)) && !Networks::Mobile.include(Some(Kind::Wifi)));
-        assert!(Networks::Mobile.include(None));
+        let answers = |networks: Networks| {
+            [Some(Kind::Mobile), Some(Kind::Wifi), Some(Kind::Wired), None].map(|kind| networks.include(kind))
+        };
+        assert_eq!(answers(Networks::All), [Some(true); 4]);
+        assert_eq!(answers(Networks::Wifi), [Some(false), Some(true), Some(true), None]);
+        assert_eq!(answers(Networks::Mobile), [Some(true), Some(false), Some(false), None]);
     }
 }

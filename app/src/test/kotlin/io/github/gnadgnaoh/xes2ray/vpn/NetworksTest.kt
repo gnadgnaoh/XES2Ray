@@ -11,12 +11,15 @@ import io.github.gnadgnaoh.xes2ray.system.network
 import io.github.gnadgnaoh.xes2ray.system.resolvers
 import java.net.InetAddress
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -67,6 +70,35 @@ class NetworksTest {
 
     @Test
     @OptIn(ExperimentalCoroutinesApi::class)
+    fun `there is no new vpn before android has noticed the end of the last one`() = runTest {
+        val own = OwnNetwork(phone)
+        fun waits(): Boolean {
+            val job = launch { own.awaitEnd() }
+            runCurrent()
+            return job.isActive.also { job.cancel() }
+        }
+        assertFalse(waits())
+
+        own.expect()
+        assertTrue(waits())
+        val first = ShadowNetwork.newInstance(101)
+        own.onAvailable(first)
+        assertTrue(waits())
+        val second = ShadowNetwork.newInstance(102)
+        own.onAvailable(second)
+        own.onLost(first)
+        assertTrue(waits())
+        own.onLost(second)
+        assertFalse(waits())
+
+        // Something has gone wrong, but that is no reason to wait forever.
+        own.expect()
+        own.awaitEnd()
+        own.close()
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
     fun `a provider that does not answer in the vpn is noticed`() = runTest {
         val own = OwnNetwork(phone)
         val heard = mutableListOf<String?>()
@@ -97,6 +129,8 @@ class NetworksTest {
         own.onLost(quick)
         advanceTimeBy(16_000)
         assertEquals("dns.example.com", heard.last())
+        // News about the network do not have to wait for that when there is a new daemon.
+        assertNull(own.silent.first())
         answers(slow)
         runCurrent()
         assertNull(heard.last())

@@ -14,7 +14,9 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.mapLatest
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.transformLatest
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Our VPN, about which Android tells its owner, too. If the user has chosen a provider for private DNS,
@@ -22,6 +24,7 @@ import kotlinx.coroutines.flow.mapLatest
  */
 class OwnNetwork(context: Context) : ConnectivityManager.NetworkCallback(), Closeable {
     private val manager = context.getSystemService(ConnectivityManager::class.java)
+    private val exists = MutableStateFlow(false)
     private var newest: Network? = null
     private var valid = false
     private var provider: String? = null
@@ -29,14 +32,27 @@ class OwnNetwork(context: Context) : ConnectivityManager.NetworkCallback(), Clos
 
     /** The provider, if it does not answer although it had enough time. */
     @OptIn(ExperimentalCoroutinesApi::class)
-    val silent: Flow<String?> = waiting.mapLatest {
-        if (it != null) delay(PATIENCE)
-        it
+    val silent: Flow<String?> = waiting.transformLatest {
+        emit(null)
+        if (it != null) {
+            delay(PATIENCE)
+            emit(it)
+        }
     }
 
     init {
         val request = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_VPN).removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
         manager.registerNetworkCallback(request.build(), this, Handler(Looper.getMainLooper()))
+    }
+
+    /** We have just opened it. */
+    fun expect() {
+        exists.value = true
+    }
+
+    /** Waits until Android has noticed that there is none any more. */
+    suspend fun awaitEnd() {
+        withTimeoutOrNull(MOMENT) { exists.first { !it } }
     }
 
     /**
@@ -48,6 +64,7 @@ class OwnNetwork(context: Context) : ConnectivityManager.NetworkCallback(), Clos
     }
 
     override fun onAvailable(network: Network) {
+        exists.value = true
         newest = network
         valid = false
         provider = null
@@ -59,7 +76,10 @@ class OwnNetwork(context: Context) : ConnectivityManager.NetworkCallback(), Clos
 
     override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) = update(network) { provider = properties.provider }
 
-    override fun onLost(network: Network) = update(network) { provider = null }
+    override fun onLost(network: Network) = update(network) {
+        provider = null
+        exists.value = false
+    }
 
     private fun update(network: Network, change: () -> Unit) {
         // When the VPN changes, the old one is still there for a moment.
@@ -73,5 +93,6 @@ class OwnNetwork(context: Context) : ConnectivityManager.NetworkCallback(), Clos
     private companion object {
         /** In milliseconds. Usually it takes one or two seconds. */
         const val PATIENCE = 15_000L
+        const val MOMENT = 2_000L
     }
 }

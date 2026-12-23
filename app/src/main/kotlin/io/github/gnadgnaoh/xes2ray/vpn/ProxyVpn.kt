@@ -37,6 +37,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -57,6 +58,7 @@ class ProxyVpn : VpnService() {
     private lateinit var door: Door
     private lateinit var network: DefaultNetwork
     private lateinit var own: OwnNetwork
+    private lateinit var device: Device<ParcelFileDescriptor>
     private lateinit var keeper: Keeper
     private var work: Job? = null
     private var newest = 0
@@ -69,6 +71,7 @@ class ProxyVpn : VpnService() {
         door = Door(File(home, "vpn.sock"), ::open)
         network = DefaultNetwork(this)
         own = OwnNetwork(this)
+        device = Device(::establish, own::awaitEnd)
         val news = network.current.filterNotNull().onEach { own.hurry() }
         val command = listOf("${applicationInfo.nativeLibraryDir}/libxes2rayd.so", "vpn")
         keeper = Keeper({ ChildProgram(command, home) }, news.combine(own.silent, ::describe), ::plan, ::show, ::complain, ::excuse)
@@ -83,6 +86,8 @@ class ProxyVpn : VpnService() {
         if (work?.isActive != true) {
             work = scope.launch {
                 keeper.run()
+                // There may be one if the daemon has crashed and nobody replaces it.
+                device.close()
                 stopSelfResult(newest)
             }
         }
@@ -95,6 +100,7 @@ class ProxyVpn : VpnService() {
         door.close()
         network.close()
         own.close()
+        device.close()
         if (state != Status.State.Off) tellScreens()
     }
 
@@ -115,7 +121,10 @@ class ProxyVpn : VpnService() {
             // As long as there is a VPN, Android holds on to this service.
             Status.State.Off, Status.State.On -> stopForeground(STOP_FOREGROUND_REMOVE)
             Status.State.Paused -> stay(Notices.STATE, notices.state(Text("Paused on this network", "Tạm nghỉ ở mạng này")))
-            Status.State.Down -> stay(Notices.PROBLEM, problem(status.problem.orEmpty()))
+            Status.State.Down -> {
+                val blocks = readLibrary(filesDir).settings.whenDown == WhenDown.Block
+                stay(Notices.PROBLEM, notices.problem(status.problem.orEmpty(), blocks))
+            }
         }
         if (state == Status.State.Off || before == Status.State.Off) tellScreens()
     }
@@ -129,11 +138,10 @@ class ProxyVpn : VpnService() {
         Unit
     }
 
-    private fun problem(reason: String) = notices.problem(reason, blocks = readLibrary(filesDir).settings.whenDown == WhenDown.Block)
-
+    /** Without a daemon there is no VPN, so nothing is blocked. */
     private fun complain(reason: String) {
         stopForeground(STOP_FOREGROUND_REMOVE)
-        getSystemService(NotificationManager::class.java).notify(Notices.PROBLEM, problem(reason))
+        getSystemService(NotificationManager::class.java).notify(Notices.PROBLEM, notices.problem(reason, blocks = false))
     }
 
     /** The screens hear this instead of the daemon if they wait for it. */
@@ -149,23 +157,22 @@ class ProxyVpn : VpnService() {
 
     private fun tellScreens() = sendBroadcast(Intent(this, LookReceiver::class.java))
 
-    /** The daemon wants to have a VPN, or another one. */
+    /** The daemon wants to have a VPN, or none any more. */
     private fun open(client: LocalSocket) {
-        val wish = nextFrame(DataInputStream(client.inputStream)) ?: return
-        val device = try {
-            establish(AppJson.decodeFromJsonElement(wish))
+        val message = nextFrame(DataInputStream(client.inputStream)) ?: return
+        val open = try {
+            // One thing after the other, and nothing any more once this service has ended.
+            runBlocking(scope.coroutineContext) { device.of(AppJson.decodeFromJsonElement<VpnWish?>(message)) }
         } catch (e: RuntimeException) {
             Log.w("XES2Ray", "no VPN", e)
             return client.outputStream.write(frame(JsonPrimitive(e.message ?: e.toString())))
         }
-        // The VPN lasts as long as somebody has this open, and that should not be us.
-        device.use {
-            client.setFileDescriptorsForSend(arrayOf(it.fileDescriptor))
-            client.outputStream.write(frame(JsonNull))
-        }
+        if (open != null) client.setFileDescriptorsForSend(arrayOf(open.fileDescriptor))
+        client.outputStream.write(frame(JsonNull))
     }
 
     private fun establish(wish: VpnWish): ParcelFileDescriptor {
+        check(work?.isActive == true) { "the daemon is gone" }
         val shape = Shape(wish.ipv6)
         val vpn = Builder().setSession(getString(R.string.app)).setConfigureIntent(notices.app).setMtu(XrayConfig.MTU).addDnsServer(shape.dns)
         for (range in shape.addresses) vpn.addAddress(range.address, range.length)
@@ -178,7 +185,7 @@ class ProxyVpn : VpnService() {
             // What Xray sends must not come back to it.
             for (app in wish.apps + packageName) isThere { vpn.addDisallowedApplication(app) }
         }
-        return checkNotNull(vpn.establish()) { "Android does not allow it" }
+        return checkNotNull(vpn.establish()) { "Android does not allow it" }.also { own.expect() }
     }
 
     /** The user may have removed an app since it was chosen. */

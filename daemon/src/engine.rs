@@ -80,6 +80,14 @@ pub enum Way {
     Vpn(Vpn),
 }
 
+impl Way {
+    /// Whether `plan` is for this network. The rules of root are there before the phone has a network, so
+    /// that nothing slips through. A VPN waits until it is clear that it can stay.
+    fn is_for(&self, network: &Network, plan: &Plan) -> bool {
+        plan.networks.include(network.kind).unwrap_or(matches!(self, Self::Root(_)))
+    }
+}
+
 pub struct Engine {
     poll: Rc<Poll>,
     program: Program,
@@ -225,7 +233,7 @@ impl Engine {
 
     /// Whether there is something to do for Xray. With root it is kept ready also for other networks.
     fn needs_xray(&self, plan: &Plan) -> bool {
-        matches!(self.way, Way::Root(_)) || plan.networks.include(self.network.kind)
+        matches!(self.way, Way::Root(_)) || self.way.is_for(&self.network, plan)
     }
 
     /// A VPN has to be there before Xray starts, and Xray cannot move to another one.
@@ -386,7 +394,7 @@ impl Engine {
 
     /// Leads connections to Xray, and makes sure that they arrive.
     fn lead(&mut self) -> Result<()> {
-        let now = situation(&self.state, &self.network, &self.xray, self.retry);
+        let now = situation(&self.way, &self.state, &self.network, &self.xray, self.retry);
         match &mut self.way {
             Way::Root(root) => root.lead(&now, &mut self.log),
             Way::Vpn(_) => self.follow(),
@@ -395,11 +403,13 @@ impl Engine {
 
     /// Makes the way fit the situation.
     fn follow(&mut self) -> Result<()> {
-        let now = situation(&self.state, &self.network, &self.xray, self.retry);
+        let now = situation(&self.way, &self.state, &self.network, &self.xray, self.retry);
         let wanted = now.plan.is_some_and(|plan| now.xray.is_some() || plan.strict);
         match &mut self.way {
             Way::Root(root) => root.follow(&now, &mut self.log)?,
             Way::Vpn(_) if wanted => {}
+            // Nobody can tell yet whether the one of an earlier daemon is still good for something.
+            Way::Vpn(Vpn::Unknown) if self.network.kind.is_none() => {}
             // A VPN that leads nowhere would leave apps without a network.
             Way::Vpn(vpn) => {
                 vpn.close();
@@ -511,7 +521,7 @@ impl Engine {
         Status {
             state: match plan {
                 None => "off",
-                Some(plan) if !plan.networks.include(self.network.kind) => "paused",
+                Some(plan) if !self.way.is_for(&self.network, plan) => "paused",
                 Some(_) if self.xray.is_none() || self.problem.is_some() => "down",
                 Some(_) => "on",
             },
@@ -550,13 +560,14 @@ impl Engine {
 
 /// After too many failures it takes a break. Until then nothing goes to Xray, whether it runs or not.
 fn situation<'a>(
+    way: &Way,
     state: &'a State,
     network: &'a Network,
     xray: &'a Option<Xray>,
     retry: Option<Instant>,
 ) -> Situation<'a> {
     Situation {
-        plan: state.plan.as_ref().filter(|plan| state.on && plan.networks.include(network.kind)),
+        plan: state.plan.as_ref().filter(|plan| state.on && way.is_for(network, plan)),
         xray: xray.as_ref().filter(|_| retry.is_none()),
         network,
     }

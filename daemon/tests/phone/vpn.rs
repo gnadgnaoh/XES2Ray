@@ -38,8 +38,11 @@ const LAST_USER: u32 = 99999;
 /// What the user says when Android asks whether the app may open a VPN.
 pub static ALLOWED: AtomicBool = AtomicBool::new(true);
 
-/// Name of the device that packets go to.
+/// Name of the device that packets go to, as far as Android knows.
 static CURRENT: Mutex<Option<String>> = Mutex::new(None);
+
+/// The device that the app has open, and what the VPN is for.
+static KEPT: Mutex<Option<(Value, OwnedFd)>> = Mutex::new(None);
 
 /// Opens a VPN each time the daemon asks for one.
 pub fn serve() {
@@ -60,6 +63,11 @@ pub fn serve() {
 /// Name of the device, if there is a VPN.
 pub fn device() -> Option<String> {
     CURRENT.lock().unwrap().clone()
+}
+
+/// The app has ended, and closes everything that it had open.
+pub fn app_ends() {
+    *KEPT.lock().unwrap() = None;
 }
 
 /// Old kernels do not have rules for ranges of users, unless they are those of Android.
@@ -88,12 +96,24 @@ fn answer(mut client: UnixStream) -> io::Result<()> {
     client.read_exact(&mut length)?;
     let mut wish = vec![0; u32::from_be_bytes(length) as usize];
     client.read_exact(&mut wish)?;
-    if ALLOWED.load(Ordering::Relaxed) {
-        let device = establish(&serde_json::from_slice(&wish)?)?;
-        pass_on(&client, &frame(&Value::Null), &device)
-    } else {
-        client.write_all(&frame(&json!("the user has not allowed it")))
+    let mut wish: Value = serde_json::from_slice(&wish)?;
+    let mut kept = KEPT.lock().unwrap();
+    if wish.is_null() {
+        *kept = None;
+        return client.write_all(&frame(&Value::Null));
     }
+    if !ALLOWED.load(Ordering::Relaxed) {
+        return client.write_all(&frame(&json!("the user has not allowed it")));
+    }
+    let another = wish["another"].take() == true;
+    if another || kept.as_ref().is_none_or(|(old, _)| *old != wish) {
+        while kept.is_none() && device().is_some() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let device = establish(&wish)?;
+        *kept = Some((wish, device));
+    }
+    pass_on(&client, &frame(&Value::Null), &kept.as_ref().unwrap().1)
 }
 
 /// Does what Android's `VpnService.Builder.establish()` does. The new VPN takes over from the one that
@@ -101,6 +121,8 @@ fn answer(mut client: UnixStream) -> io::Result<()> {
 fn establish(wish: &Value) -> io::Result<OwnedFd> {
     let mut current = CURRENT.lock().unwrap();
     let (device, name) = tunnel()?;
+    // Then Android would leave everything as it is, and all routes have gone with the last device.
+    assert!(current.as_ref() != Some(&name), "Android would take the new VPN for the last one");
     let table = TABLES + name.strip_prefix("tun").unwrap().parse::<u32>().unwrap();
     let ipv6 = wish["ipv6"] == true;
     run(&format!("ip addr add {PHONE}/30 dev {name}"));
@@ -183,7 +205,7 @@ fn tunnel() -> io::Result<(OwnedFd, String)> {
     Ok((device.into(), name.collect()))
 }
 
-/// Sends `message` together with `device`, and keeps no copy of it.
+/// Sends `message` together with `device`.
 fn pass_on(client: &UnixStream, message: &[u8], device: &OwnedFd) -> io::Result<()> {
     const SPACE: usize = unsafe { libc::CMSG_SPACE(4) } as usize;
     let mut control = [0u64; SPACE.div_ceil(8)];
