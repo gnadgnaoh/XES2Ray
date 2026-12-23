@@ -11,6 +11,11 @@ enum class Mode {
 
     /** Root: BPF programs lead connections to bpf2socks, which passes them on to Xray. */
     @SerialName("bpf2socks") Bpf2socks,
+
+    /** The app opens a VPN that ends in Xray. This is the only one that works without root. */
+    @SerialName("vpn") Vpn;
+
+    val needsRoot get() = this != Vpn
 }
 
 /** Networks on which the proxy is active. */

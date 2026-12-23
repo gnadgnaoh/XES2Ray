@@ -132,6 +132,18 @@ class XrayConfigTest {
     }
 
     @Test
+    fun `other questions of a vpn go to a server that can be asked in the usual way`() {
+        fun asked(vararg servers: String): String? {
+            val config = config(Settings(Mode.Vpn, dns = Dns(servers.toList()))).of(links.getValue("ws"))
+            assertNull(Xray.complaint(config))
+            return config.list("outbounds").first { it.text("tag") == "dns" }.text("settings.rewriteAddress")
+        }
+        assertEquals("1.1.1.1", asked())
+        assertEquals("9.9.9.9", asked("https://dns.google/dns-query", "tcp://9.9.9.9"))
+        assertEquals("1.1.1.1", asked("https://dns.google/dns-query"))
+    }
+
+    @Test
     fun `apps that get no ipv6 are told of no such addresses`() {
         val servers = config(ipv6 = false).of(links.getValue("ws")).list("dns.servers")
         assertEquals(listOf("UseSystem", "UseIPv4", "UseIPv4"), servers.map { it.text("queryStrategy") })

@@ -1,0 +1,918 @@
+{
+  "a": {
+    "id": "e346f8b3053599b0",
+    "name": "a",
+    "config": {
+      "log": {
+        "access": "none",
+        "loglevel": "warning",
+        "dnsLog": false
+      },
+      "api": {
+        "tag": "api",
+        "listen": "/proc/self/cwd/api.sock,0600",
+        "services": [
+          "HandlerService",
+          "RoutingService"
+        ]
+      },
+      "metrics": {
+        "tag": "metrics"
+      },
+      "stats": {},
+      "policy": {
+        "levels": {
+          "0": {
+            "connIdle": 1800
+          },
+          "1": {
+            "connIdle": 5
+          }
+        },
+        "system": {
+          "statsOutboundUplink": true,
+          "statsOutboundDownlink": true
+        }
+      },
+      "dns": {
+        "tag": "dns-remote",
+        "hosts": {
+          "xes2ray.test": "10.9.8.7"
+        },
+        "servers": [
+          {
+            "tag": "dns-direct",
+            "address": "localhost",
+            "domains": [
+              "full:conn1.coloros.com",
+              "full:conn1.oppomobile.com",
+              "full:conn2.coloros.com",
+              "full:conn2.oppomobile.com",
+              "full:connect.rom.miui.com",
+              "full:connectivitycheck.android.com",
+              "full:connectivitycheck.grapheneos.network",
+              "full:connectivitycheck.gstatic.com",
+              "full:connectivitycheck.platform.hicloud.com",
+              "full:wifi.vivo.com.cn"
+            ],
+            "skipFallback": true,
+            "finalQuery": true,
+            "queryStrategy": "UseSystem"
+          },
+          {
+            "tag": "dns-direct",
+            "address": "localhost",
+            "domains": [
+              "regexp:^[^.]+$",
+              "domain:local",
+              "domain:localdomain",
+              "domain:localhost",
+              "domain:lan",
+              "domain:home.arpa",
+              "domain:internal",
+              "domain:example",
+              "domain:invalid",
+              "domain:test",
+              "domain:in-addr.arpa",
+              "domain:ip6.arpa",
+              "domain:asusrouter.com",
+              "domain:fritz.box",
+              "domain:hiwifi.com",
+              "domain:homerouter.cpe",
+              "domain:leike.cc",
+              "domain:miwifi.com",
+              "domain:my.router",
+              "domain:mywifiext.net",
+              "domain:oasisauth.h3c.com",
+              "domain:orbilogin.com",
+              "domain:peiluyou.com",
+              "domain:phicomm.me",
+              "domain:router.asus.com",
+              "domain:router.ctc",
+              "domain:routerlogin.com",
+              "domain:routerlogin.net",
+              "domain:setmeup.arubanetworks.com",
+              "domain:tendawifi.com",
+              "domain:tplinkap.net",
+              "domain:tplinkmodem.net",
+              "domain:tplinkrepeater.net",
+              "domain:tplinkwifi.net",
+              "domain:tplogin.cn",
+              "domain:zte.home"
+            ],
+            "skipFallback": true,
+            "finalQuery": true,
+            "queryStrategy": "UseSystem"
+          },
+          {
+            "address": "1.1.1.1",
+            "timeoutMs": 3000
+          },
+          {
+            "address": "tcp://8.8.8.8",
+            "timeoutMs": 3000
+          }
+        ],
+        "serveStale": true,
+        "serveExpiredTTL": 86400
+      },
+      "inbounds": [
+        {
+          "tag": "tun",
+          "protocol": "tun",
+          "settings": {
+            "name": "tun0",
+            "MTU": 1500
+          },
+          "sniffing": {
+            "enabled": true,
+            "destOverride": [
+              "http",
+              "tls",
+              "quic"
+            ]
+          }
+        },
+        {
+          "tag": "metrics-in",
+          "listen": "/proc/self/cwd/metrics.sock,0600",
+          "protocol": "tunnel",
+          "settings": {
+            "allowedNetwork": "tcp",
+            "rewriteAddress": "127.0.0.1",
+            "rewritePort": 80
+          }
+        }
+      ],
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "10.77.0.1",
+            "port": 8001,
+            "id": "00000000-0000-4000-8000-000000000001",
+            "encryption": "none"
+          },
+          "tag": "px-a",
+          "streamSettings": {
+            "sockopt": {
+              "tcpKeepAliveIdle": 240,
+              "tcpKeepAliveInterval": 60,
+              "tcpUserTimeout": 30000
+            }
+          }
+        },
+        {
+          "tag": "direct",
+          "protocol": "freedom"
+        },
+        {
+          "tag": "block",
+          "protocol": "freedom",
+          "settings": {
+            "firewall": [
+              {
+                "action": "block",
+                "delay": 0
+              }
+            ]
+          }
+        },
+        {
+          "tag": "block-udp",
+          "protocol": "freedom",
+          "settings": {
+            "firewall": [
+              {
+                "action": "block"
+              }
+            ]
+          }
+        },
+        {
+          "tag": "dns",
+          "protocol": "dns",
+          "settings": {
+            "userLevel": 1,
+            "rewriteAddress": "1.1.1.1",
+            "rules": [
+              {
+                "action": "return",
+                "qType": "64-65"
+              },
+              {
+                "action": "hijack",
+                "qType": "1,28"
+              },
+              {
+                "action": "direct"
+              }
+            ]
+          },
+          "streamSettings": {
+            "sockopt": {
+              "dialerProxy": "dns-loop"
+            }
+          }
+        },
+        {
+          "tag": "dns-loop",
+          "protocol": "loopback",
+          "settings": {
+            "inboundTag": "dns-remote"
+          }
+        }
+      ],
+      "routing": {
+        "domainStrategy": "AsIs",
+        "balancers": [
+          {
+            "tag": "proxy",
+            "selector": [
+              "px-"
+            ]
+          }
+        ],
+        "rules": [
+          {
+            "outboundTag": "metrics",
+            "inboundTag": [
+              "metrics-in"
+            ]
+          },
+          {
+            "outboundTag": "block",
+            "ip": [
+              "192.0.2.1",
+              "2001:db8::1"
+            ],
+            "port": 9
+          },
+          {
+            "outboundTag": "direct",
+            "inboundTag": [
+              "dns-direct"
+            ]
+          },
+          {
+            "balancerTag": "proxy",
+            "inboundTag": [
+              "dns-remote"
+            ]
+          },
+          {
+            "outboundTag": "dns",
+            "port": 53
+          },
+          {
+            "balancerTag": "proxy",
+            "port": 853,
+            "domain": [
+              "regexp:."
+            ]
+          },
+          {
+            "outboundTag": "block",
+            "port": 853
+          },
+          {
+            "outboundTag": "direct",
+            "network": "tcp",
+            "port": "5228-5230"
+          },
+          {
+            "balancerTag": "proxy",
+            "network": "tcp,udp"
+          }
+        ]
+      }
+    },
+    "mode": "vpn",
+    "networks": "all",
+    "apps": [
+      "com.bank"
+    ],
+    "onlyApps": false,
+    "hotspot": false,
+    "ipv6": true,
+    "quic": true,
+    "directPorts": [
+      "5228:5230"
+    ],
+    "strict": false,
+    "autostart": false
+  },
+  "b": {
+    "id": "81bac164dca06844",
+    "name": "b",
+    "config": {
+      "log": {
+        "access": "none",
+        "loglevel": "warning",
+        "dnsLog": false
+      },
+      "api": {
+        "tag": "api",
+        "listen": "/proc/self/cwd/api.sock,0600",
+        "services": [
+          "HandlerService",
+          "RoutingService"
+        ]
+      },
+      "metrics": {
+        "tag": "metrics"
+      },
+      "stats": {},
+      "policy": {
+        "levels": {
+          "0": {
+            "connIdle": 1800
+          },
+          "1": {
+            "connIdle": 5
+          }
+        },
+        "system": {
+          "statsOutboundUplink": true,
+          "statsOutboundDownlink": true
+        }
+      },
+      "dns": {
+        "tag": "dns-remote",
+        "hosts": {
+          "xes2ray.test": "10.9.8.7"
+        },
+        "servers": [
+          {
+            "tag": "dns-direct",
+            "address": "localhost",
+            "domains": [
+              "full:conn1.coloros.com",
+              "full:conn1.oppomobile.com",
+              "full:conn2.coloros.com",
+              "full:conn2.oppomobile.com",
+              "full:connect.rom.miui.com",
+              "full:connectivitycheck.android.com",
+              "full:connectivitycheck.grapheneos.network",
+              "full:connectivitycheck.gstatic.com",
+              "full:connectivitycheck.platform.hicloud.com",
+              "full:wifi.vivo.com.cn"
+            ],
+            "skipFallback": true,
+            "finalQuery": true,
+            "queryStrategy": "UseSystem"
+          },
+          {
+            "tag": "dns-direct",
+            "address": "localhost",
+            "domains": [
+              "regexp:^[^.]+$",
+              "domain:local",
+              "domain:localdomain",
+              "domain:localhost",
+              "domain:lan",
+              "domain:home.arpa",
+              "domain:internal",
+              "domain:example",
+              "domain:invalid",
+              "domain:test",
+              "domain:in-addr.arpa",
+              "domain:ip6.arpa",
+              "domain:asusrouter.com",
+              "domain:fritz.box",
+              "domain:hiwifi.com",
+              "domain:homerouter.cpe",
+              "domain:leike.cc",
+              "domain:miwifi.com",
+              "domain:my.router",
+              "domain:mywifiext.net",
+              "domain:oasisauth.h3c.com",
+              "domain:orbilogin.com",
+              "domain:peiluyou.com",
+              "domain:phicomm.me",
+              "domain:router.asus.com",
+              "domain:router.ctc",
+              "domain:routerlogin.com",
+              "domain:routerlogin.net",
+              "domain:setmeup.arubanetworks.com",
+              "domain:tendawifi.com",
+              "domain:tplinkap.net",
+              "domain:tplinkmodem.net",
+              "domain:tplinkrepeater.net",
+              "domain:tplinkwifi.net",
+              "domain:tplogin.cn",
+              "domain:zte.home"
+            ],
+            "skipFallback": true,
+            "finalQuery": true,
+            "queryStrategy": "UseSystem"
+          },
+          {
+            "address": "1.1.1.1",
+            "timeoutMs": 3000
+          },
+          {
+            "address": "tcp://8.8.8.8",
+            "timeoutMs": 3000
+          }
+        ],
+        "serveStale": true,
+        "serveExpiredTTL": 86400
+      },
+      "inbounds": [
+        {
+          "tag": "tun",
+          "protocol": "tun",
+          "settings": {
+            "name": "tun0",
+            "MTU": 1500
+          },
+          "sniffing": {
+            "enabled": true,
+            "destOverride": [
+              "http",
+              "tls",
+              "quic"
+            ]
+          }
+        },
+        {
+          "tag": "metrics-in",
+          "listen": "/proc/self/cwd/metrics.sock,0600",
+          "protocol": "tunnel",
+          "settings": {
+            "allowedNetwork": "tcp",
+            "rewriteAddress": "127.0.0.1",
+            "rewritePort": 80
+          }
+        }
+      ],
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "10.77.0.1",
+            "port": 8002,
+            "id": "00000000-0000-4000-8000-000000000001",
+            "encryption": "none"
+          },
+          "tag": "px-b",
+          "streamSettings": {
+            "sockopt": {
+              "tcpKeepAliveIdle": 240,
+              "tcpKeepAliveInterval": 60,
+              "tcpUserTimeout": 30000
+            }
+          }
+        },
+        {
+          "tag": "direct",
+          "protocol": "freedom"
+        },
+        {
+          "tag": "block",
+          "protocol": "freedom",
+          "settings": {
+            "firewall": [
+              {
+                "action": "block",
+                "delay": 0
+              }
+            ]
+          }
+        },
+        {
+          "tag": "block-udp",
+          "protocol": "freedom",
+          "settings": {
+            "firewall": [
+              {
+                "action": "block"
+              }
+            ]
+          }
+        },
+        {
+          "tag": "dns",
+          "protocol": "dns",
+          "settings": {
+            "userLevel": 1,
+            "rewriteAddress": "1.1.1.1",
+            "rules": [
+              {
+                "action": "return",
+                "qType": "64-65"
+              },
+              {
+                "action": "hijack",
+                "qType": "1,28"
+              },
+              {
+                "action": "direct"
+              }
+            ]
+          },
+          "streamSettings": {
+            "sockopt": {
+              "dialerProxy": "dns-loop"
+            }
+          }
+        },
+        {
+          "tag": "dns-loop",
+          "protocol": "loopback",
+          "settings": {
+            "inboundTag": "dns-remote"
+          }
+        }
+      ],
+      "routing": {
+        "domainStrategy": "AsIs",
+        "balancers": [
+          {
+            "tag": "proxy",
+            "selector": [
+              "px-"
+            ]
+          }
+        ],
+        "rules": [
+          {
+            "outboundTag": "metrics",
+            "inboundTag": [
+              "metrics-in"
+            ]
+          },
+          {
+            "outboundTag": "block",
+            "ip": [
+              "192.0.2.1",
+              "2001:db8::1"
+            ],
+            "port": 9
+          },
+          {
+            "outboundTag": "direct",
+            "inboundTag": [
+              "dns-direct"
+            ]
+          },
+          {
+            "balancerTag": "proxy",
+            "inboundTag": [
+              "dns-remote"
+            ]
+          },
+          {
+            "outboundTag": "dns",
+            "port": 53
+          },
+          {
+            "balancerTag": "proxy",
+            "port": 853,
+            "domain": [
+              "regexp:."
+            ]
+          },
+          {
+            "outboundTag": "block",
+            "port": 853
+          },
+          {
+            "outboundTag": "direct",
+            "network": "tcp",
+            "port": "5228-5230"
+          },
+          {
+            "balancerTag": "proxy",
+            "network": "tcp,udp"
+          }
+        ]
+      }
+    },
+    "mode": "vpn",
+    "networks": "all",
+    "apps": [
+      "com.bank"
+    ],
+    "onlyApps": false,
+    "hotspot": false,
+    "ipv6": true,
+    "quic": true,
+    "directPorts": [
+      "5228:5230"
+    ],
+    "strict": false,
+    "autostart": false
+  },
+  "careful": {
+    "id": "1b72fd7824b82f8b",
+    "name": "a",
+    "config": {
+      "log": {
+        "access": "none",
+        "loglevel": "warning",
+        "dnsLog": false
+      },
+      "api": {
+        "tag": "api",
+        "listen": "/proc/self/cwd/api.sock,0600",
+        "services": [
+          "HandlerService",
+          "RoutingService"
+        ]
+      },
+      "metrics": {
+        "tag": "metrics"
+      },
+      "stats": {},
+      "policy": {
+        "levels": {
+          "0": {
+            "connIdle": 1800
+          },
+          "1": {
+            "connIdle": 5
+          }
+        },
+        "system": {
+          "statsOutboundUplink": true,
+          "statsOutboundDownlink": true
+        }
+      },
+      "dns": {
+        "tag": "dns-remote",
+        "hosts": {
+          "xes2ray.test": "10.9.8.7"
+        },
+        "servers": [
+          {
+            "tag": "dns-direct",
+            "address": "localhost",
+            "domains": [
+              "full:conn1.coloros.com",
+              "full:conn1.oppomobile.com",
+              "full:conn2.coloros.com",
+              "full:conn2.oppomobile.com",
+              "full:connect.rom.miui.com",
+              "full:connectivitycheck.android.com",
+              "full:connectivitycheck.grapheneos.network",
+              "full:connectivitycheck.gstatic.com",
+              "full:connectivitycheck.platform.hicloud.com",
+              "full:wifi.vivo.com.cn"
+            ],
+            "skipFallback": true,
+            "finalQuery": true,
+            "queryStrategy": "UseSystem"
+          },
+          {
+            "tag": "dns-direct",
+            "address": "localhost",
+            "domains": [
+              "regexp:^[^.]+$",
+              "domain:local",
+              "domain:localdomain",
+              "domain:localhost",
+              "domain:lan",
+              "domain:home.arpa",
+              "domain:internal",
+              "domain:example",
+              "domain:invalid",
+              "domain:test",
+              "domain:in-addr.arpa",
+              "domain:ip6.arpa",
+              "domain:asusrouter.com",
+              "domain:fritz.box",
+              "domain:hiwifi.com",
+              "domain:homerouter.cpe",
+              "domain:leike.cc",
+              "domain:miwifi.com",
+              "domain:my.router",
+              "domain:mywifiext.net",
+              "domain:oasisauth.h3c.com",
+              "domain:orbilogin.com",
+              "domain:peiluyou.com",
+              "domain:phicomm.me",
+              "domain:router.asus.com",
+              "domain:router.ctc",
+              "domain:routerlogin.com",
+              "domain:routerlogin.net",
+              "domain:setmeup.arubanetworks.com",
+              "domain:tendawifi.com",
+              "domain:tplinkap.net",
+              "domain:tplinkmodem.net",
+              "domain:tplinkrepeater.net",
+              "domain:tplinkwifi.net",
+              "domain:tplogin.cn",
+              "domain:zte.home"
+            ],
+            "skipFallback": true,
+            "finalQuery": true,
+            "queryStrategy": "UseSystem"
+          },
+          {
+            "address": "1.1.1.1",
+            "timeoutMs": 3000,
+            "queryStrategy": "UseIPv4"
+          },
+          {
+            "address": "tcp://8.8.8.8",
+            "timeoutMs": 3000,
+            "queryStrategy": "UseIPv4"
+          }
+        ],
+        "serveStale": true,
+        "serveExpiredTTL": 86400
+      },
+      "inbounds": [
+        {
+          "tag": "tun",
+          "protocol": "tun",
+          "settings": {
+            "name": "tun0",
+            "MTU": 1500
+          },
+          "sniffing": {
+            "enabled": true,
+            "destOverride": [
+              "http",
+              "tls",
+              "quic"
+            ]
+          }
+        },
+        {
+          "tag": "metrics-in",
+          "listen": "/proc/self/cwd/metrics.sock,0600",
+          "protocol": "tunnel",
+          "settings": {
+            "allowedNetwork": "tcp",
+            "rewriteAddress": "127.0.0.1",
+            "rewritePort": 80
+          }
+        }
+      ],
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "10.77.0.1",
+            "port": 8001,
+            "id": "00000000-0000-4000-8000-000000000001",
+            "encryption": "none"
+          },
+          "tag": "px-a",
+          "streamSettings": {
+            "sockopt": {
+              "tcpKeepAliveIdle": 240,
+              "tcpKeepAliveInterval": 60,
+              "tcpUserTimeout": 30000
+            }
+          }
+        },
+        {
+          "tag": "direct",
+          "protocol": "freedom"
+        },
+        {
+          "tag": "block",
+          "protocol": "freedom",
+          "settings": {
+            "firewall": [
+              {
+                "action": "block",
+                "delay": 0
+              }
+            ]
+          }
+        },
+        {
+          "tag": "block-udp",
+          "protocol": "freedom",
+          "settings": {
+            "firewall": [
+              {
+                "action": "block"
+              }
+            ]
+          }
+        },
+        {
+          "tag": "dns",
+          "protocol": "dns",
+          "settings": {
+            "userLevel": 1,
+            "rewriteAddress": "1.1.1.1",
+            "rules": [
+              {
+                "action": "return",
+                "qType": "64-65"
+              },
+              {
+                "action": "hijack",
+                "qType": "1,28"
+              },
+              {
+                "action": "direct"
+              }
+            ]
+          },
+          "streamSettings": {
+            "sockopt": {
+              "dialerProxy": "dns-loop"
+            }
+          }
+        },
+        {
+          "tag": "dns-loop",
+          "protocol": "loopback",
+          "settings": {
+            "inboundTag": "dns-remote"
+          }
+        }
+      ],
+      "routing": {
+        "domainStrategy": "AsIs",
+        "balancers": [
+          {
+            "tag": "proxy",
+            "selector": [
+              "px-"
+            ]
+          }
+        ],
+        "rules": [
+          {
+            "outboundTag": "metrics",
+            "inboundTag": [
+              "metrics-in"
+            ]
+          },
+          {
+            "outboundTag": "block",
+            "ip": [
+              "192.0.2.1",
+              "2001:db8::1"
+            ],
+            "port": 9
+          },
+          {
+            "outboundTag": "direct",
+            "inboundTag": [
+              "dns-direct"
+            ]
+          },
+          {
+            "balancerTag": "proxy",
+            "inboundTag": [
+              "dns-remote"
+            ]
+          },
+          {
+            "outboundTag": "dns",
+            "port": 53
+          },
+          {
+            "balancerTag": "proxy",
+            "port": 853,
+            "domain": [
+              "regexp:."
+            ]
+          },
+          {
+            "outboundTag": "block",
+            "port": 853
+          },
+          {
+            "outboundTag": "block-udp",
+            "network": "udp",
+            "port": 443
+          },
+          {
+            "outboundTag": "direct",
+            "network": "tcp",
+            "port": "5228-5230"
+          },
+          {
+            "balancerTag": "proxy",
+            "network": "tcp,udp"
+          }
+        ]
+      }
+    },
+    "mode": "vpn",
+    "networks": "all",
+    "apps": [
+      "com.bank"
+    ],
+    "onlyApps": false,
+    "hotspot": false,
+    "ipv6": false,
+    "quic": false,
+    "directPorts": [
+      "5228:5230"
+    ],
+    "strict": false,
+    "autostart": false
+  }
+}

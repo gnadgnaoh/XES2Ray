@@ -1,6 +1,6 @@
 {
   "a": {
-    "id": "c0ba441eabf71d88",
+    "id": "77ff631175cf29fc",
     "name": "a",
     "config": {
       "log": {
@@ -24,6 +24,9 @@
         "levels": {
           "0": {
             "connIdle": 1800
+          },
+          "1": {
+            "connIdle": 5
           }
         },
         "system": {
@@ -61,7 +64,7 @@
             "timeoutMs": 3000
           },
           {
-            "address": "8.8.8.8",
+            "address": "tcp://8.8.8.8",
             "timeoutMs": 3000
           }
         ],
@@ -147,7 +150,19 @@
           "tag": "dns",
           "protocol": "dns",
           "settings": {
+            "userLevel": 1,
             "rules": [
+              {
+                "action": "return",
+                "qType": "64-65"
+              },
+              {
+                "action": "hijack",
+                "qType": "1,28",
+                "domain": [
+                  "full:xes2ray.test"
+                ]
+              },
               {
                 "action": "direct",
                 "domain": [
@@ -161,21 +176,47 @@
                   "full:connectivitycheck.gstatic.com",
                   "full:connectivitycheck.platform.hicloud.com",
                   "full:wifi.vivo.com.cn",
+                  "regexp:^[^.]+$",
                   "domain:local",
+                  "domain:localdomain",
+                  "domain:localhost",
                   "domain:lan",
                   "domain:home.arpa",
+                  "domain:internal",
+                  "domain:example",
+                  "domain:invalid",
+                  "domain:test",
                   "domain:in-addr.arpa",
                   "domain:ip6.arpa",
-                  "regexp:^[^.]+$"
+                  "domain:asusrouter.com",
+                  "domain:fritz.box",
+                  "domain:hiwifi.com",
+                  "domain:homerouter.cpe",
+                  "domain:leike.cc",
+                  "domain:miwifi.com",
+                  "domain:my.router",
+                  "domain:mywifiext.net",
+                  "domain:oasisauth.h3c.com",
+                  "domain:orbilogin.com",
+                  "domain:peiluyou.com",
+                  "domain:phicomm.me",
+                  "domain:router.asus.com",
+                  "domain:router.ctc",
+                  "domain:routerlogin.com",
+                  "domain:routerlogin.net",
+                  "domain:setmeup.arubanetworks.com",
+                  "domain:tendawifi.com",
+                  "domain:tplinkap.net",
+                  "domain:tplinkmodem.net",
+                  "domain:tplinkrepeater.net",
+                  "domain:tplinkwifi.net",
+                  "domain:tplogin.cn",
+                  "domain:zte.home"
                 ]
               },
               {
                 "action": "hijack",
                 "qType": "1,28"
-              },
-              {
-                "action": "return",
-                "qType": "64-65"
               },
               {
                 "action": "direct"
@@ -264,7 +305,7 @@
     "autostart": false
   },
   "b": {
-    "id": "62cba6310e69723b",
+    "id": "b3e2ff436b8df59f",
     "name": "b",
     "config": {
       "log": {
@@ -288,6 +329,9 @@
         "levels": {
           "0": {
             "connIdle": 1800
+          },
+          "1": {
+            "connIdle": 5
           }
         },
         "system": {
@@ -325,7 +369,7 @@
             "timeoutMs": 3000
           },
           {
-            "address": "8.8.8.8",
+            "address": "tcp://8.8.8.8",
             "timeoutMs": 3000
           }
         ],
@@ -411,7 +455,19 @@
           "tag": "dns",
           "protocol": "dns",
           "settings": {
+            "userLevel": 1,
             "rules": [
+              {
+                "action": "return",
+                "qType": "64-65"
+              },
+              {
+                "action": "hijack",
+                "qType": "1,28",
+                "domain": [
+                  "full:xes2ray.test"
+                ]
+              },
               {
                 "action": "direct",
                 "domain": [
@@ -425,21 +481,47 @@
                   "full:connectivitycheck.gstatic.com",
                   "full:connectivitycheck.platform.hicloud.com",
                   "full:wifi.vivo.com.cn",
+                  "regexp:^[^.]+$",
                   "domain:local",
+                  "domain:localdomain",
+                  "domain:localhost",
                   "domain:lan",
                   "domain:home.arpa",
+                  "domain:internal",
+                  "domain:example",
+                  "domain:invalid",
+                  "domain:test",
                   "domain:in-addr.arpa",
                   "domain:ip6.arpa",
-                  "regexp:^[^.]+$"
+                  "domain:asusrouter.com",
+                  "domain:fritz.box",
+                  "domain:hiwifi.com",
+                  "domain:homerouter.cpe",
+                  "domain:leike.cc",
+                  "domain:miwifi.com",
+                  "domain:my.router",
+                  "domain:mywifiext.net",
+                  "domain:oasisauth.h3c.com",
+                  "domain:orbilogin.com",
+                  "domain:peiluyou.com",
+                  "domain:phicomm.me",
+                  "domain:router.asus.com",
+                  "domain:router.ctc",
+                  "domain:routerlogin.com",
+                  "domain:routerlogin.net",
+                  "domain:setmeup.arubanetworks.com",
+                  "domain:tendawifi.com",
+                  "domain:tplinkap.net",
+                  "domain:tplinkmodem.net",
+                  "domain:tplinkrepeater.net",
+                  "domain:tplinkwifi.net",
+                  "domain:tplogin.cn",
+                  "domain:zte.home"
                 ]
               },
               {
                 "action": "hijack",
                 "qType": "1,28"
-              },
-              {
-                "action": "return",
-                "qType": "64-65"
               },
               {
                 "action": "direct"
@@ -528,7 +610,7 @@
     "autostart": false
   },
   "careful": {
-    "id": "c649deaced5e58b9",
+    "id": "1980d4b5a01c36ce",
     "name": "a",
     "config": {
       "log": {
@@ -552,6 +634,9 @@
         "levels": {
           "0": {
             "connIdle": 1800
+          },
+          "1": {
+            "connIdle": 5
           }
         },
         "system": {
@@ -590,7 +675,7 @@
             "queryStrategy": "UseIPv4"
           },
           {
-            "address": "8.8.8.8",
+            "address": "tcp://8.8.8.8",
             "timeoutMs": 3000,
             "queryStrategy": "UseIPv4"
           }
@@ -677,7 +762,19 @@
           "tag": "dns",
           "protocol": "dns",
           "settings": {
+            "userLevel": 1,
             "rules": [
+              {
+                "action": "return",
+                "qType": "64-65"
+              },
+              {
+                "action": "hijack",
+                "qType": "1,28",
+                "domain": [
+                  "full:xes2ray.test"
+                ]
+              },
               {
                 "action": "direct",
                 "domain": [
@@ -691,21 +788,47 @@
                   "full:connectivitycheck.gstatic.com",
                   "full:connectivitycheck.platform.hicloud.com",
                   "full:wifi.vivo.com.cn",
+                  "regexp:^[^.]+$",
                   "domain:local",
+                  "domain:localdomain",
+                  "domain:localhost",
                   "domain:lan",
                   "domain:home.arpa",
+                  "domain:internal",
+                  "domain:example",
+                  "domain:invalid",
+                  "domain:test",
                   "domain:in-addr.arpa",
                   "domain:ip6.arpa",
-                  "regexp:^[^.]+$"
+                  "domain:asusrouter.com",
+                  "domain:fritz.box",
+                  "domain:hiwifi.com",
+                  "domain:homerouter.cpe",
+                  "domain:leike.cc",
+                  "domain:miwifi.com",
+                  "domain:my.router",
+                  "domain:mywifiext.net",
+                  "domain:oasisauth.h3c.com",
+                  "domain:orbilogin.com",
+                  "domain:peiluyou.com",
+                  "domain:phicomm.me",
+                  "domain:router.asus.com",
+                  "domain:router.ctc",
+                  "domain:routerlogin.com",
+                  "domain:routerlogin.net",
+                  "domain:setmeup.arubanetworks.com",
+                  "domain:tendawifi.com",
+                  "domain:tplinkap.net",
+                  "domain:tplinkmodem.net",
+                  "domain:tplinkrepeater.net",
+                  "domain:tplinkwifi.net",
+                  "domain:tplogin.cn",
+                  "domain:zte.home"
                 ]
               },
               {
                 "action": "hijack",
                 "qType": "1,28"
-              },
-              {
-                "action": "return",
-                "qType": "64-65"
               },
               {
                 "action": "direct"

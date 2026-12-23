@@ -166,6 +166,7 @@ private fun Headline(state: ProxyState, on: Boolean, mode: Mode) = Column(horizo
 fun nameOf(mode: Mode): String = when (mode) {
     Mode.Tproxy -> "TPROXY"
     Mode.Bpf2socks -> "BPF2SOCKS"
+    Mode.Vpn -> "VPN"
 }
 
 private val ticks = flow {

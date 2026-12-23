@@ -41,8 +41,12 @@ class XrayConfig(
             "metrics" to json("tag" to METRICS),
             "stats" to EmptyObject,
             "policy" to json(
-                // Apps that wait for messages send something every few minutes, some only twice an hour.
-                "levels" to json("0" to json("connIdle" to 1800)),
+                "levels" to json(
+                    // Apps that wait for messages send something every few minutes, some only twice an hour.
+                    "0" to json("connIdle" to 1800),
+                    // Each question comes from a port of its own. After this time Android asks again.
+                    "$QUESTIONS" to json("connIdle" to 5),
+                ),
                 "system" to json("statsOutboundUplink" to true, "statsOutboundDownlink" to true),
             ),
             "dns" to dns(names),
@@ -104,20 +108,32 @@ class XrayConfig(
         // Goes on for 30 to 90 seconds. Only the first packets of QUIC tell which name it is about, so
         // later ones would get through if Xray looked at them anew.
         json("tag" to BLOCK_UDP, "protocol" to "freedom", "settings" to json("firewall" to listOf(json("action" to "block")))),
-        json(
-            "tag" to DNS, "protocol" to "dns",
-            "settings" to json(
-                "rules" to listOf(
-                    // Goes on to the DNS server that was asked.
-                    json("action" to "direct", "domain" to names + LOCAL_NAMES),
-                    json("action" to "hijack", "qType" to "1,28"),
-                    // Without HTTPS and SVCB records apps do not try QUIC or ECH first.
-                    json("action" to "return", "qType" to "64-65"),
-                    json("action" to "direct"),
-                ),
+    ) + if (vpn) answersInVpn() else listOf(answers(names))
+
+    /** Answers questions about names in place of the DNS server that was asked. */
+    private fun answers(names: List<String>): JsonObject {
+        // To Xray a name alone would mean all that contain it here, but only this one among the hosts.
+        val hosts = settings.dns.hosts.keys.map { if (':' in it) it else "full:$it" }
+        val rules = listOfNotNull(
+            json("action" to "hijack", "qType" to "1,28", "domain" to hosts).takeIf { hosts.isNotEmpty() },
+            // Only that server knows them. Xray would ask Android, which would ask Xray.
+            json("action" to "direct", "domain" to names + LOCAL_NAMES),
+        )
+        return json("tag" to DNS, "protocol" to "dns", "settings" to json("userLevel" to QUESTIONS, "rules" to listOf(NO_HINTS) + rules + ANSWERS))
+    }
+
+    /** A VPN has no other DNS server. What Xray does not answer by itself goes through the proxy. */
+    private fun answersInVpn(): List<JsonObject> {
+        val server = remoteDns.firstNotNullOfOrNull(::addressOf) ?: USUAL_DNS.firstNotNullOf(::addressOf)
+        return listOf(
+            json(
+                "tag" to DNS, "protocol" to "dns",
+                "settings" to json("userLevel" to QUESTIONS, "rewriteAddress" to server, "rules" to listOf(NO_HINTS) + ANSWERS),
+                "streamSettings" to json("sockopt" to json("dialerProxy" to DNS_LOOP)),
             ),
-        ),
-    )
+            json("tag" to DNS_LOOP, "protocol" to "loopback", "settings" to json("inboundTag" to DNS_REMOTE)),
+        )
+    }
 
     private fun entrances(): List<JsonObject> {
         val sniffing = json("enabled" to true, "destOverride" to listOf("http", "tls", "quic"))
@@ -137,6 +153,9 @@ class XrayConfig(
                     "settings" to json("auth" to "noauth", "udp" to true), "sniffing" to sniffing,
                 ),
             )
+            Mode.Vpn -> listOf(
+                json("tag" to "tun", "protocol" to "tun", "settings" to json("name" to "tun0", "MTU" to MTU), "sniffing" to sniffing),
+            )
         }
     }
 
@@ -145,22 +164,29 @@ class XrayConfig(
         "settings" to json("allowedNetwork" to "tcp", "rewriteAddress" to "127.0.0.1", "rewritePort" to 80),
     )
 
-    private fun dns(names: List<String>): JsonObject {
-        val remote = settings.dns.remote.ifEmpty { listOf("1.1.1.1", "8.8.8.8") }
-        return json(
-            "tag" to DNS_REMOTE,
-            "hosts" to settings.dns.hosts.takeIf { it.isNotEmpty() },
-            "servers" to listOf(serverOfNetwork(names)) + remote.map { json("address" to it, "timeoutMs" to 3000, "queryStrategy" to "UseIPv4".takeIf { !ipv6 }) },
-            "serveStale" to true,
-            "serveExpiredTTL" to 86400,
-        )
-    }
+    private fun dns(names: List<String>): JsonObject = json(
+        "tag" to DNS_REMOTE,
+        "hosts" to settings.dns.hosts.takeIf { it.isNotEmpty() },
+        "servers" to listOf(serverOfNetwork(names)) +
+            (if (vpn) listOf(serverOfNetwork(LOCAL_NAMES, "localhost")) else emptyList()) +
+            remoteDns.map { json("address" to it, "timeoutMs" to 3000, "queryStrategy" to "UseIPv4".takeIf { !ipv6 }) },
+        "serveStale" to true,
+        "serveExpiredTTL" to 86400,
+    )
+
+    /** The DNS servers that are asked through the proxy. */
+    private val remoteDns get() = settings.dns.remote.ifEmpty { USUAL_DNS }
+
+    /** The address of a DNS server, if it can be asked in the usual way. */
+    private fun addressOf(server: String) = server.removePrefix("tcp://").removePrefix("udp://").takeIf(Checks::isIp)
 
     /** The DNS server that is asked without the proxy. */
-    private fun serverOfNetwork(names: List<String>) = json(
-        "tag" to DNS_DIRECT, "address" to settings.dns.direct.ifEmpty { "localhost" }, "domains" to names,
+    private fun serverOfNetwork(names: List<String>, server: String = settings.dns.direct.ifEmpty { "localhost" }) = json(
+        "tag" to DNS_DIRECT, "address" to server, "domains" to names,
         "skipFallback" to true, "finalQuery" to true, "queryStrategy" to "UseSystem",
     )
+
+    private val vpn get() = settings.mode == Mode.Vpn
 
     /**
      * Names that are asked at the DNS server of the network: those of servers, as the way to them must
@@ -223,6 +249,12 @@ class XrayConfig(
     companion object {
         const val PUSH_PORTS = "5228-5230"
 
+        /** Size of the packets in a VPN. */
+        const val MTU = 1500
+
+        /** Level in Xray's policy for questions about names. */
+        private const val QUESTIONS = 1
+
         /** Tags of the outbound of the server, and of those it goes through, start with these. */
         private const val SERVER = "px-"
         private const val HOP = "hop-"
@@ -234,11 +266,34 @@ class XrayConfig(
         private const val DNS = "dns"
         private const val DNS_REMOTE = "dns-remote"
         private const val DNS_DIRECT = "dns-direct"
+        private const val DNS_LOOP = "dns-loop"
         private const val METRICS = "metrics"
         private const val METRICS_DOOR = "metrics-in"
 
-        /** Names that only mean something in the network the phone is in. */
-        private val LOCAL_NAMES = listOf("domain:local", "domain:lan", "domain:home.arpa", "domain:in-addr.arpa", "domain:ip6.arpa", "regexp:^[^.]+$")
+        /** Some servers do not pass on UDP, so the second one is asked over TCP. */
+        private val USUAL_DNS = listOf("1.1.1.1", "tcp://8.8.8.8")
+
+        /** Xray looks for addresses itself, and leaves everything else to the DNS server. */
+        private val ANSWERS = listOf(json("action" to "hijack", "qType" to "1,28"), json("action" to "direct"))
+
+        /**
+         * Without HTTPS and SVCB records apps do not try QUIC or ECH first. The daemon asks for one to see
+         * whether it reaches Xray, so the answer must not depend on the name.
+         */
+        private val NO_HINTS = json("action" to "return", "qType" to "64-65")
+
+        /**
+         * Names that only mean something in the network the phone is in. Xray asks Android for most of
+         * the first ones, whatever the config says. The last ones are those of routers.
+         */
+        private val LOCAL_NAMES = listOf("regexp:^[^.]+$") + listOf(
+            "local", "localdomain", "localhost", "lan", "home.arpa", "internal", "example", "invalid", "test",
+            "in-addr.arpa", "ip6.arpa",
+            "asusrouter.com", "fritz.box", "hiwifi.com", "homerouter.cpe", "leike.cc", "miwifi.com", "my.router", "mywifiext.net",
+            "oasisauth.h3c.com", "orbilogin.com", "peiluyou.com", "phicomm.me", "router.asus.com", "router.ctc",
+            "routerlogin.com", "routerlogin.net", "setmeup.arubanetworks.com", "tendawifi.com", "tplinkap.net",
+            "tplinkmodem.net", "tplinkrepeater.net", "tplinkwifi.net", "tplogin.cn", "zte.home",
+        ).map { "domain:$it" }
 
         /** Names that phones ask for to find out whether a network wants them to log in. */
         private val LOGIN_CHECKS = listOf(
