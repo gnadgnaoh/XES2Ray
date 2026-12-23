@@ -34,7 +34,6 @@ import io.github.gnadgnaoh.xes2ray.R
 import io.github.gnadgnaoh.xes2ray.core.AppJson
 import io.github.gnadgnaoh.xes2ray.core.PrettyJson
 import io.github.gnadgnaoh.xes2ray.core.Text
-import io.github.gnadgnaoh.xes2ray.core.config.XrayConfig
 import io.github.gnadgnaoh.xes2ray.core.json
 import io.github.gnadgnaoh.xes2ray.core.link.tidy
 import io.github.gnadgnaoh.xes2ray.core.model.Library
@@ -153,7 +152,7 @@ private fun outboundIn(text: String): JsonObject? = try {
 
 /** What Xray itself has against the server. */
 private fun complaintOf(model: Model, library: Library, server: Server): String? = try {
-    model.xray.complaint(XrayConfig(library.settings, library.plus(server).servers, ipv6 = true).forChecks(listOf(server), "test.sock"))
+    model.xray.complaint(library, server)
 } catch (_: IOException) {
     // Without Xray nothing works, and that is said elsewhere.
     null

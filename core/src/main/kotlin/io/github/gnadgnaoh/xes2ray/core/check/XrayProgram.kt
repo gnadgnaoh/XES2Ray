@@ -1,5 +1,8 @@
 package io.github.gnadgnaoh.xes2ray.core.check
 
+import io.github.gnadgnaoh.xes2ray.core.config.XrayConfig
+import io.github.gnadgnaoh.xes2ray.core.model.Library
+import io.github.gnadgnaoh.xes2ray.core.model.Server
 import java.io.File
 import java.io.IOException
 import kotlin.concurrent.thread
@@ -16,6 +19,13 @@ class XrayProgram(private val file: File, private val environment: Map<String, S
         } finally {
             process.destroy()
         }
+    }
+
+    /** What it has against [server] with the settings and the other servers of [library]. */
+    fun complaint(library: Library, server: Server): String? {
+        val config = XrayConfig(library.settings, library.plus(server).servers, ipv6 = true)
+        // Nothing gets opened, but it has to look like a socket.
+        return complaint(config.forChecks(listOf(server), "/door"))
     }
 
     /** Starts Xray, and gives every line it prints to [read] on a thread of its own. */

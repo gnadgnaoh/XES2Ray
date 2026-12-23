@@ -7,6 +7,7 @@ import io.github.gnadgnaoh.xes2ray.core.link.VlessLink
 import io.github.gnadgnaoh.xes2ray.core.link.jsonOf
 import io.github.gnadgnaoh.xes2ray.core.model.Auto
 import io.github.gnadgnaoh.xes2ray.core.model.Dns
+import io.github.gnadgnaoh.xes2ray.core.model.Library
 import io.github.gnadgnaoh.xes2ray.core.model.LogLevel
 import io.github.gnadgnaoh.xes2ray.core.model.Mode
 import io.github.gnadgnaoh.xes2ray.core.model.Route
@@ -147,6 +148,15 @@ class XrayConfigTest {
     fun `apps that get no ipv6 are told of no such addresses`() {
         val servers = config(ipv6 = false).of(links.getValue("ws")).list("dns.servers")
         assertEquals(listOf("UseSystem", "UseIPv4", "UseIPv4"), servers.map { it.text("queryStrategy") })
+    }
+
+    @Test
+    fun `xray tells what it has against a server`() {
+        val good = links.getValue("ws")
+        assertNull(Xray.program.complaint(Library(), good))
+        assertNull(Xray.program.complaint(Library(servers = listOf(good)), links.getValue("vision").copy(via = "ws")))
+        val bad = good.copy(outbound = good.outbound.setting("settings.encryption", "nonsense"))
+        assertTrue(Xray.program.complaint(Library(), bad)!!.contains("nonsense"))
     }
 
     @Test
