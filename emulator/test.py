@@ -779,7 +779,10 @@ def only_through_proxy(only=True):
 
 def use_provider(name):
     """What the user does in the settings of Android."""
-    shell(f"settings put global private_dns_specifier {name}; settings put global private_dns_mode hostname")
+    shell(f"settings put global private_dns_specifier {name}")
+    # When Android hears of a second change too early, it forgets the addresses of the provider.
+    if not is_strict():
+        shell("settings put global private_dns_mode hostname")
 
 
 def allow(good):
