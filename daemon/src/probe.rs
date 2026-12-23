@@ -3,9 +3,10 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::route::Family;
+use crate::sys;
 
 /// Port for the TCP test. Xray is told to drop what arrives there.
 pub const PORT: u16 = 9;
@@ -44,10 +45,8 @@ pub fn udp(family: Family, user: u32) -> Verdict {
             if family == Family::V4 { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
         let socket = as_user(user, || UdpSocket::bind((any, 0)))?;
         socket.connect((address(family), 53))?;
-        socket.set_read_timeout(Some(LIMIT))?;
         socket.send(QUESTION)?;
-        let mut answer = [0; 512];
-        socket.recv(&mut answer).map(drop)
+        sys::read_until(&socket, &mut [0; 512], Instant::now() + LIMIT).map(drop)
     };
     verdict(ask())
 }

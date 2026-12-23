@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -68,8 +68,8 @@ impl Vpn {
 /// The answer is either the device, along with a message without content, or what has gone wrong.
 fn ask(wish: &Wish) -> Result<OwnedFd> {
     let mut app = UnixStream::connect(DOOR).context("the app does not answer")?;
-    app.set_read_timeout(Some(PATIENCE))?;
     app.write_all(&frame(&serde_json::to_value(wish)?))?;
+    let end = Instant::now() + PATIENCE;
     let (mut answer, mut device) = (Vec::new(), None);
     loop {
         if let Some(message) = take_message(&mut answer)? {
@@ -78,7 +78,7 @@ fn ask(wish: &Wish) -> Result<OwnedFd> {
                 _ => device.context("the app did not pass it on"),
             };
         }
-        let (count, passed) = sys::receive(&app, &mut answer).context("the app does not answer")?;
+        let (count, passed) = sys::receive(&app, &mut answer, end).context("the app does not answer")?;
         device = passed.or(device);
         if count == 0 {
             bail!("the app has gone");

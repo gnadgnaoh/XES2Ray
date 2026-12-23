@@ -37,13 +37,7 @@ impl Poll {
     /// Waits until something can be read or `deadline` has passed. The clock behind it stands still
     /// while the phone sleeps, so waiting never wakes it up.
     pub fn wait(&self, deadline: Option<Instant>) -> io::Result<Vec<u64>> {
-        let timeout = match deadline {
-            // Rounded up, or the last millisecond would be spent spinning.
-            Some(at) => {
-                at.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000).min(i32::MAX as u128) as i32
-            }
-            None => -1,
-        };
+        let timeout = deadline.map_or(-1, milliseconds);
         let mut events = [libc::epoll_event { events: 0, u64: 0 }; 16];
         match check(unsafe { libc::epoll_wait(self.0.as_raw_fd(), events.as_mut_ptr(), events.len() as i32, timeout) })
         {
@@ -52,6 +46,11 @@ impl Poll {
             Err(e) => Err(e),
         }
     }
+}
+
+/// How long it is until then. Rounded up, or the last millisecond would be spent spinning.
+fn milliseconds(end: Instant) -> i32 {
+    end.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000).min(i32::MAX as u128) as i32
 }
 
 /// Delivers `signals` through a descriptor instead of a handler.
@@ -105,6 +104,27 @@ pub fn read_available(fd: &impl AsRawFd, into: &mut Vec<u8>) -> io::Result<usize
     }
 }
 
+/// Waits until `fd` is ready for `events`, or gives up at `end`. A socket with a limit of its own may do so
+/// too early, such as when the phone falls asleep.
+fn wait(fd: &impl AsRawFd, events: libc::c_short, end: Instant) -> io::Result<()> {
+    let mut event = libc::pollfd { fd: fd.as_raw_fd(), events, revents: 0 };
+    loop {
+        match check(unsafe { libc::poll(&mut event, 1, milliseconds(end)) }) {
+            Ok(0) => return Err(io::ErrorKind::TimedOut.into()),
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Reads as soon as there is something, but does not wait longer than until `end`.
+pub fn read_until(fd: &impl AsRawFd, into: &mut [u8], end: Instant) -> io::Result<usize> {
+    wait(fd, libc::POLLIN, end)?;
+    let count = unsafe { libc::read(fd.as_raw_fd(), into.as_mut_ptr().cast(), into.len()) };
+    check(count as i32).map(|count| count as usize)
+}
+
 /// Writes everything to a descriptor that does not block. Without room for more it waits, but not
 /// longer than `patience`.
 pub fn write_all(fd: &impl AsRawFd, mut bytes: &[u8], patience: Duration) -> io::Result<()> {
@@ -118,16 +138,13 @@ pub fn write_all(fd: &impl AsRawFd, mut bytes: &[u8], patience: Duration) -> io:
         if error.kind() != io::ErrorKind::WouldBlock {
             return Err(error);
         }
-        let mut room = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
-        if check(unsafe { libc::poll(&mut room, 1, patience.as_millis() as i32) })? == 0 {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
+        wait(fd, libc::POLLOUT, Instant::now() + patience)?;
     }
     Ok(())
 }
 
-/// Waits for bytes from a Unix socket, and for the descriptor that may come along with them.
-pub fn receive(socket: &impl AsRawFd, into: &mut Vec<u8>) -> io::Result<(usize, Option<OwnedFd>)> {
+/// Waits for bytes from a Unix socket until `end`, and for the descriptor that may come along with them.
+pub fn receive(socket: &impl AsRawFd, into: &mut Vec<u8>, end: Instant) -> io::Result<(usize, Option<OwnedFd>)> {
     const SPACE: usize = unsafe { libc::CMSG_SPACE(size_of::<RawFd>() as u32) } as usize;
     #[repr(C, align(8))]
     struct Control([u8; SPACE]);
@@ -139,6 +156,7 @@ pub fn receive(socket: &impl AsRawFd, into: &mut Vec<u8>) -> io::Result<(usize, 
     message.msg_iovlen = 1;
     message.msg_control = control.0.as_mut_ptr().cast();
     message.msg_controllen = SPACE as _;
+    wait(socket, libc::POLLIN, end)?;
     let count = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut message, libc::MSG_CMSG_CLOEXEC) };
     check(count as i32)?;
     into.extend_from_slice(&chunk[..count as usize]);

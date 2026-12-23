@@ -6,7 +6,7 @@
 //! a DNS server that passes its questions on to Android.
 
 use std::collections::BTreeMap;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::os::unix::net::UnixStream;
 use std::thread;
@@ -60,17 +60,13 @@ pub fn ask(name: &str, kind: Kind, source: Source) -> io::Result<UnixStream> {
 }
 
 /// Whether Android finds an address before `end`.
-pub fn is_found(mut android: UnixStream, end: Instant) -> bool {
+pub fn is_found(android: UnixStream, end: Instant) -> bool {
     let (mut heard, mut chunk) = (Vec::new(), [0; 1024]);
     loop {
         if let Some(answer) = understand(&heard) {
             return matches!(answer, Answer::Addresses(found) if !found.is_empty());
         }
-        let left = end.saturating_duration_since(Instant::now());
-        if left.is_zero() || android.set_read_timeout(Some(left)).is_err() {
-            return false;
-        }
-        match android.read(&mut chunk) {
+        match sys::read_until(&android, &mut chunk, end) {
             Ok(count) if count > 0 => heard.extend_from_slice(&chunk[..count]),
             _ => return false,
         }
