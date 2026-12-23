@@ -11,6 +11,7 @@ import re
 import socket
 import sys
 import threading
+import time
 
 
 def encoded(name):
@@ -37,6 +38,7 @@ def known(name):
 def answer(question, client):
     # The type and the class come after the name. There may be more, which nobody needs.
     end = question.index(b"\0", 12) + 5
+    print(time.strftime("%H:%M:%S"), client[1], question[13:end - 5], question[end - 3], flush=True)
     if address := known(question[12:end - 4].lower()):
         found = question[end - 3] == ADDRESS
         head = question[:2] + bytes([0x81, 0x80, 0, 1, 0, found, 0, 0, 0, 0]) + question[12:end]

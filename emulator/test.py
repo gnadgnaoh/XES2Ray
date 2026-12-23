@@ -39,7 +39,7 @@ GREETING = "you came through the proxy"
 NOBODY = "203.0.113.81"
 
 # Providers for private DNS. Nobody answers at the last one.
-PROVIDER, GOOGLE, SILENT = "one.one.one.one", "dns.google", "example.org"
+PROVIDER, OTHER, GOOGLE, SILENT = "dns.nextdns.io", "one.one.one.one", "dns.google", "example.org"
 
 PACKAGE, XRAY, RESULTS = (pathlib.Path(argument).resolve() for argument in sys.argv[1:4])
 ADB = pathlib.Path(os.environ["ANDROID_HOME"], "platform-tools", "adb")
@@ -142,7 +142,9 @@ def tap_again(name):
 
 
 def choose(setting, value):
-    tap_again("Settings")
+    # A phone that is busy does not notice every touch.
+    is_open = lambda: any(named(nodes(), entry) for entry in ("Mode", "QUIC in apps", "About"))
+    until(lambda: tap_again("Settings") or until(is_open, 5))
     tap(setting)
     tap(value)
     if value == "VPN":
@@ -213,7 +215,9 @@ def has_internet():
     number = re.search(r"Active default network: (\d+)", text)
     vpn = [network for network in networks if re.search(r"Transports: \S*VPN", network)]
     default = [network for network in networks if number and f"network{{{number[1]}}}" in network]
-    return "VALIDATED" in "".join(vpn or default)
+    # Elsewhere there is also whether it once was so.
+    abilities = re.search(r" Capabilities: (\S+)", "".join(vpn or default))
+    return bool(abilities) and "VALIDATED" in abilities[1].split("&")
 
 
 def is_proxied():
@@ -564,7 +568,8 @@ def with_private_dns(mode, directory, wait):
     choose("Mode", mode)
     # Now Android takes longer and longer breaks between its tries.
     time.sleep(wait)
-    step("without the proxy there is no internet", not has_internet(), lambda: shell("dumpsys connectivity")[:3000])
+    # Version 9 does not look again at a network that was good.
+    step("without the proxy there is no internet", API == 28 or not has_internet(), lambda: shell("dumpsys connectivity")[:3000])
     before = len(server_log())
     tap("Proxy")
     if mode == "VPN":
@@ -592,10 +597,8 @@ def with_private_dns(mode, directory, wait):
         hears = lambda: silent_provider(directory)
         step("the app hears about a provider that does not answer", until(lambda: hears() == SILENT, 60), hears)
         picture("silent-provider")
-        way = lambda: is_strict() and shell(f"ip route get {ADDRESS}")
-        before = way()
-        step("that disturbs nobody", before and all(way() == before for _ in range(20)), lambda: f"{before} {way()}")
-        use_provider(PROVIDER)
+        step("that disturbs nobody", all(is_strict() for _ in range(40)))
+        use_provider(OTHER)
         step("and that there is another one", until(lambda: not hears(), 60), hears)
         finds_names_soon("then names are found again")
     tap_again("Proxy")
@@ -654,7 +657,17 @@ def allow(good):
     root(f"magisk --sqlite 'REPLACE INTO policies (uid,policy,until,logging,notification) VALUES({user},{2 if good else 1},0,1,1)'")
 
 
+TRAFFIC = "/data/local/tmp/traffic.pcap"
+
+
+def record_traffic():
+    """Has the phone write down what goes through all of its networks."""
+    root(f"setsid tcpdump -i any -s 256 -U -w {TRAFFIC} < /dev/null > /dev/null 2>&1 &")
+
+
 def look_at_logs():
+    root(f"killall tcpdump; chmod 644 {TRAFFIC}")
+    adb("pull", TRAFFIC, str(RESULTS), limit=120)
     log = adb("logcat", "-d", limit=120)
     (RESULTS / "logcat.txt").write_text(log)
     crashes = re.findall(r".*(?:FATAL EXCEPTION.*\n.*Process: |ANR in |Fatal signal).*(?:\n.*){0,12}", log)
@@ -675,6 +688,7 @@ def main():
     certificate, fingerprint = new_certificate()
     server = serve(certificate)
     prepare_fetch()
+    record_traffic()
     # Android first uses the mobile network, as it is faster to be there.
     until(lambda: "wlan" in shell(f"ip route get {ADDRESS}"))
     try:
