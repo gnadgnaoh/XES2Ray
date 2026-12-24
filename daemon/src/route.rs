@@ -78,7 +78,7 @@ fn proxy_rule(kind: u16, flags: i32, family: Family) -> Request {
 }
 
 /// Everything counts as an address of the phone, so marked packets come back in through loopback.
-/// The way to Xray: back into the phone, or out through a device.
+/// The way to the core: back into the phone, or out through a device.
 fn proxy_route(kind: u16, flags: i32, family: Family, device: Option<u32>) -> Request {
     let Some(device) = device else { return local_route(kind, flags, family, 0, TABLE) };
     let header = header(family, 0, TABLE, PROTOCOL, libc::RT_SCOPE_LINK, libc::RTN_UNICAST, 0);

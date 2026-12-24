@@ -1,8 +1,8 @@
 //! Asks Android for the addresses of names.
 //!
-//! Xray has to find its server before anything can go through the proxy. Where the user has chosen a
+//! The core has to find its server before anything can go through the proxy. Where the user has chosen a
 //! provider for private DNS, Android asks only this one, and it does so through the proxy. For what has
-//! to work before that, Android itself asks the DNS servers of the network. We do the same for Xray, as
+//! to work before that, Android itself asks the DNS servers of the network. We do the same for the core, as
 //! a DNS server that passes its questions on to Android.
 //!
 //! On a weak network an answer may get lost, and Android only asks again after five seconds. Without the
@@ -122,7 +122,7 @@ fn number(from: &mut &[u8]) -> Option<u32> {
     take(from, 4)?.first_chunk().map(|bytes| u32::from_be_bytes(*bytes))
 }
 
-/// The DNS server for Xray, which ends together with this.
+/// The DNS server for the core, which ends together with this.
 pub struct Names {
     pub address: SocketAddr,
     /// The other end tells the thread when this one is closed.
@@ -175,7 +175,7 @@ struct Waiting {
 impl Waiting {
     const USUAL: Duration = Duration::from_secs(1);
 
-    /// Xray does not wait this long.
+    /// The core does not wait this long.
     const LONGEST: Duration = Duration::from_secs(15);
 
     /// When something has to happen without an answer of Android.

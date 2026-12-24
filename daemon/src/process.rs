@@ -298,7 +298,7 @@ fn confine(rights: Rights, memory: u64, parent: u32) -> io::Result<()> {
 ///
 /// Android forbids apps some system calls. In some versions of KernelSU a program that an app runs as
 /// root gets rid of that only until it forbids something itself. Then it cannot become another user any
-/// more, so this comes after that. Xray also runs under the rules for apps, as it does without root.
+/// more, so this comes after that. The core also runs under the rules for apps, as it does without root.
 fn forbid_sharing_ports() -> io::Result<()> {
     /// The instructions, which all need one number.
     const LOAD: u16 = 0x20;

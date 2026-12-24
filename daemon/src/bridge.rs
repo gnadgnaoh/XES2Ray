@@ -1,7 +1,7 @@
-//! bpf2socks, the way to Xray for kernels without TPROXY.
+//! bpf2socks, the way to the core for kernels without TPROXY.
 //!
 //! Its programs in the kernel change where a socket connects to before there is any packet. What
-//! arrives instead at bpf2socks is passed on to Xray as SOCKS5.
+//! arrives instead at bpf2socks is passed on to the core as SOCKS5.
 
 use std::fs;
 use std::io;
@@ -49,7 +49,7 @@ pub fn hotspot_programs() -> [PathBuf; 2] {
 /// What it works for. It cannot change that while it runs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Task {
-    /// Port where Xray talks SOCKS.
+    /// Port where the core talks SOCKS.
     pub socks: u16,
     /// Ranges of user IDs, and whether they are the only ones that use the proxy or the only ones that do not.
     pub users: Vec<(u32, u32)>,

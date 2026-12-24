@@ -20,8 +20,8 @@ use crate::route::{EXPLICIT, Family, NET_ID, TO_PROXY};
 use crate::sys;
 use crate::tun::DEVICE;
 
-/// Mark of every packet Xray sends. Its sockets carry it until the very last packet, also after
-/// Xray has closed them and nothing else tells whose they are.
+/// Mark of every packet the core sends. Its sockets carry it until the very last packet, also after
+/// the core has closed them and nothing else tells whose they are.
 pub const FROM_PROXY: u32 = 1 << 22;
 
 /// Mark of packets that are turned away so that apps try something else at once.
@@ -61,7 +61,7 @@ const OURS: &str = "XES_";
 
 const NAT: &str = "nat";
 
-/// How connections get to Xray.
+/// How connections get to the core.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Entrance {
     /// The kernel hands them over at this port, and DNS at the one that belongs to it. Not every kernel
@@ -69,7 +69,7 @@ pub enum Entrance {
     Tproxy { port: u16, ipv6: bool },
     /// The same, but TCP over IPv4 gets this port as its new destination.
     Redirect { port: u16, ipv6: bool },
-    /// They leave through a device of our own. Who reads from it leads them to Xray.
+    /// They leave through a device of our own. Who reads from it leads them to the core.
     Device { ipv6: bool },
     /// bpf2socks takes them at this port before there is a packet. What still gets here has slipped
     /// through and is refused.
@@ -114,7 +114,7 @@ impl Policy {
         matches!(self.entrance, Entrance::Device { .. })
     }
 
-    /// Whether marked packets get to Xray.
+    /// Whether marked packets get to the core.
     fn leads(&self, family: Family) -> bool {
         let device = matches!(self.entrance, Entrance::Device { ipv6 } if ipv6 || family == Family::V4);
         device || self.port(family).is_some()
@@ -310,16 +310,16 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
 
     let mut table = Table::new("mangle");
     table.chain("XES_MARK", &[&format!("-j MARK --set-xmark {TO_PROXY:#x}/{:#x}", TO_PROXY | FROM_PROXY)]);
-    // The kernel answers with the mark of what it answers to. Here it speaks for Xray.
+    // The kernel answers with the mark of what it answers to. Here it speaks for the core.
     let unmark = format!("-j MARK --set-xmark {FROM_PROXY:#x}/{:#x}", OUR_MARKS | FROM_PROXY);
     table.chain("XES_UNMARK", &[&unmark]);
     table.chain("XES_REFUSE", &[&format!("-j MARK --set-xmark {REFUSED:#x}/{REFUSED:#x}")]);
     table.chain("XES_DIRECT", &[&format!("-j CONNMARK --set-xmark {direct:#x}/{VERDICT:#x}")]);
     table.chain("XES_PROXY", &[&format!("-j CONNMARK --set-xmark {proxied:#x}/{VERDICT:#x}"), "-j XES_MARK"]);
 
-    // When Xray says goodbye to an app that is gone already, the kernel answers with the mark of Xray, but
-    // from no socket of it. That is meant for Xray, and shows by the verdict of its connection, as those
-    // that Xray has opened do not have one. If the kernel has forgotten the connection by then, it either
+    // When the core says goodbye to an app that is gone already, the kernel answers with the mark of the core, but
+    // from no socket of it. That is meant for the core, and shows by the verdict of its connection, as those
+    // that the core has opened do not have one. If the kernel has forgotten the connection by then, it either
     // takes the goodbye for the start of a new one, or does not know what to make of it.
     table.chain(
         "XES_XRAY",
@@ -538,7 +538,7 @@ fn filter(family: Family, policy: &Policy, network: &Network) -> Table {
         }
     }
     if let Entrance::Redirect { port, .. } = policy.entrance {
-        // For clients of the hotspot Xray listens at every address, also at those of IPv6.
+        // For clients of the hotspot the core listens at every address, also at those of IPv6.
         let ours = format!("-p tcp --dport {port}");
         table.enter("OUTPUT", format_args!("-o lo {ours} -j XES_REJECT"));
         let marked = format!("--mark {TO_PROXY:#x}/{TO_PROXY:#x}");

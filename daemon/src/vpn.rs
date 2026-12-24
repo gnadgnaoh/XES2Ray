@@ -125,7 +125,7 @@ impl Vpn {
         Ok(())
     }
 
-    /// Once also Xray has closed the device, apps have the network that they had before.
+    /// Once also the core has closed the device, apps have the network that they had before.
     pub fn close(&mut self) {
         self.tunnel = None;
         if !matches!(self.state, State::Closed) {

@@ -29,7 +29,7 @@ impl AsFd for Device {
 impl Device {
     /// It is there as long as someone has its file open.
     pub fn open() -> Result<Self> {
-        // An Xray that has just ended may still hold the last one.
+        // A core that has just ended may still hold the last one.
         let mut tries = 0..40;
         loop {
             match create() {

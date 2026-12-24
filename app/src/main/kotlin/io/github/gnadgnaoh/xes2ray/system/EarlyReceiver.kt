@@ -9,6 +9,7 @@ import io.github.gnadgnaoh.xes2ray.proxy.finish
 import java.io.File
 import java.io.IOException
 import kotlin.concurrent.thread
+import kotlin.system.exitProcess
 
 /**
  * Has the daemon go on while the phone still waits to be unlocked for the first time. Until then nobody can
@@ -16,19 +17,25 @@ import kotlin.concurrent.thread
  */
 class EarlyReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != Intent.ACTION_LOCKED_BOOT_COMPLETED || !markIn(context).exists()) return
         val result = goAsync()
         thread {
             try {
-                (context.applicationContext as App).daemon("boot").use { it.finish() }
+                if (intent.action == Intent.ACTION_LOCKED_BOOT_COMPLETED && markIn(context).exists()) {
+                    (context.applicationContext as App).daemon("boot").use { it.finish() }
+                }
             } catch (e: IOException) {
                 Log.w("XES2Ray", "no root", e)
             }
             result.finish()
+            // This process has nothing else to do, and Android would keep it in memory.
+            leave()
         }
     }
 
     companion object {
+        /** Tests have no other process for this. */
+        var leave: () -> Unit = { exitProcess(0) }
+
         /** It is there if the daemon has to start with the phone. This place can always be read. */
         private fun markIn(context: Context) = File(context.createDeviceProtectedStorageContext().noBackupFilesDir, "starts")
 

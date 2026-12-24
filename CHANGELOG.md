@@ -1,5 +1,15 @@
 # Thay đổi
 
+## 0.3.0
+
+- **XES2Ray Core:** lõi mới, viết riêng cho điện thoại bằng Rust, giờ là lõi mặc định của cả sáu chế độ và của mục Thử máy chủ. Nó ít tốn RAM và CPU hơn, và ít đánh thức máy hơn. Xray vẫn chọn được trong Cài đặt → Lõi.
+- Máy chủ cần thứ mà lõi mới chưa có thì tự chạy bằng Xray. Trang chính nói rõ đang dùng lõi nào và vì sao.
+- Lõi có trang nhật ký riêng. Khi lõi gặp lỗi, trang chính báo ngay và có nút Dùng tạm Xray.
+- QUIC bị chặn thì app biết sau vài chục mili giây và chuyển sang TCP, thay vì đợi 3 đến 4 giây. Đúng cho mọi chế độ, kể cả BPF2SOCKS và VPN.
+- Kết nối chết được nhận ra nhanh hơn nhiều sau khi máy ngủ, đổi mạng hoặc máy chủ khởi động lại; những gì chưa kịp gửi đi được gửi lại trên kết nối mới.
+- Khi hai app lần lượt dùng cùng một cổng UDP, gói tin của app sau không còn đi theo đường của app trước.
+- Máy chủ bật Sniffing kèm Route Only chạy đúng với DNS riêng tư.
+
 ## 0.2.0
 
 - Thêm ba chế độ root: **REDIRECT + TPROXY**, **TUN** và **TUN2SOCKS**. App giờ có đủ sáu chế độ.

@@ -333,7 +333,7 @@ impl Root {
 
     /// Leaves the phone as it was before.
     pub fn clear(&mut self, state: &mut State) {
-        // Without Xray the rules would leave apps without a network.
+        // Without the core the rules would leave apps without a network.
         for _ in 0..3 {
             match self.kernel.follow(None) {
                 Ok(()) => break,

@@ -1,4 +1,4 @@
-//! Tries out whether the kernel really hands connections to Xray. Its version or a list of its
+//! Tries out whether the kernel really hands connections to the core. Its version or a list of its
 //! features does not tell: some kernels accept every rule and then ignore it.
 
 use std::io;
@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::route::Family;
 use crate::sys;
 
-/// A port for tests. Xray is told to drop TCP that arrives there, and to answer DNS.
+/// A port for tests. The core is told to drop TCP that arrives there, and to answer DNS.
 pub const PORT: u16 = 9;
 
 const LIMIT: Duration = Duration::from_secs(2);
@@ -32,13 +32,13 @@ pub enum Verdict {
 /// A test for connections that a user opens to a port.
 pub type Test = fn(Family, u32, u16) -> Verdict;
 
-/// Opens a connection as `user`. Xray answers it no matter whether the server can be reached.
+/// Opens a connection as `user`. The core answers it no matter whether the server can be reached.
 pub fn tcp(family: Family, user: u32, port: u16) -> Verdict {
     let address = SocketAddr::new(address(family), port);
     verdict(as_user(user, || TcpStream::connect_timeout(&address, LIMIT)).map(drop))
 }
 
-/// Asks for a kind of DNS record that Xray answers by itself.
+/// Asks for a kind of DNS record that the core answers by itself.
 pub fn udp(family: Family, user: u32, port: u16) -> Verdict {
     /// ID, flags, one question: HTTPS record of `xes2ray.invalid`.
     const QUESTION: &[u8] =

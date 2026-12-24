@@ -26,6 +26,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.lang.reflect.Proxy
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -166,11 +167,13 @@ class SystemTest {
     @Test
     fun `the daemon goes on before the phone is unlocked`() {
         // Robolectric has no other process for it.
+        val ends = AtomicInteger()
+        EarlyReceiver.leave = { ends.incrementAndGet() }
         fun starts(): Boolean {
             app.arguments.clear()
+            val before = ends.get()
             app.sendBroadcast(Intent(app, EarlyReceiver::class.java).setAction(Intent.ACTION_LOCKED_BOOT_COMPLETED))
-            shadowOf(Looper.getMainLooper()).idle()
-            Thread.sleep(100)
+            until("its process has ended") { ends.get() > before }
             return app.arguments == listOf("boot")
         }
         change { Library(listOf(server), "a", settings = Settings(autostart = true), on = true, rooted = true) }
