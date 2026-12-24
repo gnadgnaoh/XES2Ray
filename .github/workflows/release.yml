@@ -24,11 +24,19 @@ jobs:
       CERTIFICATE: b223837a8734ea32181400e473313dd73b3fb74e543beb4650dc832a0e0bac9c
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/cache/restore@v6
         with:
-          pattern: "{apk,module}-*"
-          merge-multiple: true
-          path: files
+          path: |
+            app/build/outputs/apk/release
+            module/out
+          key: packages-${{ github.sha }}
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v6
+        with:
+          path: xes2ray-core/out
+          key: core-${{ github.sha }}
+          fail-on-cache-miss: true
+      - run: mkdir files && mv app/build/outputs/apk/release/*.apk module/out/XES2Ray-module.zip files
       - name: They are what the tag says, and have our signature
         run: |
           echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
@@ -45,6 +53,8 @@ jobs:
             mv "$apk" "XES2Ray-$VERSION-${abi%-release.apk}.apk"
           done
           mv XES2Ray-module.zip "XES2Ray-module-$VERSION.zip"
+          # Tells what is at the addresses that the core writes into its log after a mistake.
+          (cd ../xes2ray-core/out && zip -q -r - */symbols -x 'host/*') > "XES2Ray-core-symbols-$VERSION.zip"
           code=$(unzip -p "XES2Ray-module-$VERSION.zip" module.prop | sed -n 's/^versionCode=//p')
           page="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
           jq -n --arg version "$VERSION" --argjson code "$code" --arg zip "$page/XES2Ray-module-$VERSION.zip" \

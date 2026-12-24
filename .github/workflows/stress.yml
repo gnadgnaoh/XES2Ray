@@ -7,13 +7,16 @@ on:
       rounds:
         description: Rounds on each machine
         default: "10"
+      core:
+        description: The core to do it with, xes2ray or xray
+        default: xes2ray
 
 permissions:
   contents: read
 
 jobs:
-  daemon:
-    name: Daemon (${{ matrix.iptables }}, ${{ matrix.machine }})
+  simulator:
+    name: Phone simulator (${{ matrix.iptables }}, ${{ matrix.machine }})
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -35,12 +38,25 @@ jobs:
           path: |
             ~/.cargo/registry
             daemon/target
-          key: daemon-${{ hashFiles('versions.env', 'daemon/Cargo.lock', 'daemon/rust-toolchain.toml') }}
-      - run: ../bpf2socks/build.sh host && ../hev/build.sh host
+          key: simulator-${{ hashFiles('daemon/Cargo.lock', 'daemon/rust-toolchain.toml') }}
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            bpf2socks/out
+            hev/out
+          key: helpers-${{ hashFiles('versions.env', 'native.sh', 'bpf2socks/*.sh', 'hev/*.*') }}
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v6
+        with:
+          path: xes2ray-core/out
+          key: core-${{ github.sha }}
+          fail-on-cache-miss: true
       - run: |
           sudo update-alternatives --set iptables /usr/sbin/iptables-${{ matrix.iptables }}
           sudo update-alternatives --set ip6tables /usr/sbin/ip6tables-${{ matrix.iptables }}
-      - name: Phone simulator
+      - name: Rounds
+        env:
+          PHONE_CORE: ${{ inputs.core }}
         run: |
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E"
           failed=0

@@ -15,7 +15,8 @@ permissions:
   contents: read
 
 env:
-  # Ends the names of all artifacts. A run that tries two updates builds everything twice.
+  # Programs and packages get from one job to the next in caches. Their names end with this, or with a hash of
+  # what they are made of. A run that tries two updates builds everything twice.
   VERSION: ${{ inputs.ref || github.sha }}
 
 concurrency:
@@ -49,54 +50,47 @@ jobs:
         run: . ./versions.env && yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null
       - if: steps.cache.outputs.cache-hit != 'true'
         run: xray/build.sh ${{ matrix.abi }}
-      - uses: actions/upload-artifact@v7
-        with:
-          name: xray-${{ matrix.abi }}-${{ env.VERSION }}
-          path: xray/out/${{ matrix.abi }}
-          if-no-files-found: error
 
   helpers:
-    name: ${{ matrix.part }}
+    name: bpf2socks and hev
     runs-on: ubuntu-24.04
-    strategy:
-      matrix:
-        part: [bpf2socks, hev]
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
-      - run: . ./versions.env && yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null
-      - run: for abi in host arm64-v8a armeabi-v7a x86_64 x86; do ${{ matrix.part }}/build.sh $abi; done
-      - uses: actions/upload-artifact@v7
+      - id: cache
+        uses: actions/cache@v6
         with:
-          name: ${{ matrix.part }}-${{ env.VERSION }}
-          path: ${{ matrix.part }}/out
-          if-no-files-found: error
+          path: |
+            bpf2socks/out
+            hev/out
+          key: helpers-${{ hashFiles('versions.env', 'native.sh', 'bpf2socks/*.sh', 'hev/*.*') }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: . ./versions.env && yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: for abi in host arm64-v8a armeabi-v7a x86_64 x86; do bpf2socks/build.sh $abi; hev/build.sh $abi; done
 
   core:
-    name: Core tests
-    needs: xray
+    name: XES2Ray Core
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
-      - uses: actions/setup-java@v6
+      - uses: actions/cache@v6
         with:
-          distribution: temurin
-          java-version: 21
-      - uses: gradle/actions/setup-gradle@v6
-      - uses: actions/download-artifact@v8
+          path: |
+            ~/.cargo/registry
+            xes2ray-core/target
+          key: core-build-${{ hashFiles('versions.env', 'native.sh', 'xes2ray-core/Cargo.lock', 'xes2ray-core/rust-toolchain.toml') }}
+      - run: cargo fmt --check && cargo clippy --all-targets --locked -- --deny warnings && cargo test --locked
+        working-directory: xes2ray-core
+      - run: . ./versions.env && yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null
+      - run: for abi in host arm64-v8a armeabi-v7a x86_64 x86; do xes2ray-core/build.sh $abi; done
+      - uses: actions/cache/save@v6
         with:
-          name: xray-host-${{ env.VERSION }}
-          path: xray/out/host
-      - run: chmod +x xray/out/host/xray
-      - run: ./gradlew :core:test -PxrayBin="$PWD/xray/out/host/xray"
-      - if: failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: core-test-report-${{ env.VERSION }}
-          path: core/build/reports/tests/test
+          path: xes2ray-core/out
+          key: core-${{ env.VERSION }}
 
   daemon:
     name: Daemon
@@ -110,22 +104,27 @@ jobs:
           path: |
             ~/.cargo/registry
             daemon/target
-          key: daemon-build-${{ hashFiles('versions.env', 'daemon/Cargo.lock', 'daemon/rust-toolchain.toml') }}
+          key: daemon-build-${{ hashFiles('versions.env', 'native.sh', 'daemon/Cargo.lock', 'daemon/rust-toolchain.toml') }}
+      - run: cargo fmt --check && cargo clippy --all-targets --locked -- --deny warnings && cargo test --bins --locked
+        working-directory: daemon
       - run: . ./versions.env && yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null
       - run: for abi in arm64-v8a armeabi-v7a x86_64 x86; do daemon/build.sh $abi; done
-      - uses: actions/upload-artifact@v7
+      - uses: actions/cache/save@v6
         with:
-          name: daemon-${{ env.VERSION }}
           path: daemon/out
-          if-no-files-found: error
+          key: daemon-${{ env.VERSION }}
 
-  daemon-tests:
-    name: Daemon tests
-    needs: [xray, helpers]
+  simulator:
+    name: Phone simulator (${{ matrix.core }}, ${{ matrix.iptables }})
+    needs: [xray, helpers, core]
     runs-on: ubuntu-24.04
-    defaults:
-      run:
-        working-directory: daemon
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { core: xes2ray, iptables: nft }
+          - { core: xes2ray, iptables: legacy }
+          - { core: xray, iptables: nft }
     steps:
       - uses: actions/checkout@v7
         with:
@@ -135,36 +134,69 @@ jobs:
           path: |
             ~/.cargo/registry
             daemon/target
-          key: daemon-tests-${{ hashFiles('daemon/Cargo.lock', 'daemon/rust-toolchain.toml') }}
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked -- --deny warnings
-      - run: cargo test --bins --locked
-      - uses: actions/download-artifact@v8
+          key: simulator-${{ hashFiles('daemon/Cargo.lock', 'daemon/rust-toolchain.toml') }}
+      - uses: actions/cache/restore@v6
         with:
-          name: xray-host-${{ env.VERSION }}
           path: xray/out/host
-      - uses: actions/download-artifact@v8
+          key: xray-host-${{ hashFiles('versions.env', 'native.sh', 'xray/build.sh') }}
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v6
         with:
-          name: bpf2socks-${{ env.VERSION }}
-          path: bpf2socks/out
-      - uses: actions/download-artifact@v8
+          path: |
+            bpf2socks/out
+            hev/out
+          key: helpers-${{ hashFiles('versions.env', 'native.sh', 'bpf2socks/*.sh', 'hev/*.*') }}
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v6
         with:
-          name: hev-${{ env.VERSION }}
-          path: hev/out
-      - run: chmod +x ../xray/out/host/xray ../bpf2socks/out/host/bpf2socks ../hev/out/host/hev
-      - name: Phone simulator
+          path: xes2ray-core/out
+          key: core-${{ env.VERSION }}
+          fail-on-cache-miss: true
+      - working-directory: daemon
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+          PHONE_CORE: ${{ matrix.core }}
         run: |
-          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E"
           sudo modprobe tcp_bbr
-          for kind in nft legacy; do
-              sudo update-alternatives --set iptables "/usr/sbin/iptables-$kind"
-              sudo update-alternatives --set ip6tables "/usr/sbin/ip6tables-$kind"
-              cargo test --test phone --locked
-          done
+          sudo update-alternatives --set iptables /usr/sbin/iptables-${{ matrix.iptables }}
+          sudo update-alternatives --set ip6tables /usr/sbin/ip6tables-${{ matrix.iptables }}
+          cargo test --test phone --locked
+
+  logic:
+    name: Logic of the app
+    needs: [xray, core]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v6
+      - uses: actions/cache/restore@v6
+        with:
+          path: xray/out/host
+          key: xray-host-${{ hashFiles('versions.env', 'native.sh', 'xray/build.sh') }}
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v6
+        with:
+          path: xes2ray-core/out
+          key: core-${{ env.VERSION }}
+          fail-on-cache-miss: true
+      - run: ./gradlew :core:test -PxrayBin="$PWD/xray/out/host/xray" -PcoreBin="$PWD/xes2ray-core/out/host/xes2ray-core"
+      - if: failure()
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: logic-report-${{ env.VERSION }}
+          path: core/build/reports/tests/test
+          retention-days: 3
 
   app:
     name: App
-    needs: [xray, helpers, daemon]
+    needs: [xray, helpers, core, daemon]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -177,29 +209,51 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
       - run: ./gradlew :app:testDebugUnitTest
       - if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
-          name: app-test-report-${{ env.VERSION }}
+          name: app-report-${{ env.VERSION }}
           path: |
             app/build/screens
             app/build/reports/tests/testDebugUnitTest
-      - uses: actions/download-artifact@v8
+          retention-days: 3
+      - uses: actions/cache/restore@v6
         with:
-          pattern: xray-*-${{ env.VERSION }}
-          path: xray/out
-      - run: for made in xray/out/*; do abi=${made#*/xray-}; mv "$made" "xray/out/${abi%-"$VERSION"}"; done
-      - uses: actions/download-artifact@v8
+          path: xray/out/arm64-v8a
+          key: xray-arm64-v8a-${{ hashFiles('versions.env', 'native.sh', 'xray/build.sh') }}
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v6
         with:
-          name: bpf2socks-${{ env.VERSION }}
-          path: bpf2socks/out
-      - uses: actions/download-artifact@v8
+          path: xray/out/armeabi-v7a
+          key: xray-armeabi-v7a-${{ hashFiles('versions.env', 'native.sh', 'xray/build.sh') }}
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v6
         with:
-          name: hev-${{ env.VERSION }}
-          path: hev/out
-      - uses: actions/download-artifact@v8
+          path: xray/out/x86_64
+          key: xray-x86_64-${{ hashFiles('versions.env', 'native.sh', 'xray/build.sh') }}
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v6
         with:
-          name: daemon-${{ env.VERSION }}
+          path: xray/out/x86
+          key: xray-x86-${{ hashFiles('versions.env', 'native.sh', 'xray/build.sh') }}
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            bpf2socks/out
+            hev/out
+          key: helpers-${{ hashFiles('versions.env', 'native.sh', 'bpf2socks/*.sh', 'hev/*.*') }}
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v6
+        with:
+          path: xes2ray-core/out
+          key: core-${{ env.VERSION }}
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v6
+        with:
           path: daemon/out
+          key: daemon-${{ env.VERSION }}
+          fail-on-cache-miss: true
       - name: Signing key
         env:
           KEY: ${{ secrets.SIGNING_KEY }}
@@ -213,19 +267,15 @@ jobs:
       - name: Everything is in it
         run: |
           cd app/build/outputs/apk/release
-          test "$(unzip -l app-universal-release.apk | grep -c 'lib/.*/lib\(xray\|xes2rayd\|bpf2socks\|hev\)\.so')" = 16
+          test "$(unzip -l app-universal-release.apk | grep -c 'lib/.*/lib\(xes2ray-core\|xray\|xes2rayd\|bpf2socks\|hev\)\.so')" = 20
           for apk in *.apk; do "$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)/zipalign" -c -P 16 4 "$apk"; done
-      - uses: actions/upload-artifact@v7
-        with:
-          name: apk-${{ env.VERSION }}
-          path: app/build/outputs/apk/release/*.apk
-          if-no-files-found: error
       - run: module/build.sh
-      - uses: actions/upload-artifact@v7
+      - uses: actions/cache/save@v6
         with:
-          name: module-${{ env.VERSION }}
-          path: module/out/XES2Ray-module.zip
-          if-no-files-found: error
+          path: |
+            app/build/outputs/apk/release
+            module/out
+          key: packages-${{ env.VERSION }}
 
   fields:
     name: Server editor is up to date

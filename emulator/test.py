@@ -285,11 +285,15 @@ def traces():
 
 def programs():
     """Those of the app that run right now, with their numbers."""
-    return re.findall(r"/proc/(\d+)/exe -> .*lib(xes2rayd|xray|bpf2socks|hev)\.so", root("ls -l /proc/*/exe 2> /dev/null"))
+    return re.findall(r"/proc/(\d+)/exe -> .*lib(xes2rayd|xes2ray-core|xray|bpf2socks|hev)\.so", root("ls -l /proc/*/exe 2> /dev/null"))
 
 
 def running(name):
     return [number for number, program in programs() if program == name]
+
+
+def cores():
+    return running("xes2ray-core") + running("xray")
 
 
 # This machine
@@ -417,9 +421,10 @@ def install(option):
     print(adb("install", option, str(PACKAGE), limit=180).strip())
 
 
-def works(mode, limit=30):
+def works(mode, limit=30, core="xes2ray-core"):
     if not step(f"{mode} works", until(is_proxied, limit), situation):
         return False
+    step(f"that is with {core}", running(core) and cores() == running(core), programs)
     step("UDP works, too", GREETING in fetch("udp", ADDRESS, 9), situation)
     if API >= 30 or mode == "VPN":
         answer = fetch("udp", KNOWN, 9)
@@ -437,7 +442,7 @@ def reports(mode, *more):
     tap("Share")
     text = lambda: root(f"cat /data/data/{APP}/cache/reports/*.txt", limit=300)
     # xes2rayd ends with its log.
-    parts = ["Settings(", "===== ip -s address", "===== logcat", "daemon/engine: ", "accepted tcp:", *more]
+    parts = ["Settings(", "===== ip -s address", "===== logcat", "daemon/engine: ", "XES2Ray Core 0", "accepted tcp:", *more]
     missing = lambda: [part for part in parts if part not in text()]
     step("there is a report with everything", until(lambda: not missing(), 90), missing)
     (RESULTS / f"report-{mode}.txt").write_text(text())
@@ -542,13 +547,13 @@ def with_tproxy():
     if not works("TPROXY"):
         return
     reports("TPROXY", "-A XES_OUT", "NetworkAgentInfo")
-    before = running("xray")
+    before = cores()
     shell(f"am force-stop {APP}")
     time.sleep(2)
     step("it goes on without the app", until(is_proxied, 60 if API == 37 else 0), situation)
     restart_android()
     step("it goes on when Android starts again", until(is_proxied, 90), situation)
-    step("all of that with the same Xray", running("xray") == before, programs)
+    step("all of that with the same core", cores() == before, programs)
     follows_networks()
 
     root("setprop ctl.restart netd")
@@ -564,9 +569,13 @@ def with_tproxy():
     step("it moves to the VPN", until(lambda: not traces() and is_proxied()), situation)
     choose("Mode", "TPROXY")
     step("it moves back", until(lambda: traces() and is_proxied()), situation)
+    choose("Core", "Xray")
+    works("TPROXY with the other core", core="xray")
+    choose("Core", "XES2Ray Core")
+    step("ours comes back", until(lambda: running("xes2ray-core") and not running("xray") and is_proxied()), programs)
     tap_again("Proxy")
     step("it can be switched off", until(lambda: not is_proxied()))
-    step("Xray ends", until(lambda: not running("xray")), programs)
+    step("the core ends", until(lambda: not cores()), programs)
 
 
 def with_bpf2socks():
@@ -724,7 +733,7 @@ def with_private_dns(mode, directory, wait):
         if mode != "VPN":
             # With root it looks when the proxy starts. Later on, Android tells the user in its settings.
             tap_again("Proxy")
-            until(lambda: not running("xray"))
+            until(lambda: not cores())
             tap_again("Proxy")
         hears = lambda: silent_provider(directory)
         step("the app hears about a provider that does not answer", until(lambda: hears() == SILENT, 60), hears)
@@ -734,7 +743,7 @@ def with_private_dns(mode, directory, wait):
         step("and that there is another one", until(lambda: not hears(), 60), hears)
         finds_names_soon("then names are found again")
     tap_again("Proxy")
-    step("it can be switched off", until(lambda: not running("xray")), programs)
+    step("it can be switched off", until(lambda: not cores()), programs)
 
     # This one speaks QUIC, too. Android stays with what has worked before the proxy came.
     only_through_proxy(False)
@@ -744,7 +753,7 @@ def with_private_dns(mode, directory, wait):
     finds_names_soon("names are found with the proxy, too")
     step("connections go through the proxy", GREETING in fetch("tcp", ADDRESS), situation)
     tap_again("Proxy")
-    until(lambda: not running("xray"))
+    until(lambda: not cores())
     step("private DNS is what the user wants", until(is_strict))
 
 
