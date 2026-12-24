@@ -137,11 +137,10 @@ impl Root {
 
     /// Prepares the phone for `plan`. `state` remembers how things were before.
     pub fn prepare(&mut self, plan: &Plan, state: &mut State) {
-        match &mut self.watch {
-            // With another server they may be there at once.
-            Some(watch) => watch.hurry(),
+        // With another server names may be there at once.
+        if !self.watch.as_ref().is_some_and(Watch::hurry) {
             // Everything that Android has learned through the last server may be different with this one.
-            None => self.asks = None,
+            (self.watch, self.asks) = (None, None);
         }
         self.count_apps(plan);
         kernel::tune(&mut state.settings, plan.mode.uses_device());
@@ -215,21 +214,15 @@ impl Root {
         let Some(network) = asks.or(before).filter(|_| before != asks) else { return Ok(()) };
         debug!("Android's answers about names used the proxy on network {before:?}, and now do so on {asks:?}");
         android::forget_names(network);
-        match (&mut self.watch, asks) {
-            // It remembers what it has tried.
-            (Some(watch), Some(_)) => watch.follow(),
-            (Some(_), None) => {
-                self.watch = None;
-                if android::has_private_dns() {
-                    private_dns::start_over();
-                }
+        if asks.is_none() {
+            if self.watch.take().is_some() && android::has_private_dns() {
+                private_dns::start_over();
             }
-            (None, Some(_)) => {
-                let watch = Watch::start()?;
-                self.poll.add(&watch, PRIVATE_DNS)?;
-                self.watch = Some(watch);
-            }
-            (None, None) => {}
+        } else if !self.watch.as_ref().is_some_and(Watch::follow) {
+            // Otherwise it goes on, as it remembers what it has tried.
+            let watch = Watch::start()?;
+            self.poll.add(&watch, PRIVATE_DNS)?;
+            self.watch = Some(watch);
         }
         Ok(())
     }

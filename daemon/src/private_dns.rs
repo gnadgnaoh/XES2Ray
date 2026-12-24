@@ -113,21 +113,25 @@ impl Watch {
         Ok(Self { news, thread, silent: None })
     }
 
-    /// The phone is on another network.
-    pub fn follow(&self) {
-        let _ = self.news.send(News::Network);
+    /// The phone is on another network. Returns false if nobody looks any more.
+    pub fn follow(&self) -> bool {
+        self.news.send(News::Network).is_ok()
     }
 
-    /// The user has changed something. What did not work before may do so now.
-    pub fn hurry(&self) {
-        let _ = self.news.send(News::Plan);
+    /// The user has changed something. What did not work before may do so now. Returns false like above.
+    pub fn hurry(&self) -> bool {
+        self.news.send(News::Plan).is_ok()
     }
 
     /// The thread has said something. Returns false if it is done.
     pub fn hear(&mut self) -> bool {
         let mut lines = Vec::new();
-        let goes_on = sys::read_available(&self.thread, &mut lines).is_ok_and(|count| count > 0);
-        if let Some(provider) = String::from_utf8_lossy(&lines).lines().last() {
+        let goes_on = match sys::read_available(&self.thread, &mut lines) {
+            Ok(count) => count > 0,
+            // This was about the one before.
+            Err(e) => e.kind() == io::ErrorKind::WouldBlock,
+        };
+        if let Some(provider) = String::from_utf8_lossy(&lines).lines().rfind(|line| !line.is_empty()) {
             self.silent = Some(provider.to_owned());
         }
         goes_on
@@ -153,6 +157,16 @@ fn run(script: &str) {
 }
 
 fn watch(news: &Receiver<News>, mut engine: UnixStream) {
+    loop {
+        look(news, &mut engine);
+        // Something may have changed right at the end.
+        if news.try_recv().is_err() {
+            return;
+        }
+    }
+}
+
+fn look(news: &Receiver<News>, engine: &mut UnixStream) {
     let (mut pause, mut rest) = (FIRST_PAUSE, FIRST_BREAK);
     // Another network does not end the break.
     let mut next = Instant::now();
@@ -183,7 +197,8 @@ fn watch(news: &Receiver<News>, mut engine: UnixStream) {
             }
             if let Some(provider) = provider {
                 warn!("the provider {provider} does not answer");
-                let _ = writeln!(engine, "{provider}");
+                // All at once, or the other side would hear a part of it.
+                let _ = engine.write_all(format!("{provider}\n").as_bytes());
             }
         }
         match news.recv_timeout(pause) {
