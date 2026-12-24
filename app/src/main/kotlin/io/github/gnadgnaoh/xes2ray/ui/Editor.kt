@@ -59,6 +59,7 @@ fun Editor(model: Model, library: Library, id: String?, back: () -> Unit) {
     // The whole server as JSON, while it is edited in that form.
     var source by rememberSaveable { mutableStateOf<String?>(null) }
     var objections by remember { mutableStateOf<List<String>?>(null) }
+    var isWarning by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
     // A form that nobody has filled in yet is no reason for warnings.
     var tried by rememberSaveable { mutableStateOf(id != null) }
@@ -93,7 +94,8 @@ fun Editor(model: Model, library: Library, id: String?, back: () -> Unit) {
         if (!takeSource()) return
         if (draft.bad.isNotEmpty()) return model.tell(News(Text("Some boxes are not filled in correctly", "Còn ô chưa điền đúng")))
         val server = draft.now
-        val problems = problemsOf(server.outbound)
+        val (warnings, problems) = problemsOf(server.outbound, library.settings.core).partition { it.isWarning }
+        isWarning = problems.isEmpty()
         if (problems.isNotEmpty()) {
             objections = problems.map { it.what.get(vietnamese) }
             return
@@ -102,7 +104,9 @@ fun Editor(model: Model, library: Library, id: String?, back: () -> Unit) {
         scope.launch {
             val complaint = withContext(Dispatchers.IO) { complaintOf(model, library, server) }
             saving = false
-            if (complaint == null) save() else objections = listOf(complaint)
+            isWarning = complaint == null
+            val all = listOfNotNull(complaint) + warnings.map { it.what.get(vietnamese) }
+            if (all.isEmpty()) save() else objections = all
         }
     }
 
@@ -126,7 +130,7 @@ fun Editor(model: Model, library: Library, id: String?, back: () -> Unit) {
         }
         About(draft, library)
         val outbound = draft.now.outbound
-        val problems = remember(outbound) { problemsOf(outbound) }
+        val problems = remember(outbound) { problemsOf(outbound, library.settings.core) }
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             for (section in sectionsOf(outbound)) {
                 if (section.shown(outbound)) SectionView(draft, section, problems.filter { tried && it.section == section.id })
@@ -138,7 +142,7 @@ fun Editor(model: Model, library: Library, id: String?, back: () -> Unit) {
             { objections = null },
             confirmButton = { TextButton({ objections = null }) { Text(t("Go on editing", "Sửa tiếp")) } },
             dismissButton = { TextButton({ objections = null; save() }) { Text(t("Save anyway", "Vẫn lưu")) } },
-            title = { Text(t("This will not work", "Cấu hình này chưa chạy được")) },
+            title = { Text(if (isWarning) t("This is not safe", "Cấu hình này không an toàn") else t("This will not work", "Cấu hình này chưa chạy được")) },
             text = { Text(list.joinToString("\n\n")) },
         )
     }
@@ -150,11 +154,11 @@ private fun outboundIn(text: String): JsonObject? = try {
     null
 }
 
-/** What Xray itself has against the server. */
+/** What the core itself has against the server. */
 private fun complaintOf(model: Model, library: Library, server: Server): String? = try {
-    model.xray.complaint(library, server)
+    model.cores.complaint(library, server)
 } catch (_: IOException) {
-    // Without Xray nothing works, and that is said elsewhere.
+    // Without a core nothing works, and that is said elsewhere.
     null
 }
 

@@ -7,7 +7,7 @@ import android.os.Build
 import android.provider.Settings
 import io.github.gnadgnaoh.xes2ray.core.daemon.Plan
 import io.github.gnadgnaoh.xes2ray.core.model.Library
-import java.net.InetAddress
+import java.net.Inet6Address
 
 /**
  * The provider for private DNS, if the user has chosen one. Then Android asks nobody else for names. The
@@ -26,13 +26,13 @@ private fun Context.setting(name: String): String? = try {
 }
 
 /**
- * Whom to ask for what has to be found before there is a proxy, as the provider may be reached only
- * through it: the DNS servers of the network. Empty if Android asks them anyway.
+ * Whom to ask for what has to be found before there is a proxy: the DNS servers of the network. Our own core
+ * cannot ask Android, and a provider for private DNS may be reached only through the proxy. Addresses that
+ * only hold for one interface end with its number.
  */
-fun Context.resolvers(properties: LinkProperties): List<String> {
-    if (provider(properties) == null) return emptyList()
-    // Xray cannot use addresses that are only complete with the name of an interface.
-    return properties.dnsServers.filterNot(InetAddress::isLinkLocalAddress).mapNotNull(InetAddress::getHostAddress)
+fun resolvers(properties: LinkProperties): List<String> = properties.dnsServers.mapNotNull { address ->
+    val text = address.hostAddress?.substringBefore('%')
+    if (address !is Inet6Address || !address.isLinkLocalAddress) text else "$text%${address.scopeId}".takeIf { address.scopeId != 0 }
 }
 
 /** What this app uses now, which is never our own VPN. */

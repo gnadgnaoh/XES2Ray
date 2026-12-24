@@ -17,7 +17,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import io.github.gnadgnaoh.xes2ray.core.AppJson
-import io.github.gnadgnaoh.xes2ray.core.check.XrayProgram
+import io.github.gnadgnaoh.xes2ray.core.check.Cores
 import io.github.gnadgnaoh.xes2ray.core.model.Library
 import io.github.gnadgnaoh.xes2ray.core.model.Server
 import io.github.gnadgnaoh.xes2ray.proxy.FakeDaemon
@@ -51,7 +51,7 @@ class EditorTest {
 
     private val directory = kotlin.io.path.createTempDirectory("editor").toFile()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private val model = Model(directory, directory, XrayProgram(File("/nothing")), scope, vpn = { null }) { FakeDaemon().call() }
+    private val model = Model(directory, directory, Cores(File("/nothing")), scope, vpn = { null }) { FakeDaemon().call() }
     private val server = Server("a", "A", AppJson.parseToJsonElement(START).jsonObject)
     private var closed = false
 

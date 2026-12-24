@@ -51,19 +51,19 @@ class NetworksTest {
     }
 
     @Test
-    fun `the servers of the network are asked if android does not do that`() {
-        val servers = arrayOf("192.168.1.1", "fe80::1", "fd00::53")
-        val expected = listOf("192.168.1.1", "fd00:0:0:0:0:0:0:53")
+    fun `the core asks the servers of the network`() {
+        val expected = listOf("192.168.1.1", "fd00:0:0:0:0:0:0:53", "fe80:0:0:0:0:0:0:1%7")
+        // Without the number of an interface nobody knows where that is.
+        val servers = expected.toTypedArray() + "fe80::2"
         val strict = properties("dns.example.com", *servers)
-        assertEquals(expected, phone.resolvers(strict))
+        assertEquals(expected, resolvers(strict))
         val automatic = properties(null, *servers)
-        assertEquals(emptyList<String>(), phone.resolvers(automatic))
+        assertEquals(expected, resolvers(automatic))
         // The network has only just come, but the user has chosen a provider long ago.
         Settings.Global.putString(phone.contentResolver, "private_dns_specifier", "dns.example.com")
         assertNull(phone.provider(automatic))
         Settings.Global.putString(phone.contentResolver, "private_dns_mode", "hostname")
         assertEquals("dns.example.com", phone.provider(automatic))
-        assertEquals(expected, phone.resolvers(automatic))
 
         val network = DefaultNetwork(phone)
         assertNull(network.current.value)

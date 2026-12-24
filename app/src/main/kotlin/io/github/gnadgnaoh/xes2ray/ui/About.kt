@@ -28,6 +28,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import io.github.gnadgnaoh.xes2ray.BuildConfig
 import io.github.gnadgnaoh.xes2ray.R
+import io.github.gnadgnaoh.xes2ray.core.model.Core
 import io.github.gnadgnaoh.xes2ray.data.isNewerThan
 import io.github.gnadgnaoh.xes2ray.data.newestVersion
 import java.io.IOException
@@ -58,6 +59,7 @@ fun About(go: (Place) -> Unit, back: () -> Unit) {
             Column(Modifier.fillMaxWidth(), Arrangement.spacedBy(4.dp), Alignment.CenterHorizontally) {
                 Text("XES2Ray", style = MaterialTheme.typography.headlineMedium)
                 Text(t("Version ${BuildConfig.VERSION_NAME}", "Phiên bản ${BuildConfig.VERSION_NAME}"), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("${nameOf(Core.Xes2ray)} ${BuildConfig.CORE}", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(
                     t("Free software under the GNU GPL 3. It comes without any warranty.", "Phần mềm tự do theo giấy phép GNU GPL 3, không kèm bảo hành."),
                     color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium,

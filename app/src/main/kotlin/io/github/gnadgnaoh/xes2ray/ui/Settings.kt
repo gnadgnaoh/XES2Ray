@@ -35,6 +35,7 @@ import io.github.gnadgnaoh.xes2ray.core.Text
 import io.github.gnadgnaoh.xes2ray.core.config.XrayConfig
 import io.github.gnadgnaoh.xes2ray.core.model.AppFilter
 import io.github.gnadgnaoh.xes2ray.core.model.Auto
+import io.github.gnadgnaoh.xes2ray.core.model.Core
 import io.github.gnadgnaoh.xes2ray.core.model.Library
 import io.github.gnadgnaoh.xes2ray.core.model.Mode
 import io.github.gnadgnaoh.xes2ray.core.model.Networks
@@ -70,6 +71,7 @@ fun SettingsPage(model: Model, library: Library, go: (Place) -> Unit) {
                     // What is off need not bother anybody before it is switched on.
                     if (it.needsRoot || !library.on) model.proxy.use(it) else withVpn { model.proxy.use(it) }
                 }
+                ChoiceEntry(t("Core", "Lõi"), R.drawable.ic_core, cores(), settings.core) { model.set { copy(core = it) } }
                 ChoiceEntry(t("Networks", "Mạng áp dụng"), R.drawable.ic_wifi, networks(), settings.networks) { model.set { copy(networks = it) } }
                 // Without root only apps that may know where the phone is hear the name of the Wi-Fi.
                 if (settings.mode.needsRoot && settings.networks != Networks.Mobile) {
@@ -218,24 +220,42 @@ fun Context.open(page: String) = try {
 
 @Composable
 private fun modes() = listOf(
-    Choice(Mode.Tproxy, nameOf(Mode.Tproxy), t("Fits almost every phone. The kernel hands connections to Xray unchanged.", "Hợp với hầu hết điện thoại. Nhân Linux giao thẳng kết nối cho Xray.")),
+    Choice(Mode.Tproxy, nameOf(Mode.Tproxy), t("Fits almost every phone. The kernel hands connections to the core unchanged.", "Hợp với hầu hết điện thoại. Nhân Linux giao thẳng kết nối cho lõi.")),
     Choice(
         Mode.Redirect, nameOf(Mode.Redirect),
         t("TCP takes the way that every kernel has known for long, the rest uses TPROXY. For phones where TPROXY loses TCP connections.", "TCP đi theo cách cũ mà nhân nào cũng có, phần còn lại dùng TPROXY. Dành cho máy mà TPROXY làm rớt kết nối TCP."),
     ),
     Choice(
         Mode.Tun, nameOf(Mode.Tun),
-        t("Packets get to Xray through a virtual network card. For kernels without TPROXY. Needs more power.", "Gói tin tới Xray qua một card mạng ảo. Dành cho nhân không có TPROXY. Tốn pin hơn."),
+        t("Packets get to the core through a virtual network card. For kernels without TPROXY. Needs more power.", "Gói tin tới lõi qua một card mạng ảo. Dành cho nhân không có TPROXY. Tốn pin hơn."),
     ),
     Choice(
         Mode.Tun2socks, nameOf(Mode.Tun2socks),
-        t("Like TUN, with hev-socks5-tunnel in between. Needs less power for downloads, but more for calls and games.", "Giống TUN, có thêm hev-socks5-tunnel ở giữa. Tải xuống đỡ tốn pin hơn TUN, gọi điện và chơi game thì tốn hơn."),
+        t(
+            "The same as TUN with ${nameOf(Core.Xes2ray)}. With Xray it puts hev-socks5-tunnel in between, which needs less power for downloads, but more for calls and games.",
+            "Với ${nameOf(Core.Xes2ray)} thì giống hệt TUN. Với Xray thì có thêm hev-socks5-tunnel ở giữa: tải xuống đỡ tốn pin hơn, gọi điện và chơi game thì tốn hơn.",
+        ),
     ),
     Choice(
         Mode.Bpf2socks, nameOf(Mode.Bpf2socks),
         t("Without firewall rules, through BPF. Needs Linux 5.2, or an older kernel with these parts added.", "Không dùng luật tường lửa mà dùng BPF. Cần nhân Linux 5.2 trở lên, hoặc nhân cũ đã được bổ sung."),
     ),
     Choice(Mode.Vpn, nameOf(Mode.Vpn), t("The only one without root. Android shows a key while it is on.", "Chế độ duy nhất không cần root. Android hiện biểu tượng chìa khóa khi đang bật.")),
+)
+
+@Composable
+private fun cores() = listOf(
+    Choice(
+        Core.Xes2ray, nameOf(Core.Xes2ray),
+        t(
+            "Made for this app. Needs far less memory and power. If a server needs something it does not have yet, Xray takes its place and the home screen says so.",
+            "Viết riêng cho app này, tốn ít RAM và pin hơn hẳn. Nếu máy chủ cần tính năng mà lõi chưa có thì Xray chạy thay, và màn hình chính sẽ báo.",
+        ),
+    ),
+    Choice(
+        Core.Xray, nameOf(Core.Xray),
+        t("The original Xray-core. To compare, or if the other core has trouble with your server.", "Bản gốc Xray-core. Để so sánh, hoặc khi lõi kia gặp lỗi với máy chủ của bạn."),
+    ),
 )
 
 @Composable

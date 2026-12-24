@@ -39,6 +39,9 @@ class FakeDaemon {
     @Volatile var traffic = Traffic(1, 5)
     @Volatile var log = "old\n"
 
+    /** That of the core. */
+    @Volatile var coreLog = "old core\n"
+
     private var status = Status()
     private var line: Conversation? = null
 
@@ -95,10 +98,11 @@ class FakeDaemon {
                     "start" -> start(call.obj("params")!!)
                     "stop" -> stop()
                     "traffic" -> json("result" to AppJson.encodeToJsonElement(traffic)).also { asked -= "traffic" }
+                    "core" -> json("result" to coreLog)
                     else -> json("result" to log)
                 }
                 say(JsonObject(result + ("id" to call["id"]!!)))
-                if (call.text("params.follow") == "true") say(json("event" to "log", "data" to "new\n"))
+                if (call.text("params.follow") == "true") for (event in listOf("core", "log")) say(json("event" to event, "data" to "new $event\n"))
                 tell()
             }
         }

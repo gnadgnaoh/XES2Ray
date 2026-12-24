@@ -26,11 +26,12 @@ import com.github.takahirom.roborazzi.ExperimentalRoborazziApi
 import com.github.takahirom.roborazzi.captureScreenRoboImage
 import io.github.gnadgnaoh.xes2ray.core.Text
 import io.github.gnadgnaoh.xes2ray.core.check.Check
-import io.github.gnadgnaoh.xes2ray.core.check.XrayProgram
+import io.github.gnadgnaoh.xes2ray.core.check.Cores
 import io.github.gnadgnaoh.xes2ray.core.daemon.Status
 import io.github.gnadgnaoh.xes2ray.core.daemon.Traffic
 import io.github.gnadgnaoh.xes2ray.core.link.VlessLink
 import io.github.gnadgnaoh.xes2ray.core.model.Auto
+import io.github.gnadgnaoh.xes2ray.core.model.Core
 import io.github.gnadgnaoh.xes2ray.core.model.Library
 import io.github.gnadgnaoh.xes2ray.core.model.LogLevel
 import io.github.gnadgnaoh.xes2ray.core.model.Mode
@@ -73,7 +74,7 @@ class ScreensTest {
     private val directory = kotlin.io.path.createTempDirectory("screens").toFile()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val daemon = FakeDaemon()
-    private val model = Model(directory, directory, XrayProgram(File("/nothing")), scope, vpn = { daemon.call() }) { daemon.call() }
+    private val model = Model(directory, directory, Cores(File("/nothing")), scope, vpn = { daemon.call() }) { daemon.call() }
 
     @After
     fun stop() {
@@ -140,6 +141,38 @@ class ScreensTest {
     }
 
     @Test
+    fun `home tells which core works`() {
+        daemon.example = Status(Status.State.On, core = Core.Xray, standIn = "px-a: a multiplexer needs Xray")
+        show { it.withServers() }
+        compose.runOnUiThread { model.proxy.enter(); model.proxy.switch(true) }
+        until { model.proxy.state.value.run { isOn && wanted == null } }
+        compose.onNodeWithText("Đang dùng Xray").assertExists()
+        picture("home-stand-in")
+
+        daemon.example = Status(Status.State.On, core = Core.Xes2ray, mistake = "src/flow.rs:12: index out of bounds")
+        compose.runOnUiThread { model.proxy.switch(true) }
+        until { model.proxy.state.value.run { status?.mistake != null && wanted == null } }
+        compose.onNodeWithText("Đang dùng Xray").assertDoesNotExist()
+        picture("home-mistake")
+        compose.onNodeWithContentDescription("Đóng").performClick()
+        compose.onNodeWithText("vừa gặp lỗi", substring = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun `another core can be used for now`() {
+        val words = "XES2Ray Core ended with signal: 11 (SIGSEGV)"
+        daemon.refuses = words
+        show { Library().plus(listOf(VlessLink.read("vless://$ID@a.example.com:443?security=tls#${words.replace(" ", "%20")}"))) }
+        compose.runOnUiThread { model.proxy.switch(true) }
+        until { model.proxy.state.value.run { wanted == null && problem != null } }
+        picture("home-core-failed")
+        daemon.refuses = null
+        open("Dùng tạm Xray")
+        until { model.proxy.state.value.run { isOn && wanted == null && problem == null } }
+        assertEquals(Core.Xray, model.store.library.value!!.settings.core)
+    }
+
+    @Test
     fun `home tells why it is not on`() {
         show { it.withServers() }
         fun fail(reason: () -> Unit) {
@@ -159,7 +192,7 @@ class ScreensTest {
         compose.onNodeWithText("khởi động lại máy", substring = true).assertExists()
         fail {
             daemon.refuses = "Wrong"
-            model.store.change { Library().plus(listOf(VlessLink.read("vless://$ID@a.example.com:80#Wrong"))) }
+            model.store.change { Library().plus(listOf(VlessLink.read("vless://$ID@a.example.com:443?security=reality&sni=b.example.com#Wrong"))) }
         }
         picture("home-wrong-server")
         open("Sửa máy chủ")
@@ -356,11 +389,11 @@ class ScreensTest {
     @Test
     fun log() {
         daemon.example = Status(Status.State.On, device = "wlan0", kind = Status.Kind.Wifi)
-        daemon.log = """
-            2026/12/22 14:01:02.123456 [Info] daemon/engine: the network is now wlan0
-            2026/12/22 14:01:02.223456 [Warning] core: Xray 26.12.22 started
+        daemon.log = "2026/12/22 14:01:02.123456 [Info] engine: the network is now wlan0\n"
+        daemon.coreLog = """
+            2026/12/22 14:01:02.223456 [Warning] XES2Ray Core 0.1.0 started
             2026/12/22 14:03:39.000001 from 10.0.0.2:41000 accepted tcp:www.example.org:443 [tproxy -> proxy]
-            2026/12/22 14:03:40.000001 [Error] transport/internet: failed to dial to a.example.com:443 > connection refused
+            2026/12/22 14:03:40.000001 [Error] no connection to px-a after 0.1 s: connecting to 203.0.113.5:443: Connection refused (os error 111)
         """.trimIndent() + "\n"
         show { it.withServers() }
         compose.runOnUiThread { model.proxy.enter(); model.proxy.switch(true) }
@@ -380,6 +413,10 @@ class ScreensTest {
         picture("log-level")
         open("Cảnh báo")
         until { model.store.library.value!!.settings.logLevel == LogLevel.Warning }
+        open("Chỉ lỗi và cảnh báo", "Điều khiển")
+        until { has("the network is now") }
+        assertTrue(!has("refused"))
+        picture("log-daemon")
     }
 
     @Test

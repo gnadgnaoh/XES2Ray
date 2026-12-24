@@ -56,7 +56,7 @@ class DefaultNetwork(private val context: Context) : ConnectivityManager.Network
         news.value = json(
             "interface" to properties.interfaceName, "kind" to kind,
             // The upper half is the number that also netd uses.
-            "id" to (network.networkHandle ushr 32), "dns" to context.resolvers(properties),
+            "id" to (network.networkHandle ushr 32), "dns" to resolvers(properties),
         )
         note("the default network is ${news.value}: $properties")
     }

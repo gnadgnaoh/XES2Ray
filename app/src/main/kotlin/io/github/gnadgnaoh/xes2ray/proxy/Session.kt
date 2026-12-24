@@ -90,7 +90,7 @@ class Session(private val partner: Partner, private val heard: (Message) -> Unit
     private fun answer(id: Int) = synchronized(answers) { answers.remove(id) }
 
     private companion object {
-        /** In milliseconds. It can take the daemon a while to find out that Xray does not work. */
+        /** In milliseconds. It can take the daemon a while to find out that the core does not work. */
         const val LIMIT = 60_000L
     }
 }

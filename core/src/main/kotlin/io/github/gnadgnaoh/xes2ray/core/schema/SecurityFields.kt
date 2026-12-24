@@ -79,7 +79,7 @@ private fun Fields.tls() {
     add("echSockopt", t("Socket options of the ECH lookup", "Tùy chọn socket khi tra ECH"), Kind.Raw("{}"))
     add(
         "useSystemCA", t("Trust the phone's certificates", "Tin chứng chỉ của điện thoại"), Kind.Switch(),
-        t("Xray has its own list of authorities and uses that by default.", "Xray có sẵn danh sách tổ chức cấp chứng chỉ riêng và mặc định dùng danh sách đó."),
+        t("Xray has its own list of authorities and uses that by default. XES2Ray Core always uses the phone's.", "Xray có sẵn danh sách tổ chức cấp chứng chỉ riêng và mặc định dùng danh sách đó. XES2Ray Core luôn dùng của điện thoại."),
     )
     add("certificates", t("Own CA certificate (PEM)", "Chứng chỉ CA riêng (PEM)"), Kind.Authorities)
     add(

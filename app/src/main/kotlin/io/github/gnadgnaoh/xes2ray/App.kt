@@ -4,7 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.os.SystemClock
-import io.github.gnadgnaoh.xes2ray.core.check.XrayProgram
+import io.github.gnadgnaoh.xes2ray.core.check.Cores
 import io.github.gnadgnaoh.xes2ray.proxy.ChildProgram
 import io.github.gnadgnaoh.xes2ray.proxy.Listener
 import io.github.gnadgnaoh.xes2ray.proxy.Partner
@@ -29,7 +29,7 @@ import kotlinx.coroutines.launch
 open class App : Application() {
     /** Everything behind the screens. The process of the VPN does without it. */
     val model by lazy {
-        Model(filesDir, cacheDir, XrayProgram(File(programs, "libxray.so")), MainScope(), { network?.let(::resolvers).orEmpty() }, ::planOf, ::vpn, ::daemon)
+        Model(filesDir, cacheDir, Cores(File(programs.orEmpty())), MainScope(), { network?.let(::resolvers).orEmpty() }, ::planOf, ::vpn, ::daemon)
     }
 
     // Android only unpacks programs that look like libraries.

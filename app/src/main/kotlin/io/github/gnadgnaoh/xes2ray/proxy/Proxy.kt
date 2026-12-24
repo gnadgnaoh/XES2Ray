@@ -7,6 +7,7 @@ import io.github.gnadgnaoh.xes2ray.core.daemon.Plan
 import io.github.gnadgnaoh.xes2ray.core.daemon.Status
 import io.github.gnadgnaoh.xes2ray.core.daemon.Traffic
 import io.github.gnadgnaoh.xes2ray.core.json
+import io.github.gnadgnaoh.xes2ray.core.model.Core
 import io.github.gnadgnaoh.xes2ray.core.model.Library
 import io.github.gnadgnaoh.xes2ray.core.model.Mode
 import io.github.gnadgnaoh.xes2ray.data.Store
@@ -28,6 +29,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
@@ -111,7 +113,7 @@ class Proxy(
     /** Id of a plan that the daemon did not accept. */
     private var refused: String? = null
 
-    private val lines = MutableSharedFlow<String>(extraBufferCapacity = 64, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private val lines = MutableSharedFlow<Message.NewLog>(extraBufferCapacity = 64, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
     init {
         scope.launch { state.collect { note("$it") } }
@@ -207,6 +209,16 @@ class Proxy(
         }
     }
 
+    /** Changes the core, and switches the proxy on if the other one could not do that. */
+    fun use(core: Core) {
+        note("the core has to be $core")
+        scope.launch {
+            store.loaded()
+            store.change { it.copy(settings = it.settings.copy(core = core)) }
+            if (!state.value.isOn) turn(true)
+        }
+    }
+
     /** The user has read about the problem. */
     fun forget() = current.update {
         it.copy(problem = null, replaced = null, root = if (it.root == Root.Granted) it.root else Root.Unknown)
@@ -220,10 +232,17 @@ class Proxy(
         }
     }
 
-    /** Everything in the log, and then each new part. */
-    val log: Flow<String> = lines
-        .onSubscription { quietly { session?.await()?.let { emit(it.ask("log", json("follow" to true)).jsonPrimitive.content) } } }
-        .onCompletion { withContext(NonCancellable) { quietly { session?.await()?.ask("log", json("follow" to false)) } } }
+    /** Everything in the log of the core or in that of the daemon, and then each new part. */
+    fun log(ofCore: Boolean): Flow<String> {
+        val method = if (ofCore) "core" else "log"
+        return lines
+            .onSubscription {
+                quietly { session?.await()?.let { emit(Message.NewLog(it.ask(method, json("follow" to true)).jsonPrimitive.content, ofCore)) } }
+            }
+            .onCompletion { withContext(NonCancellable) { quietly { session?.await()?.ask(method, json("follow" to false)) } } }
+            .filter { it.ofCore == ofCore }
+            .map { it.lines }
+    }
 
     /** Whether the daemon does something else than [plan], and has not refused to follow it. */
     private fun isDue(plan: Plan?): Boolean {
@@ -357,7 +376,7 @@ class Proxy(
                 current.update { it.copy(root = if (mode.needsRoot) Root.Granted else it.root, status = message.status) }
                 store.change { it.copy(rooted = it.rooted || mode.needsRoot, on = message.status.state != Status.State.Off) }
             }
-            is Message.NewLog -> lines.tryEmit(message.lines)
+            is Message.NewLog -> lines.tryEmit(message)
             else -> {}
         }
     }

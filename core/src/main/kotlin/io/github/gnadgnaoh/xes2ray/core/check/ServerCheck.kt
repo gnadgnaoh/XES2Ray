@@ -9,13 +9,13 @@ import java.util.concurrent.FutureTask
 import kotlin.concurrent.thread
 
 /**
- * Tries servers through an Xray that runs with [XrayConfig.forChecks]. [connect] gets the time in
+ * Tries servers through a core that runs with [XrayConfig.forChecks]. [connect] gets the time in
  * milliseconds after which waiting for an answer has to end with an [IOException].
  */
 internal class ServerCheck(private val connect: (limit: Int) -> Line) {
     private val reasons = Reasons()
 
-    /** Has to get what Xray prints. */
+    /** Has to get what the core prints. */
     fun hear(line: String) = reasons.read(line)
 
     /** Waits for the answers. Several servers can be tried at the same time. */
@@ -32,10 +32,10 @@ internal class ServerCheck(private val connect: (limit: Int) -> Line) {
             }
         } catch (_: IOException) {
             val late = System.currentTimeMillis() - at >= LIMIT
-            // Xray closes the connection first and then prints why.
+            // It closes the connection first and then prints why.
             Thread.sleep(300)
-            val details = reasons.of(XrayConfig.tagOf(server)) ?: "timeout".takeIf { late }
-            Check(at, problem = Reasons.explain(details), details = details)
+            val reason = reasons.of(XrayConfig.tagOf(server)) ?: Reason("timeout").takeIf { late }
+            Check(at, problem = Reasons.explain(reason), details = reason?.words)
         }
     }
 

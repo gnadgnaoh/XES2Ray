@@ -1,11 +1,13 @@
 package io.github.gnadgnaoh.xes2ray.core.config
 
 import io.github.gnadgnaoh.xes2ray.core.Xray
+import io.github.gnadgnaoh.xes2ray.core.check.needsXray
 import io.github.gnadgnaoh.xes2ray.core.link.ID
 import io.github.gnadgnaoh.xes2ray.core.link.REALITY_KEY
 import io.github.gnadgnaoh.xes2ray.core.link.VlessLink
 import io.github.gnadgnaoh.xes2ray.core.link.jsonOf
 import io.github.gnadgnaoh.xes2ray.core.model.Auto
+import io.github.gnadgnaoh.xes2ray.core.model.Core
 import io.github.gnadgnaoh.xes2ray.core.model.Dns
 import io.github.gnadgnaoh.xes2ray.core.model.Library
 import io.github.gnadgnaoh.xes2ray.core.model.LogLevel
@@ -14,6 +16,7 @@ import io.github.gnadgnaoh.xes2ray.core.model.Route
 import io.github.gnadgnaoh.xes2ray.core.model.Rule
 import io.github.gnadgnaoh.xes2ray.core.model.Server
 import io.github.gnadgnaoh.xes2ray.core.model.Settings
+import io.github.gnadgnaoh.xes2ray.core.realCores
 import io.github.gnadgnaoh.xes2ray.core.setting
 import io.github.gnadgnaoh.xes2ray.core.text
 import kotlinx.serialization.json.JsonArray
@@ -151,12 +154,36 @@ class XrayConfigTest {
     }
 
     @Test
-    fun `xray tells what it has against a server`() {
+    fun `the cores tell what they have against a server`() {
         val good = links.getValue("ws")
-        assertNull(Xray.program.complaint(Library(), good))
-        assertNull(Xray.program.complaint(Library(servers = listOf(good)), links.getValue("vision").copy(via = "ws")))
-        val bad = good.copy(outbound = good.outbound.setting("settings.encryption", "nonsense"))
-        assertTrue(Xray.program.complaint(Library(), bad)!!.contains("nonsense"))
+        for (core in Core.entries) {
+            val library = Library(settings = Settings(core = core))
+            for ((name, server) in links) assertNull(name, realCores.complaint(library, server))
+            assertNull(realCores.complaint(library.copy(servers = listOf(good)), links.getValue("vision").copy(via = "ws")))
+            val bad = good.copy(outbound = good.outbound.setting("settings.encryption", "nonsense"))
+            assertTrue(realCores.complaint(library, bad)!!.contains("nonsense"))
+        }
+        val dead = good.copy(outbound = good.outbound.setting("settings.id", "far too long to be the name of a user of any server"))
+        assertTrue(realCores.complaint(Library(), dead)!!.startsWith("Failed to start: px-ws: "))
+    }
+
+    @Test
+    fun `our core knows what it leaves to xray`() {
+        val ours = realCores.of(Core.Xes2ray)
+        val others = links.filterValues { ours.complaint(config().of(it))?.let(::needsXray) ?: false }.keys
+        assertEquals(setOf("kcp", "hysteria"), others)
+        val known = listOf(
+            Settings(ipv6 = Auto.Off, quic = Auto.On, pushDirect = false, logLevel = LogLevel.None),
+            Settings(dns = Dns(listOf("9.9.9.9", "tcp://1.1.1.1"), "192.168.1.1", mapOf("a.lan" to "192.168.1.2"))),
+            Settings(
+                rules = listOf(
+                    Rule(Route.Direct, domains = listOf("domain:vn"), ips = listOf("203.0.113.0/24", "2001:db8::/32")),
+                    Rule(Route.Block, domains = listOf("keyword:ads", "full:t.example.com", "regexp:^ads?[0-9]*\\.")),
+                    Rule(Route.Proxy, ports = "80,8000-9000", network = "tcp"),
+                ),
+            ),
+        )
+        for (one in known) assertNull(ours.complaint(config(one).of(links.getValue("ws"))))
     }
 
     @Test

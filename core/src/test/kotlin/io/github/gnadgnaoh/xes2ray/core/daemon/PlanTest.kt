@@ -1,14 +1,16 @@
 package io.github.gnadgnaoh.xes2ray.core.daemon
 
 import io.github.gnadgnaoh.xes2ray.core.PrettyJson
-import io.github.gnadgnaoh.xes2ray.core.Xray
 import io.github.gnadgnaoh.xes2ray.core.assertSameAsFile
 import io.github.gnadgnaoh.xes2ray.core.json
 import io.github.gnadgnaoh.xes2ray.core.model.Auto
+import io.github.gnadgnaoh.xes2ray.core.model.Core
 import io.github.gnadgnaoh.xes2ray.core.model.Dns
 import io.github.gnadgnaoh.xes2ray.core.model.Mode
 import io.github.gnadgnaoh.xes2ray.core.model.Server
 import io.github.gnadgnaoh.xes2ray.core.model.Settings
+import io.github.gnadgnaoh.xes2ray.core.realCores
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.encodeToJsonElement
@@ -34,6 +36,15 @@ class PlanTest {
 
     private val servers = listOf(server("a", 8001), server("b", 8002))
 
+    /** The daemon lets our core have SOCKS where Xray gets the network device. */
+    private fun complaint(core: Core, config: JsonObject): String? {
+        val inbounds = config.getValue("inbounds").jsonArray.map { it.jsonObject }.map {
+            if (core == Core.Xray || it["protocol"] != JsonPrimitive("tun")) return@map it
+            JsonObject(it + json("protocol" to "socks", "listen" to "127.0.0.1", "port" to 1, "settings" to json("udp" to true)))
+        }
+        return realCores.of(core).complaint(JsonObject(config + ("inbounds" to JsonArray(inbounds))))
+    }
+
     /** The simulator in the daemon's tests runs with these plans, so that it tests what the app really asks for. */
     @Test
     fun `the simulator has the plans of this app`() {
@@ -42,15 +53,15 @@ class PlanTest {
                 mode = mode, apps = setOf("com.bank"), ipv6 = Auto.On, quic = Auto.On,
                 dns = Dns(hosts = mapOf("xes2ray.test" to "10.9.8.7")),
             )
-            // Somebody has to know where that is before there is a proxy.
+            // For a phone with private DNS. Somebody has to know where the server is before there is a proxy.
             val named = server("named", 8001, "server.lab.internal")
             val plans = mapOf(
                 "a" to Plan.of(settings, servers[0], servers, null),
                 "b" to Plan.of(settings, servers[1], servers, null),
-                "named" to Plan.of(settings, named, servers + named, null),
+                "named" to Plan.of(settings, named, servers + named, null, privateDns = true),
                 "careful" to Plan.of(settings.copy(ipv6 = Auto.Auto, quic = Auto.Auto), servers[0], servers, null),
             )
-            for (plan in plans.values) assertNull(Xray.complaint(plan.config))
+            for (plan in plans.values) for (core in Core.entries) assertNull("$mode $core", complaint(core, plan.config))
             val text = PrettyJson.encodeToString(JsonObject(plans.mapValues { PrettyJson.encodeToJsonElement(it.value) })) + "\n"
             assertSameAsFile("../daemon/tests/plans/${mode.name.lowercase()}.json", text)
         }
@@ -71,7 +82,7 @@ class PlanTest {
         for (mode in Mode.entries) {
             val plan = Plan.of(Settings(mode = mode), servers[0], servers, null)
             val changed = Plan.of(Settings(mode = mode), servers[0], servers, null, privateDns = true)
-            assertNull(Xray.complaint(changed.config))
+            for (core in Core.entries) assertNull("$mode $core", complaint(core, changed.config))
             // Or the daemon would not hear about it.
             assertNotEquals(plan.id, changed.id)
             fun sniffing(plan: Plan) = plan.config.getValue("inbounds").jsonArray.mapNotNull { it.jsonObject["sniffing"]?.jsonObject }

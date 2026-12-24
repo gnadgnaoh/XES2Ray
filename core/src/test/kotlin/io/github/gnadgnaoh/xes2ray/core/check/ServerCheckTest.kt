@@ -6,8 +6,10 @@ import io.github.gnadgnaoh.xes2ray.core.config.XrayConfig
 import io.github.gnadgnaoh.xes2ray.core.json
 import io.github.gnadgnaoh.xes2ray.core.link.ID
 import io.github.gnadgnaoh.xes2ray.core.link.VlessLink
+import io.github.gnadgnaoh.xes2ray.core.model.Core
 import io.github.gnadgnaoh.xes2ray.core.model.Server
 import io.github.gnadgnaoh.xes2ray.core.model.Settings
+import io.github.gnadgnaoh.xes2ray.core.realCores
 import java.io.File
 import java.io.IOException
 import java.net.DatagramPacket
@@ -30,9 +32,13 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.junit.runners.Parameterized
+import org.junit.runners.Parameterized.Parameters
 
-/** Tries servers that run on this computer. The internet behind them is a small web server. */
-class ServerCheckTest {
+/** Tries servers that run on this computer, with each [core]. The internet behind them is a small web server. */
+@RunWith(Parameterized::class)
+class ServerCheckTest(private val core: Core) {
     private val directory = kotlin.io.path.createTempDirectory("check").toFile()
     private val web = HttpServer.create(InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0)
     private val processes = mutableListOf<Process>()
@@ -88,7 +94,7 @@ class ServerCheckTest {
     private fun check(servers: List<Server>, resolvers: List<String> = emptyList()): Map<String, Check> {
         val results = ConcurrentHashMap<String, Check>()
         val config = XrayConfig(Settings(), servers, ipv6 = true)
-        ServerChecks(Xray.program, ::connect).run(servers, config, File(directory, "door"), resolvers) { server, check -> results[server.id] = check }
+        ServerChecks(realCores, ::connect).run(servers, config, core, File(directory, "door"), resolvers) { server, check -> results[server.id] = check }
         return results
     }
 
@@ -131,7 +137,7 @@ class ServerCheckTest {
         assertEquals(mapOf("near" to true, "old" to false, "far" to true), checks.mapValues { it.value.ipv6 })
     }
 
-    /** Says that every name belongs to this computer, until nobody needs that any more. */
+    /** Says that every name belongs to this computer, except those that never exist. Ends with [questions]. */
     private fun answer(questions: DatagramSocket) {
         val packet = DatagramPacket(ByteArray(512), 512)
         while (true) {
@@ -142,9 +148,11 @@ class ServerCheckTest {
             }
             // There may be more after the question, which ends with its type and class.
             val end = (12..<packet.length).first { packet.data[it] == 0.toByte() } + 5
-            val address = if (packet.data[end - 3] == 1.toByte()) byteArrayOf(0xc0.toByte(), 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1) else byteArrayOf()
+            val isKnown = "invalid" !in packet.data.decodeToString(12, end)
+            val address = if (isKnown && packet.data[end - 3] == 1.toByte()) byteArrayOf(0xc0.toByte(), 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1) else byteArrayOf()
             val head = packet.data.copyOf(end)
-            byteArrayOf(0x81.toByte(), 0x80.toByte(), 0, 1, 0, (address.size / 16).toByte(), 0, 0, 0, 0).copyInto(head, 2)
+            val code = if (isKnown) 0x80 else 0x83
+            byteArrayOf(0x81.toByte(), code.toByte(), 0, 1, 0, (address.size / 16).toByte(), 0, 0, 0, 0).copyInto(head, 2)
             questions.send(DatagramPacket(head + address, end + address.size, packet.socketAddress))
         }
     }
@@ -178,17 +186,19 @@ class ServerCheckTest {
 
     @Test
     fun `it tells what is wrong`() {
-        val checks = check(
-            listOf(
-                server("port", ports[2], "type=tcp"),
-                server("name", 443, "type=tcp", address = "nothing.invalid"),
-                server("user", ports[0], "type=tcp", user = "99999999-0000-4000-8000-000000000000"),
-                server("path", ports[1], "type=ws&path=%2Fwrong"),
-                server("tls", ports[0], "type=tcp&security=tls&sni=a.example.com"),
-                // With this one, Xray does not even start.
-                server("nonsense", ports[0], "type=tcp&encryption=nonsense"),
-            ),
+        val servers = listOf(
+            server("port", ports[2], "type=tcp"),
+            server("name", 443, "type=tcp", address = "nothing.invalid"),
+            server("user", ports[0], "type=tcp", user = "99999999-0000-4000-8000-000000000000"),
+            server("path", ports[1], "type=ws&path=%2Fwrong"),
+            server("tls", ports[0], "type=tcp&security=tls&sni=a.example.com"),
+            // With this one, a core does not even start.
+            server("nonsense", ports[0], "type=tcp&encryption=nonsense"),
         )
+        val checks = DatagramSocket(0, InetAddress.getLoopbackAddress()).use { questions ->
+            thread(isDaemon = true) { answer(questions) }
+            check(servers, listOf("udp://127.0.0.1:${questions.localPort}"))
+        }
         assertTrue(checks.values.all { it.delay == null })
         val problems = mapOf(
             "port" to "Nothing listens there", "name" to "was not found", "user" to "user ID", "path" to "error 404", "tls" to "connection breaks",
@@ -198,5 +208,11 @@ class ServerCheckTest {
             val problem = checks.getValue(name).problem?.en.orEmpty()
             assertTrue("$name: $problem", words in problem)
         }
+    }
+
+    private companion object {
+        @JvmStatic
+        @Parameters(name = "{0}")
+        fun cores() = Core.entries
     }
 }

@@ -17,6 +17,6 @@ data class Check(
     /** Whether the server can reach IPv6 addresses. */
     val ipv6: Boolean? = null,
     val problem: Text? = null,
-    /** The same in Xray's words. */
+    /** The same in the words of the core. */
     val details: String? = null,
 )

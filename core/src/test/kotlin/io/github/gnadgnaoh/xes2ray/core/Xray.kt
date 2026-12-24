@@ -1,20 +1,23 @@
 package io.github.gnadgnaoh.xes2ray.core
 
-import io.github.gnadgnaoh.xes2ray.core.check.XrayProgram
+import io.github.gnadgnaoh.xes2ray.core.check.CoreProgram
+import io.github.gnadgnaoh.xes2ray.core.check.Cores
 import io.github.gnadgnaoh.xes2ray.core.config.complete
 import java.io.File
 import kotlinx.serialization.json.JsonObject
 import org.junit.Assume.assumeTrue
 
-/** Runs the real core. Tests that need it are skipped unless XRAY_BIN names a binary. */
-object Xray {
-    private val binary = File(System.getenv("XRAY_BIN").orEmpty())
+/** Runs the real cores. Tests that need them are skipped unless XRAY_BIN and CORE_BIN name them. */
+val realCores: Cores get() = Cores(program("CORE_BIN"), Xray.program)
 
-    val program: XrayProgram
-        get() {
-            assumeTrue("XRAY_BIN is not set", binary.canExecute())
-            return XrayProgram(binary)
-        }
+private fun program(variable: String): CoreProgram {
+    val file = File(System.getenv(variable).orEmpty())
+    assumeTrue("$variable is not set", file.canExecute())
+    return CoreProgram(file)
+}
+
+object Xray {
+    val program: CoreProgram get() = program("XRAY_BIN")
 
     /** What `xray run -test` says about [config], or null if it accepts it. */
     fun complaint(config: JsonObject): String? = program.complaint(config)

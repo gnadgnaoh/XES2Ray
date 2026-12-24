@@ -8,6 +8,10 @@ plugins {
 val upstream = providers.fileContents(rootProject.layout.projectDirectory.file("versions.env")).asText.get().lines()
     .filter { '=' in it && !it.startsWith("#") }.associate { it.substringBefore('=') to it.substringAfter('=') }
 
+/** The version of our core. */
+val core = providers.fileContents(rootProject.layout.projectDirectory.file("xes2ray-core/Cargo.toml")).asText.get().lines()
+    .first { it.startsWith("version = ") }.substringAfter('"').substringBefore('"')
+
 android {
     namespace = "io.github.gnadgnaoh.xes2ray"
     compileSdk {
@@ -21,6 +25,7 @@ android {
         targetSdk = 37
         versionCode = 6
         versionName = "0.2.0"
+        buildConfigField("String", "CORE", "\"$core\"")
         buildConfigField("String", "XRAY", "\"${upstream["XRAY_TAG"]}\"")
         buildConfigField("String", "BPF2SOCKS", "\"${upstream["BPF2SOCKS_TAG"]}\"")
         buildConfigField("String", "HEV", "\"${upstream["HEV_TAG"]}\"")
@@ -116,7 +121,8 @@ abstract class CollectPrograms @Inject constructor(private val files: FileSystem
 }
 
 val collectPrograms = tasks.register<CollectPrograms>("collectPrograms") {
-    programs.from(fileTree(rootDir) { include("xray/out/*/xray", "bpf2socks/out/*/bpf2socks", "hev/out/*/hev", "daemon/out/*/xes2rayd") }.matching { exclude("*/out/host/*") })
+    val names = listOf("xes2ray-core/out/*/xes2ray-core", "xray/out/*/xray", "bpf2socks/out/*/bpf2socks", "hev/out/*/hev", "daemon/out/*/xes2rayd")
+    programs.from(fileTree(rootDir) { include(names) }.matching { exclude("*/out/host/*") })
 }
 
 androidComponents.onVariants { it.sources.jniLibs?.addGeneratedSourceDirectory(collectPrograms, CollectPrograms::output) }

@@ -3,6 +3,7 @@ package io.github.gnadgnaoh.xes2ray.core.daemon
 import io.github.gnadgnaoh.xes2ray.core.AppJson
 import io.github.gnadgnaoh.xes2ray.core.EmptyObject
 import io.github.gnadgnaoh.xes2ray.core.json
+import io.github.gnadgnaoh.xes2ray.core.model.Core
 import io.github.gnadgnaoh.xes2ray.core.text
 import java.io.DataInputStream
 import java.io.EOFException
@@ -40,6 +41,12 @@ data class Status(
     val withoutIpv6: String? = null,
     /** The provider for Android's private DNS, if apps find no names because it cannot be reached. */
     val silentProvider: String? = null,
+    /** The core that works. */
+    val core: Core? = null,
+    /** Why this is Xray and not our own core, although the user wants that one. */
+    val standIn: String? = null,
+    /** A mistake that our core has made. It goes on after that. */
+    val mistake: String? = null,
 ) {
     @Serializable
     enum class State {
@@ -72,7 +79,9 @@ sealed interface Message {
     class Answer(val id: Int, val result: JsonElement) : Message
     class Refusal(val id: Int, val reason: String) : Message
     class NewStatus(val status: Status) : Message
-    class NewLog(val lines: String) : Message
+
+    /** New lines in the log of the daemon, or in the one of the core. */
+    class NewLog(val lines: String, val ofCore: Boolean = false) : Message
 
     /** There is no daemon, and this is why. */
     class Failure(val reason: String) : Message
@@ -116,7 +125,7 @@ class Messages(input: InputStream, private val output: OutputStream) {
         return when {
             id != null -> message.text("error")?.let { Message.Refusal(id, it) } ?: Message.Answer(id, message["result"] ?: JsonNull)
             message.text("event") == "status" -> Message.NewStatus(if (data is JsonNull) Status() else AppJson.decodeFromJsonElement(data))
-            message.text("event") == "log" -> Message.NewLog(message.text("data").orEmpty())
+            message.text("event") in listOf("log", "core") -> Message.NewLog(message.text("data").orEmpty(), message.text("event") == "core")
             message.text("event") == "failure" -> Message.Failure(message.text("data").orEmpty())
             else -> throw IOException("xes2rayd said something unknown")
         }

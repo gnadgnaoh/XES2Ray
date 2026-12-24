@@ -22,10 +22,12 @@ dependencies {
 }
 
 tasks.test {
-    // Real Xray binary for the "xray run -test" checks; the tests are skipped without it.
-    val xray = providers.gradleProperty("xrayBin").orElse(providers.environmentVariable("XRAY_BIN"))
-    inputs.property("xray", xray.orElse(""))
-    environment("XRAY_BIN", xray.getOrElse(""))
+    // Real cores for the checks of configs. Tests that need one are skipped without it.
+    for ((property, name) in listOf("xrayBin" to "XRAY_BIN", "coreBin" to "CORE_BIN")) {
+        val program = providers.gradleProperty(property).orElse(providers.environmentVariable(name))
+        inputs.property(name, program.orElse(""))
+        environment(name, program.getOrElse(""))
+    }
     // Files that tests compare with, or write anew with UPDATE=1.
     inputs.dir("../daemon/tests/plans").withPathSensitivity(PathSensitivity.NONE)
     inputs.property("update", providers.environmentVariable("UPDATE").orElse(""))

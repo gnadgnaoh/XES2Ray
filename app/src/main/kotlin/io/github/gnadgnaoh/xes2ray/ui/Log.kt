@@ -19,6 +19,8 @@ import androidx.compose.material3.AssistChip
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.PrimaryTabRow
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -33,6 +35,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
@@ -42,6 +45,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.gnadgnaoh.xes2ray.App
 import io.github.gnadgnaoh.xes2ray.Model
 import io.github.gnadgnaoh.xes2ray.R
@@ -63,14 +67,17 @@ private const val LINES = 2000
 
 @Composable
 fun Log(model: Model, library: Library, back: () -> Unit) {
+    val state by model.proxy.state.collectAsStateWithLifecycle()
     val lines = remember { mutableStateListOf<LogLine>() }
+    var ofCore by rememberSaveable { mutableStateOf(true) }
     var problems by rememberSaveable { mutableStateOf(false) }
     val shown by remember { derivedStateOf { lines.filter { it.isProblem || !problems } } }
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboard.current
-    LaunchedEffect(Unit) {
-        model.proxy.log.collect { text ->
+    LaunchedEffect(ofCore) {
+        lines.clear()
+        model.proxy.log(ofCore).collect { text ->
             val atEnd = !list.canScrollForward
             lines += readLog(text)
             if (lines.size > LINES) lines.removeRange(0, lines.size - LINES)
@@ -91,7 +98,12 @@ fun Log(model: Model, library: Library, back: () -> Unit) {
         },
     ) { padding ->
         Column(Modifier.padding(top = padding.calculateTopPadding())) {
-            FlowRow(Modifier.padding(horizontal = 16.dp), Arrangement.spacedBy(8.dp)) {
+            // Each has a log of its own, or nobody would find anything in between all the connections.
+            val names = listOf(nameOf(state.status?.core ?: library.settings.core), t("Control", "Điều khiển"))
+            PrimaryTabRow(if (ofCore) 0 else 1, containerColor = Color.Transparent) {
+                names.forEachIndexed { i, name -> Tab(ofCore == (i == 0), { ofCore = i == 0 }, text = { Text(name) }) }
+            }
+            FlowRow(Modifier.padding(16.dp, 8.dp, 16.dp), Arrangement.spacedBy(8.dp)) {
                 Level(library.settings.logLevel) { model.set { copy(logLevel = it) } }
                 FilterChip(problems, { problems = !problems }, { Text(t("Only problems", "Chỉ lỗi và cảnh báo")) })
                 Report(model)

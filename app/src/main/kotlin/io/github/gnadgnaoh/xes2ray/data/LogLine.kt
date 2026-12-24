@@ -16,7 +16,7 @@ private val form = Regex("""(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d)(?:\.\d+)? (?:\[(\w+
 private val written = DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm:ss")
 private val shown = DateTimeFormatter.ofPattern("HH:mm:ss")
 
-/** Takes apart what Xray and xes2rayd write, both in UTC. */
+/** Takes apart what the cores and xes2rayd write, both in UTC. */
 fun readLog(text: String, zone: ZoneId = ZoneId.systemDefault()): List<LogLine> = text.lines().filter(String::isNotBlank).map { line ->
     val (time, level, message) = form.matchEntire(line)?.destructured ?: return@map LogLine("", "", line)
     try {

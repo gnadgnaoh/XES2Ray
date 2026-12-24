@@ -47,7 +47,7 @@ import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
 
 /**
- * Has a VPN that ends in Xray, for phones without root. This is a process of its own, so that the rest
+ * Has a VPN that ends in the core, for phones without root. This is a process of its own, so that the rest
  * of the app need not stay in memory. Its child xes2rayd says when there has to be a VPN, and talks with
  * the screens. The daemon ends when nobody needs it any more, and then so does this service.
  */
@@ -194,7 +194,7 @@ class ProxyVpn : VpnService() {
             // Android takes an empty list for everyone.
             check((wish.apps - packageName).count { isThere { vpn.addAllowedApplication(it) } } > 0) { "no app is chosen" }
         } else {
-            // What Xray sends must not come back to it.
+            // What the core sends must not come back to it.
             for (app in wish.apps + packageName) isThere { vpn.addDisallowedApplication(app) }
         }
         return checkNotNull(vpn.establish()) { "Android does not allow it" }.also {

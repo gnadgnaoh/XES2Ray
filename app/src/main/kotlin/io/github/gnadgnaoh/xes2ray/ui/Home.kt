@@ -16,6 +16,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -35,9 +36,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -58,6 +63,7 @@ import io.github.gnadgnaoh.xes2ray.R
 import io.github.gnadgnaoh.xes2ray.core.check.Check
 import io.github.gnadgnaoh.xes2ray.core.daemon.Status
 import io.github.gnadgnaoh.xes2ray.core.daemon.Traffic
+import io.github.gnadgnaoh.xes2ray.core.model.Core
 import io.github.gnadgnaoh.xes2ray.core.model.Library
 import io.github.gnadgnaoh.xes2ray.core.model.Mode
 import io.github.gnadgnaoh.xes2ray.core.schema.problemsOf
@@ -168,8 +174,11 @@ private fun Headline(state: ProxyState, on: Boolean, mode: Mode) = Column(horizo
             listOfNotNull(nameOf(mode), network, time).joinToString(" · "),
             color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyLarge,
         )
+        status.core?.let { Text(nameOf(it), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium) }
     }
 }
+
+fun nameOf(core: Core): String = if (core == Core.Xray) "Xray" else "XES2Ray Core"
 
 fun nameOf(mode: Mode): String = when (mode) {
     Mode.Tproxy -> "TPROXY"
@@ -210,6 +219,14 @@ private fun Problems(model: Model, library: Library, state: ProxyState, go: (Pla
     val status = state.status
     val mode = library.settings.mode
     val showLog = t("Open the log", "Mở nhật ký") to { go(Place.Log) }
+
+    // Nobody has to wait until a mistake in our core has been found. But the user decides about that.
+    val xrayForNow = t("Use Xray for now", "Dùng tạm Xray") to { model.proxy.use(Core.Xray) }
+    fun isOfOurs(problem: String) = library.settings.core == Core.Xes2ray && nameOf(Core.Xes2ray) in problem
+    val sorry = t(
+        "The core has a problem. Please send a report from the log, so that it can be corrected.",
+        "Lõi gặp lỗi. Hãy vào nhật ký gửi báo cáo lỗi để sửa.",
+    )
     when {
         state.wanted != null -> {}
         state.root == Root.Missing || state.root == Root.Denied -> ProblemCard(
@@ -227,19 +244,20 @@ private fun Problems(model: Model, library: Library, state: ProxyState, go: (Pla
             model.proxy::forget,
         )
         problem != null -> {
-            // Mostly it is the server that makes no sense, which Xray says in its own words.
+            // Mostly it is the server that makes no sense, which a core says in its own words.
             val server = library.server
-            val mistake = remember(server) { server?.let { problemsOf(it.outbound).firstOrNull() } }
+            val mistake = remember(server) { server?.let { problemsOf(it.outbound, library.settings.core).find { found -> !found.isWarning } } }
             ProblemCard(
                 if (state.isOn) t("The change was not applied", "Thay đổi chưa được áp dụng") else t("It could not be switched on", "Không bật được"),
                 listOfNotNull(
                     mistake?.what?.here?.let { "$it." },
-                    adviceOn(problem, mode),
+                    adviceOn(problem, mode) ?: sorry.takeIf { mistake == null && isOfOurs(problem) },
                     if (state.isOn) t("The proxy goes on as before.", "Proxy vẫn chạy như trước.") else null,
                 ).joinToString(" ").ifEmpty { null },
                 problem,
                 if (mistake == null) showLog else t("Edit the server", "Sửa máy chủ") to { go(Place.Editor(server!!.id)) },
                 model.proxy::forget,
+                other = xrayForNow.takeIf { isOfOurs(problem) },
             )
         }
         status?.problem != null -> {
@@ -247,9 +265,13 @@ private fun Problems(model: Model, library: Library, state: ProxyState, go: (Pla
             val simpler = mode.simpler?.takeIf { kernelLacks(why) }
             ProblemCard(
                 t("The proxy has stopped", "Proxy đã dừng"),
-                listOfNotNull(t("It is tried again from time to time.", "App vẫn đang thử lại theo từng đợt."), adviceOn(why, mode)).joinToString(" "),
+                listOfNotNull(
+                    t("It is tried again from time to time.", "App vẫn đang thử lại theo từng đợt."),
+                    adviceOn(why, mode) ?: sorry.takeIf { isOfOurs(why) },
+                ).joinToString(" "),
                 why,
                 if (simpler == null) showLog else t("Use ${nameOf(simpler)}", "Dùng ${nameOf(simpler)}") to { model.proxy.use(simpler, on = true) },
+                other = xrayForNow.takeIf { isOfOurs(why) },
             )
         }
     }
@@ -271,6 +293,27 @@ private fun Problems(model: Model, library: Library, state: ProxyState, go: (Pla
         )
     }
     if (state.wanted == null && status?.state == Status.State.On && status.silentProvider != null) SilentProvider(status.silentProvider!!)
+    if (state.isOn && status?.standIn != null) {
+        ProblemCard(
+            t("Xray is in use", "Đang dùng Xray"),
+            t(
+                "This server or your settings need something that ${nameOf(Core.Xes2ray)} does not have yet, so Xray has taken its place.",
+                "Máy chủ này hoặc cài đặt của bạn cần một tính năng mà ${nameOf(Core.Xes2ray)} chưa có, nên Xray chạy thay.",
+            ),
+            status.standIn, serious = false,
+        )
+    }
+    var read by rememberSaveable { mutableStateOf<String?>(null) }
+    if (state.isOn && status?.mistake != null && status.mistake != read) {
+        ProblemCard(
+            t("${nameOf(Core.Xes2ray)} has made a mistake", "${nameOf(Core.Xes2ray)} vừa gặp lỗi"),
+            t(
+                "It has recovered by itself, but some connections were lost. Please send a report from the log, so that it can be corrected.",
+                "Lõi đã tự chạy tiếp, nhưng vài kết nối bị ngắt. Hãy vào nhật ký gửi báo cáo lỗi để sửa.",
+            ),
+            status.mistake, showLog, { read = status.mistake }, serious = false, other = xrayForNow,
+        )
+    }
     if (state.isOn && status?.withoutIpv6 != null) {
         ProblemCard(
             t("IPv6 is off", "IPv6 đang tắt"),
@@ -304,6 +347,7 @@ fun ProblemCard(
     button: Pair<String, () -> Unit>? = null,
     close: (() -> Unit)? = null,
     serious: Boolean = true,
+    other: Pair<String, () -> Unit>? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     Card(
@@ -316,7 +360,12 @@ fun ProblemCard(
                 Text(title, style = MaterialTheme.typography.titleMedium)
                 if (text != null) Text(text, style = MaterialTheme.typography.bodyMedium)
                 if (!details.isNullOrBlank()) Details(details)
-                if (button != null) FilledTonalButton(button.second, Modifier.padding(top = 8.dp)) { Text(button.first) }
+                if (button != null) {
+                    FlowRow(Modifier.padding(top = 8.dp), Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(button.second) { Text(button.first) }
+                        if (other != null) TextButton(other.second) { Text(other.first) }
+                    }
+                }
             }
             if (close != null) IconButton(close, Modifier.size(24.dp)) { Icon(R.drawable.ic_close, t("Close", "Đóng")) }
         }

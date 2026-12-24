@@ -3,25 +3,33 @@ package io.github.gnadgnaoh.xes2ray.core.model
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
-/** How traffic gets from the apps into Xray. */
+/** The program that talks to the servers. */
+@Serializable
+enum class Core {
+    /** Our own. Servers that need something it does not have yet are left to Xray. */
+    @SerialName("xes2ray") Xes2ray,
+    @SerialName("xray") Xray,
+}
+
+/** How traffic gets from the apps into the core. */
 @Serializable
 enum class Mode {
-    /** Root: the kernel hands connections to Xray unchanged. */
+    /** Root: the kernel hands connections to the core unchanged. */
     @SerialName("tproxy") Tproxy,
 
     /** Root: the same, but TCP gets another destination on its way. */
     @SerialName("redirect") Redirect,
 
-    /** Root: connections leave through a network device from which Xray reads the packets. */
+    /** Root: connections leave through a network device, and the core gets what is in the packets. */
     @SerialName("tun") Tun,
 
-    /** Root: the same with hev-socks5-tunnel, which passes connections on to Xray. */
+    /** Root: the same, always with hev-socks5-tunnel in between. */
     @SerialName("tun2socks") Tun2socks,
 
-    /** Root: BPF programs lead connections to bpf2socks, which passes them on to Xray. */
+    /** Root: BPF programs lead connections to bpf2socks, which passes them on to the core. */
     @SerialName("bpf2socks") Bpf2socks,
 
-    /** The app opens a VPN that ends in Xray. This is the only one that works without root. */
+    /** The app opens a VPN that ends in the core. This is the only one that works without root. */
     @SerialName("vpn") Vpn;
 
     val needsRoot get() = this != Vpn
@@ -64,7 +72,7 @@ enum class Auto {
     fun or(choice: Boolean): Boolean = if (this == Auto) choice else this == On
 }
 
-/** What apps get after Xray failed several times in a row. */
+/** What apps get after the core failed several times in a row. */
 @Serializable
 enum class WhenDown {
     @SerialName("direct") Direct,
@@ -114,6 +122,7 @@ data class Dns(
 @Serializable
 data class Settings(
     val mode: Mode = Mode.Tproxy,
+    val core: Core = Core.Xes2ray,
     val networks: Networks = Networks.All,
     /** Names of Wi-Fi networks that do without the proxy. */
     val directWifi: Set<String> = emptySet(),

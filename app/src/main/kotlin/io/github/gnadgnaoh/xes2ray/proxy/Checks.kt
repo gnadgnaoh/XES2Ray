@@ -2,9 +2,9 @@ package io.github.gnadgnaoh.xes2ray.proxy
 
 import io.github.gnadgnaoh.xes2ray.core.Text
 import io.github.gnadgnaoh.xes2ray.core.check.Check
+import io.github.gnadgnaoh.xes2ray.core.check.Cores
 import io.github.gnadgnaoh.xes2ray.core.check.Line
 import io.github.gnadgnaoh.xes2ray.core.check.ServerChecks
-import io.github.gnadgnaoh.xes2ray.core.check.XrayProgram
 import io.github.gnadgnaoh.xes2ray.core.config.XrayConfig
 import io.github.gnadgnaoh.xes2ray.core.model.Server
 import io.github.gnadgnaoh.xes2ray.core.model.newId
@@ -25,13 +25,13 @@ import kotlinx.coroutines.withContext
 class Checks(
     private val store: Store,
     private val scope: CoroutineScope,
-    program: XrayProgram,
+    cores: Cores,
     /** Has a short path, as those of sockets cannot be long. */
     private val directory: File,
-    /** The DNS servers that have to be asked instead of Android. */
+    /** The DNS servers of the network. */
     private val resolvers: () -> List<String>,
 ) {
-    private val checks = ServerChecks(program, ::connect)
+    private val checks = ServerChecks(cores, ::connect)
     private val current = MutableStateFlow(emptySet<String>())
 
     /** Ids of the servers that are being tried. */
@@ -48,9 +48,9 @@ class Checks(
             val config = XrayConfig(library.settings, library.servers, ipv6 = true)
             withContext(Dispatchers.IO) {
                 try {
-                    checks.run(servers, config, File(directory, newId()), resolvers(), ::finish)
+                    checks.run(servers, config, library.settings.core, File(directory, newId()), resolvers(), ::finish)
                 } catch (e: IOException) {
-                    val problem = Text("Xray does not run on this phone", "Xray không chạy được trên máy này")
+                    val problem = Text("The core does not run on this phone", "Lõi không chạy được trên máy này")
                     for (server in servers) finish(server, Check(System.currentTimeMillis(), problem = problem, details = e.message))
                 }
             }

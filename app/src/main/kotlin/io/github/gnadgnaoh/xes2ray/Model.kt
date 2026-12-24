@@ -1,7 +1,7 @@
 package io.github.gnadgnaoh.xes2ray
 
 import io.github.gnadgnaoh.xes2ray.core.Text
-import io.github.gnadgnaoh.xes2ray.core.check.XrayProgram
+import io.github.gnadgnaoh.xes2ray.core.check.Cores
 import io.github.gnadgnaoh.xes2ray.core.daemon.Plan
 import io.github.gnadgnaoh.xes2ray.core.link.readServers
 import io.github.gnadgnaoh.xes2ray.core.link.webAddress
@@ -29,9 +29,9 @@ import kotlinx.coroutines.launch
 class Model(
     files: File,
     cache: File,
-    val xray: XrayProgram,
+    val cores: Cores,
     val scope: CoroutineScope,
-    /** Whom to ask for names without the proxy. If there is nobody, that is Android. */
+    /** Whom to ask for names without the proxy. */
     resolvers: () -> List<String> = { emptyList() },
     /** What the daemon has to do on this phone, or null without a server. */
     planOf: (Library) -> Plan? = { Plan.of(it) },
@@ -42,7 +42,7 @@ class Model(
 ) {
     val store = Store(files, scope)
     val proxy = Proxy(store, scope, planOf) { mode, start -> if (mode.needsRoot) daemon("ctl") else vpn(start) }
-    val checks = Checks(store, scope, xray, cache, resolvers)
+    val checks = Checks(store, scope, cores, cache, resolvers)
     val subscriptions = Subscriptions(store, scope, "XES2Ray/${BuildConfig.VERSION_NAME}", ::tell)
 
     private val current = MutableSharedFlow<News>(extraBufferCapacity = 8)

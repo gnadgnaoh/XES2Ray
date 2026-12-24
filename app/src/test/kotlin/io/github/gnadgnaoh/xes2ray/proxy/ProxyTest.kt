@@ -185,7 +185,8 @@ class ProxyTest {
     fun `traffic and log are followed`() = test {
         switchOn()
         assertEquals(5L, proxy.traffic.first().down)
-        assertEquals(listOf("old\n", "new\n"), proxy.log.take(2).toList())
+        assertEquals(listOf("old\n", "new log\n"), proxy.log(ofCore = false).take(2).toList())
+        assertEquals(listOf("old core\n", "new core\n"), proxy.log(ofCore = true).take(2).toList())
         while (daemon.asked.count { it == "log" } < 2) delay(10)
     }
 
