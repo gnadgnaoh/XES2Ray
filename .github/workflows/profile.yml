@@ -1,0 +1,56 @@
+name: Profile
+
+# Finds out which classes and methods the app uses, on an Android emulator. Android prepares them when it has
+# time, and R8 puts those for the start next to each other. The files belong into app/src/main/baselineProfiles.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  profile:
+    name: What the app uses
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v6
+      - uses: actions/cache/restore@v6
+        with:
+          path: xray/out/host
+          key: xray-host-${{ hashFiles('versions.env', 'native.sh', 'xray/build.sh') }}
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            bpf2socks/out
+            hev/out
+          key: helpers-${{ hashFiles('versions.env', 'native.sh', 'bpf2socks/*.sh', 'hev/*.*') }}
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v6
+        with:
+          path: xes2ray-core/out
+          key: core-${{ github.sha }}
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v6
+        with:
+          path: daemon/out
+          key: daemon-${{ github.sha }}
+          fail-on-cache-miss: true
+      - run: ./gradlew :app:assembleRelease -Preadable
+      - name: Let everyone use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - run: emulator/start.sh 34 default
+      - run: emulator/test.py app/build/outputs/apk/release/app-x86_64-release.apk xray/out/host/xray results profile
+      # The log always has room for that: base64 -d | tar -xJ
+      - if: always()
+        run: tar -cJ -C results baseline-prof.txt startup-prof.txt | base64 -w 200

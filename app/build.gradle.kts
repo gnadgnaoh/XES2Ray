@@ -44,7 +44,8 @@ android {
 
     buildTypes {
         release {
-            optimization.enable = true
+            // To find out what the app uses, its names have to be readable.
+            optimization.enable = !providers.gradleProperty("readable").isPresent
             signingConfig = ours ?: signingConfigs.getByName("debug")
         }
     }

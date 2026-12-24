@@ -241,7 +241,9 @@ def situation():
     package = shell(f"pm path {APP}").strip().removeprefix("package:").rpartition("/")[0]
     file.write_text(root(f"{package}/lib/x86_64/libxes2rayd.so report {VPN}", limit=300))
     lines = [line for line in file.read_text().splitlines() if re.search(r"\[(Info|Warning|Error)] daemon/", line)]
-    return "\n".join([*fetched, *lines[-30:], f"There is more in {file.name}"])
+    # The time comes first, here and in what the app has noted.
+    notes = root(f"tail -n 40 /data/data/{APP}/no_backup/notes.txt").splitlines()
+    return "\n".join([*fetched, *sorted(lines + notes)[-45:], f"There is more in {file.name}"])
 
 
 situation.count = 0
@@ -559,7 +561,8 @@ def with_tproxy():
 
     root("setprop ctl.restart netd")
     time.sleep(3)
-    step("it survives a restart of netd", until(is_proxied), situation)
+    # Android has to find its networks again, for which old versions need longer.
+    step("it survives a restart of netd", until(is_proxied, 90), situation)
     install("-r")
     time.sleep(3)
     step("it goes on after an update of the app", until(is_proxied), situation)
@@ -597,7 +600,7 @@ def other_modes(link):
     install("-g")
     allow(True)
     open_link(link)
-    step("the link becomes a server", find("Test server") is not None)
+    step("the link becomes a server", find("Test server", 60) is not None)
     tap("Settings")
     tap("Home")
     for mode in OTHERS:
@@ -836,7 +839,131 @@ def look_at_logs():
     print(f"{len(denied)} refusals by SELinux about us\n  " + "\n  ".join(denied[:20]))
 
 
-PARTS = {"modes": everything, "other-modes": other_modes, "private-dns": private_dns, "other-private-dns": other_private_dns}
+def back():
+    shell("input keyevent BACK")
+    time.sleep(1)
+
+
+def profiles(action, extras=""):
+    """Asks the part of the app that is there for such tests."""
+    receiver = f"{APP}/androidx.profileinstaller.ProfileInstallReceiver"
+    return shell(f"am broadcast -a androidx.profileinstaller.action.{action} {extras} {receiver}").strip().rpartition("\n")[2]
+
+
+def profile(link):
+    """Writes down which classes and methods the app uses, for Android and for R8. Their names have to be the
+    ones in the source, so this needs a package that R8 has not touched."""
+    install("-g")
+    allow(True)
+    # The package brings what its libraries think of themselves. Only what the app really uses counts here.
+    print(profiles("SKIP_FILE", "-e EXTRA_SKIP_FILE_OPERATION WRITE_SKIP_FILE"))
+
+    def save(name=None):
+        # Until then everything that has run counts as part of the start.
+        time.sleep(8)
+        print(profiles("SAVE_PROFILE"))
+        time.sleep(4)
+        if name:
+            print(shell(f"cmd package dump-profiles --dump-classes-and-methods {APP}").strip())
+            text = root(f"cat /data/misc/profman/{APP}-primary.prof.txt", limit=300)
+            # D8 makes up such classes anew each time.
+            rules = sorted({line for line in text.splitlines() if re.match("[HSPL]", line) and "$$ExternalSynthetic" not in line})
+            step(f"{name} has {len(rules)} lines", len(rules) > 1000 and any(APP.replace(".", "/") in rule for rule in rules), lambda: text[:2000])
+            (RESULTS / name).write_text("\n".join(rules) + "\n")
+
+    def start(shown):
+        shell(f"am force-stop {APP}")
+        shell(f"am start -W {APP}/.MainActivity")
+        step(f"it starts, and shows '{shown}'", find(shown, 60) is not None)
+        save()
+    start("There is no server yet")
+    start("There is no server yet")
+    open_link(link)
+    step("the link becomes a server", find("Test server", 60) is not None)
+    for _ in range(2):
+        start("Test server")
+    tap("Proxy")
+    step("the proxy is on", until(is_proxied), situation)
+    for _ in range(2):
+        start("Test server")
+    save("startup-prof.txt")
+
+    def look(*names):
+        """Opens one page after the other, looks at each of them, and goes back."""
+        for name in names:
+            tap(name)
+            for direction in ("down", "down", "up"):
+                scroll(direction)
+        for _ in names:
+            back()
+
+    def settings():
+        tap("Settings")
+        look("Apps")
+        look("Rules", "Add a rule")
+        look("About", "All licences")
+        look("Log")
+        # The names of the choices are on the screen, too.
+        for name in ("Mode", "Core", "Networks", "QUIC in apps"):
+            tap(name)
+            back()
+
+    def servers():
+        tap("Servers")
+        tap("Test all")
+        tap("Options for Test server")
+        look("Edit")
+        tap("Options for Test server")
+        tap("Duplicate")
+        for name in ("Options", "Add"):
+            tap(name)
+            back()
+
+    def home():
+        tap("Home")
+        look("Log")
+        tap("Proxy")
+        step("the proxy is off", until(lambda: not is_proxied()), situation)
+        tap("Proxy")
+        step("the proxy is on again", until(is_proxied), situation)
+    for part in (settings, servers, home):
+        open_app()
+        try:
+            part()
+        except AssertionError as error:
+            step(f"{part.__name__}: {error}", False)
+        picture(part.__name__)
+    save("baseline-prof.txt")
+
+
+def starts(link):
+    """How long it takes to open the app."""
+    install("-g")
+    allow(True)
+    open_link(link)
+    step("the link becomes a server", find("Test server", 60) is not None)
+
+    def measure(when):
+        times = []
+        for _ in range(15):
+            shell(f"am force-stop {APP}")
+            # As if the phone had done something else for a while.
+            root("sync; echo 3 > /proc/sys/vm/drop_caches")
+            time.sleep(1)
+            took = re.search(r"TotalTime: (\d+)", shell(f"am start -W {APP}/.MainActivity"))
+            times.append(int(took[1]) if took else 0)
+            time.sleep(2)
+        print(f"{when}: {sorted(times)[len(times) // 2]} ms, of {times}")
+    measure("just installed")
+    print(profiles("INSTALL_PROFILE"))
+    print(shell(f"cmd package compile -f -m speed-profile {APP}", limit=300).strip())
+    measure("after a night, when Android has prepared it")
+
+
+PARTS = {
+    "modes": everything, "other-modes": other_modes, "private-dns": private_dns, "other-private-dns": other_private_dns,
+    "profile": profile, "starts": starts,
+}
 
 
 def main():
