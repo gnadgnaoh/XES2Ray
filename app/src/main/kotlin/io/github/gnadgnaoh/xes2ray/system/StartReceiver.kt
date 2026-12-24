@@ -27,7 +27,11 @@ class StartReceiver : BroadcastReceiver() {
                 !library.settings.mode.needsRoot && goesOn && VpnService.prepare(context) == null -> {
                     context.startForegroundService(Intent(context, ProxyVpn::class.java))
                 }
-                !library.settings.mode.needsRoot -> model.proxy.look()
+                !library.settings.mode.needsRoot -> {
+                    // It stays off, unless Android itself has started it.
+                    model.store.change { it.copy(on = false) }
+                    model.proxy.look()
+                }
                 library.rooted -> {
                     // The daemon itself remembers whether there is something to do.
                     callDaemon(model)

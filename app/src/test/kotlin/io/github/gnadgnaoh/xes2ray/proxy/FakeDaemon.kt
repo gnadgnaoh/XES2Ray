@@ -59,6 +59,12 @@ class FakeDaemon {
 
     fun hangUp() = line!!.end()
 
+    /** The service tells a new one what to do. */
+    fun goOn() {
+        status = example
+        line!!.tell()
+    }
+
     /** With all it knew. */
     fun end() {
         runs = false
@@ -121,7 +127,7 @@ class FakeDaemon {
             return json("result" to json())
         }
 
-        private fun tell() = say(json("event" to "status", "data" to AppJson.encodeToJsonElement(status)))
+        fun tell() = say(json("event" to "status", "data" to AppJson.encodeToJsonElement(status)))
 
         private fun say(message: JsonObject) {
             val bytes = message.toString().encodeToByteArray()

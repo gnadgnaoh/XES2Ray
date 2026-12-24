@@ -5,6 +5,7 @@ import io.github.gnadgnaoh.xes2ray.core.link.VlessLink
 import io.github.gnadgnaoh.xes2ray.core.model.Library
 import io.github.gnadgnaoh.xes2ray.core.model.Mode
 import io.github.gnadgnaoh.xes2ray.data.Store
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -14,6 +15,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -32,7 +34,7 @@ class ProxyTest {
     private val daemon = FakeDaemon()
     private val vpn = FakeDaemon()
     private var privateDns = false
-    private val proxy = Proxy(store, scope, { Plan.of(it, privateDns) }, calm = 40, linger = 100) { mode, start -> if (mode.needsRoot) daemon.call() else vpn.find(start) }
+    private val proxy = Proxy(store, scope, { Plan.of(it, privateDns) }, calm = 40, linger = 100, patience = 300) { mode, start -> if (mode.needsRoot) daemon.call() else vpn.find(start) }
 
     @After
     fun stop() {
@@ -206,12 +208,50 @@ class ProxyTest {
         assertEquals(listOf("start"), vpn.asked)
         // Without its daemon there is no VPN any more.
         vpn.end()
-        until { !it.isOn }
-        assertFalse(store.loaded().on)
+        assertFalse(until { !it.isOn }.shows(remembered = true))
+        store.library.first { it?.on == false }
         proxy.switch(false)
         delay(100)
         assertNull(proxy.state.value.problem)
         assertEquals(listOf("start"), vpn.asked)
+    }
+
+    @Test
+    fun `a VPN may come back after a crash`() = test {
+        useVpn()
+        switchOn()
+        val notes = CopyOnWriteArrayList<Boolean>()
+        val notebook = scope.launch { store.library.collect { notes += it!!.on } }
+        delay(150)
+        vpn.end()
+        until { !it.isOn }
+        // The service has started a new daemon, which does not know yet what it has to do.
+        vpn.runs = true
+        while (vpn.open == 0) delay(10)
+        delay(50)
+        assertFalse(proxy.state.value.isOn)
+        vpn.goOn()
+        until { it.isOn }
+        delay(400)
+        assertEquals(listOf(true), notes.distinct())
+
+        // If the user wants it to be off, there is nothing to wait for.
+        proxy.switch(false)
+        until { !it.isOn && it.wanted == null }
+        assertFalse(store.loaded().on)
+        notebook.cancel()
+    }
+
+    @Test
+    fun `whoever looks waits until it is clear whether the VPN comes back`() = test {
+        useVpn()
+        store.change { it.copy(on = true) }
+        proxy.look()
+        assertFalse(store.loaded().on)
+        // This time there is nothing to find out.
+        val began = System.nanoTime()
+        proxy.look()
+        assertTrue(System.nanoTime() - began < 200_000_000)
     }
 
     @Test

@@ -105,7 +105,7 @@ fun Home(model: Model, library: Library, go: (Place) -> Unit, showServers: () ->
     ) { padding ->
         Contents(padding) {
             Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), Arrangement.spacedBy(20.dp), Alignment.CenterHorizontally) {
-                val on = state.wanted ?: if (state.status == null) library.on else state.isOn
+                val on = state.shows(library.on)
                 PowerButton(state, on) { switch(!on) }
                 Headline(state, on, library.settings.mode)
             }

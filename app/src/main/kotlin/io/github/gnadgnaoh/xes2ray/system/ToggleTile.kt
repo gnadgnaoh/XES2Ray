@@ -25,7 +25,7 @@ class ToggleTile : TileService() {
         watching?.cancel()
         watching = model.scope.launch {
             combine(model.store.library.filterNotNull(), model.proxy.state) { library, state ->
-                Triple(state.wanted ?: library.on, state.wanted != null, library.server?.name)
+                Triple(state.shows(library.on), state.wanted != null, library.server?.name)
             }.collect { (on, busy, server) -> show(on, busy, server) }
         }
     }
@@ -38,7 +38,7 @@ class ToggleTile : TileService() {
         model.scope.launch {
             // Android may have started the app just for this.
             val library = model.store.loaded()
-            val on = model.proxy.state.value.wanted ?: library.on
+            val on = model.proxy.state.value.shows(library.on)
             note("the tile was tapped while the proxy was on: $on")
             // Only the app can explain what is missing.
             if (on || isReady(library)) model.proxy.switch(!on) else open()

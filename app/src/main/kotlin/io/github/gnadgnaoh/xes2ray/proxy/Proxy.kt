@@ -34,6 +34,7 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.onSubscription
@@ -82,6 +83,9 @@ data class ProxyState(
     val replaced: Replaced? = null,
 ) {
     val isOn: Boolean get() = status != null && status.state != Status.State.Off
+
+    /** What the switch shows. Until the daemon has said something, this goes by what the app has [remembered]. */
+    fun shows(remembered: Boolean): Boolean = wanted ?: if (status == null) remembered else isOn
 }
 
 /**
@@ -97,6 +101,8 @@ class Proxy(
     private val calm: Long = 700,
     /** How long to keep the conversation when nobody looks any more. */
     private val linger: Long = 5_000,
+    /** How long a VPN may be gone before it counts as switched off, in milliseconds. */
+    private val patience: Long = 5_000,
     /** Calls the daemon for this mode. If it does not have to start one, it may return null. */
     private val call: (Mode, start: Boolean) -> Partner?,
 ) {
@@ -106,6 +112,9 @@ class Proxy(
     @Volatile private var session: Deferred<Session>? = null
     private var visitors = 0
     private var goodbye: Job? = null
+
+    /** Finds out whether a VPN that was on comes back. */
+    private var doubt: Job? = null
 
     /** The daemon does one thing after the other. */
     private val turns = Mutex()
@@ -138,6 +147,8 @@ class Proxy(
     suspend fun look() {
         val library = store.loaded()
         if (library.rooted || !library.settings.mode.needsRoot) quietly { visit { session() } }
+        // Android may stop this process as soon as nobody waits any more.
+        doubt?.join()
     }
 
     fun leave() {
@@ -268,6 +279,7 @@ class Proxy(
             refused = plan?.id
             throw e
         }
+        if (plan == null) store.change { it.copy(on = false) }
         refused = null
         forget()
     }
@@ -368,13 +380,35 @@ class Proxy(
     }
 
     /** The daemon of a VPN is gone, and with it the VPN. */
-    private fun isOff() = hear(Message.NewStatus(Status()), Mode.Vpn)
+    private fun isOff() {
+        current.update { it.copy(status = Status()) }
+        doubt()
+    }
+
+    /**
+     * There is no VPN, but nobody has switched it off here. After a crash the service brings it back, and while
+     * the app is replaced this process does not get far. So the app remembers for a while that it was on.
+     */
+    private fun doubt() {
+        scope.launch {
+            if (!store.loaded().on || doubt?.isActive == true) return@launch
+            note("the VPN is gone, and may come back")
+            doubt = launch {
+                delay(patience)
+                quietly { visit { session() } }
+                note("the VPN is back: ${state.value.isOn}")
+                store.change { it.copy(on = state.value.isOn) }
+            }
+        }
+    }
 
     private fun hear(message: Message, mode: Mode) {
         when (message) {
             is Message.NewStatus -> {
-                current.update { it.copy(root = if (mode.needsRoot) Root.Granted else it.root, status = message.status) }
-                store.change { it.copy(rooted = it.rooted || mode.needsRoot, on = message.status.state != Status.State.Off) }
+                val before = current.getAndUpdate { it.copy(root = if (mode.needsRoot) Root.Granted else it.root, status = message.status) }
+                val isOn = message.status.state != Status.State.Off
+                // A new daemon says that it is off before the service tells it what to do.
+                if (isOn || before.isOn || mode.needsRoot) store.change { it.copy(rooted = it.rooted || mode.needsRoot, on = isOn) } else doubt()
             }
             is Message.NewLog -> lines.tryEmit(message)
             else -> {}
