@@ -44,7 +44,7 @@ NOBODY = "203.0.113.81"
 PROVIDER, OTHER, GOOGLE, SILENT = "dns.nextdns.io", "one.one.one.one", "dns.google", "example.org"
 
 PACKAGE, XRAY, RESULTS = (pathlib.Path(argument).resolve() for argument in sys.argv[1:4])
-MODULE = PACKAGE.with_name("XES2Ray-module.zip")
+MODULE = pathlib.Path(__file__).resolve().parents[1] / "module/out/XES2Ray-module.zip"
 ADB = pathlib.Path(os.environ["ANDROID_HOME"], "platform-tools", "adb")
 RESULTS.mkdir(parents=True, exist_ok=True)
 failed = []
@@ -424,7 +424,8 @@ def install(option):
 def works(mode, limit=30, core="xes2ray-core"):
     if not step(f"{mode} works", until(is_proxied, limit), situation):
         return False
-    step(f"that is with {core}", running(core) and cores() == running(core), programs)
+    # When the core changes, both run for a moment.
+    step(f"that is with {core}", until(lambda: running(core) and cores() == running(core), 10), programs)
     step("UDP works, too", GREETING in fetch("udp", ADDRESS, 9), situation)
     if API >= 30 or mode == "VPN":
         answer = fetch("udp", KNOWN, 9)
@@ -638,7 +639,7 @@ def without_screens():
     adb("push", str(MODULE), "/data/local/tmp/module.zip")
     print(root("magisk --install-module /data/local/tmp/module.zip"))
     # Magisk only moves it when the phone starts again.
-    files = root("ls -d /data/adb/modules*/xes2ray/service.sh").strip().rpartition("/")[0]
+    files = root("ls -d /data/adb/modules*/xes2ray/service.sh 2> /dev/null").strip().rpartition("/")[0]
     if not step("the module can be installed", files, lambda: root("ls -R /data/adb/modules*")):
         return
     crash()
