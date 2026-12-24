@@ -9,7 +9,7 @@ use std::collections::{BinaryHeap, HashMap};
 use std::fmt::Display;
 use std::fs::{self, Permissions};
 use std::mem;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
@@ -95,6 +95,7 @@ pub struct Door {
     pub tag: Rc<str>,
     pub kind: Kind,
     pub sniffs: bool,
+    pub by_address: bool,
     pub accounts: Vec<(String, String)>,
     socket: OwnedFd,
     /// Whether datagrams come in here.
@@ -209,6 +210,7 @@ fn doors(config: &Config) -> Result<Vec<Door>> {
             tag,
             kind,
             sniffs: false,
+            by_address: false,
             accounts: Vec::new(),
             socket,
             datagrams: false,
@@ -219,9 +221,18 @@ fn doors(config: &Config) -> Result<Vec<Door>> {
     }
     for inbound in &config.inbounds {
         let mut open = |socket: OwnedFd, datagrams, address| {
-            let (tag, kind, sniffs) = (inbound.tag.clone(), inbound.kind, inbound.sniffs);
-            let (accounts, options) = (inbound.accounts.clone(), inbound.options.clone());
-            doors.push(Door { tag, kind, sniffs, accounts, socket, datagrams, is_api: false, address, options });
+            doors.push(Door {
+                tag: inbound.tag.clone(),
+                kind: inbound.kind,
+                sniffs: inbound.sniffs,
+                by_address: inbound.by_address,
+                accounts: inbound.accounts.clone(),
+                socket,
+                datagrams,
+                is_api: false,
+                address,
+                options: inbound.options.clone(),
+            });
         };
         match &inbound.place {
             Place::File(path, rights) => {
@@ -319,8 +330,9 @@ impl Core {
             log::flush();
             let limit = match self.timers.peek() {
                 _ if !self.again.is_empty() => Some(Duration::ZERO),
+                // `now` is always a little ahead.
                 Some(Reverse((at, ..))) => {
-                    Some((self.start + Duration::from_millis(*at)).saturating_duration_since(Instant::now()))
+                    Some((self.start + Duration::from_millis(at - 1)).saturating_duration_since(Instant::now()))
                 }
                 None => None,
             };
@@ -403,7 +415,6 @@ impl Core {
 
     // Time
 
-    /// Has something happen when `timer` says so.
     /// Puts new buffers in place of those that a mistake has lost, or left with something in them.
     pub fn renew_buffers(&mut self) {
         if self.inbox.len() != INBOX {
@@ -416,6 +427,11 @@ impl Core {
         (self.front, self.parts, self.found) = (Vec::new(), Vec::new(), Vec::new());
         self.receiver = Token::default();
         self.dirty = Vec::new();
+    }
+
+    /// When a time has come, in our milliseconds.
+    pub fn time_of(&self, at: Instant) -> u64 {
+        at.saturating_duration_since(self.start).as_nanos().div_ceil(1_000_000) as u64 + 1
     }
 
     pub fn forget_timers(&mut self) {
@@ -431,6 +447,7 @@ impl Core {
         Ok(())
     }
 
+    /// Has something happen when `timer` says so.
     pub fn arm(&mut self, timer: &mut Timer, kind: u64, token: Token) {
         let Some(at) = timer.next() else { return };
         if timer.armed == 0 || at < timer.armed {
@@ -571,10 +588,12 @@ impl Core {
     fn welcome(&mut self, at: usize, socket: OwnedFd) -> Result<()> {
         let door = &self.doors[at];
         let own = socket2::SockRef::from(&socket);
-        let client = own.peer_addr()?.as_socket().context("from nowhere")?;
+        // Whoever comes over a Unix socket has no address.
+        let client = own.peer_addr()?.as_socket().unwrap_or((Ipv4Addr::UNSPECIFIED, 0).into());
         let (address, stage) = match door.kind {
             Kind::Tproxy { .. } => (own.local_addr()?.as_socket(), Stage::Look),
             Kind::Redirect => (Some(sys::redirected(&socket)?), Stage::Look),
+            Kind::Http => (None, Stage::Command),
             _ => (None, Stage::Greeting),
         };
         // Someone who comes here directly would only find himself.
@@ -584,6 +603,7 @@ impl Core {
             ip: address.map(|address| address.ip()),
             name: None,
             port: address.map_or(0, |address| address.port()),
+            by_address: false,
         };
         let token = self.flows.reserve();
         if let Err(error) = self.epoll.add(&socket, sys::IN, token.pack(FLOW)) {
@@ -605,7 +625,7 @@ impl Core {
         let mut inbox = mem::take(&mut self.inbox);
         let mut batch = self.take_batch();
         for _ in 0..BATCHES {
-            let count = batch.receive(&self.doors[at], &mut inbox).unwrap_or_else(|error| {
+            let count = batch.receive(&self.doors[at], &mut inbox, sys::SLOT).unwrap_or_else(|error| {
                 note!(Info, "datagrams: {error}");
                 0
             });
@@ -613,7 +633,7 @@ impl Core {
                 let Some(datagram) = batch.get(slot) else { continue };
                 let door = &self.doors[at];
                 let Some(to) = datagram.to.filter(|to| !is_here(door, Some(*to))) else { continue };
-                let target = Target { ip: Some(to.ip()), name: None, port: to.port() };
+                let target = Target::at(to.ip(), to.port());
                 let back = Back::Voice(door.options.mark);
                 self.datagram(at, back, datagram.from, target, &inbox[slot * sys::SLOT..][..datagram.size]);
             }
@@ -644,6 +664,7 @@ impl Core {
             let to: &dyn Display = match (&self.chosen, way) {
                 (Some(server), Way::Proxy) => &server.tag,
                 (None, Way::Proxy) => &"nobody",
+                (_, Way::Server(at)) => &self.rules.chosen[at],
                 (_, Way::Direct) => &"direct",
                 (_, Way::Names) => &"dns",
                 (_, Way::Metrics) => &"metrics",

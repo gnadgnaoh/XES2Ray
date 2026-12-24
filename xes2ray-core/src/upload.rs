@@ -7,13 +7,14 @@ use std::mem;
 
 use anyhow::{Result, bail};
 
-use crate::config::{Http, Mode};
+use crate::config::{Carrier, Http, Mode};
 use crate::conn::{Conn, Kind, Phase, Role};
 use crate::core::{Core, FLOW};
 use crate::flow::{Flow, Near};
+use crate::h3::H3;
 use crate::hpack;
 use crate::sys::part;
-use crate::{grpc, h2, tls, ws};
+use crate::{grpc, h2, h3, qpack, tls, ws};
 
 /// Records that are sent at once at most, and at least if the server does not take so much.
 pub const RECORDS: usize = 16;
@@ -29,11 +30,12 @@ pub const STEP: usize = tls::HEAD + tls::LARGEST + 1 + tls::TAG;
 pub const WIRE: usize = RECORDS * STEP;
 /// So much is handled for one connection before the others have their turn.
 pub const TURNS: usize = 4;
-/// What is read at once as long as Vision hides the sizes.
+/// What is read at once as long as Vision hides the sizes, and what goes into one frame over QUIC.
 const PADDED: usize = 16 << 10;
+const PART: usize = 64 << 10;
 
-/// Uploads that the server has not confirmed. It keeps at most 30 that are not in order.
-const UPLOADS: u32 = 24;
+/// Parts of an upload since the first one that the server has not confirmed. It keeps at most 30 that are not in order.
+const UPLOADS: usize = 24;
 /// Nothing has to wait for more if it is so much. The window of an app may be full with that.
 const MUCH: usize = 32 << 10;
 /// Milliseconds between two uploads with datagrams.
@@ -117,15 +119,23 @@ impl Core {
             && flow.stream == 0
             && matches!(http.mode, Mode::Packets | Mode::Halves)
         {
-            if !conn.h2().may_open() {
+            if !conn.may_open() {
                 conn.wait(flow);
                 return Ok(());
             }
             flow.started = true;
-            flow.stream = conn.h2().open(flow.token, Role::Answer);
-            let mut control = mem::take(&mut conn.control);
-            self.request(conn, http, &mut control, flow, (flow.stream, Role::Answer), None);
-            conn.control = control;
+            flow.stream = conn.open(flow, Role::Answer);
+            if let Some(carrier) = &http.carrier {
+                let fields = self.fields(http, carrier, flow, Role::Answer, None);
+                let mut out = Vec::with_capacity(fields.len() + 8);
+                h3::head(&mut out, h3::HEADERS, fields.len());
+                out.extend_from_slice(&fields);
+                conn.h3().write(flow.stream, out, true);
+            } else {
+                let mut control = mem::take(&mut conn.control);
+                self.request(conn, http, &mut control, flow, (flow.stream, Role::Answer), None);
+                conn.control = control;
+            }
         }
         for _ in 0..TURNS {
             if flow.uploaded || !flow.readable && flow.head.is_empty() {
@@ -140,7 +150,10 @@ impl Core {
                 self.arm(&mut flow.timer, FLOW, flow.token);
                 return Ok(());
             }
-            let sent = if conn.vision.as_ref().is_some_and(|vision| vision.pads()) {
+            let carrier = http.and_then(|http| Some((http, http.carrier.as_ref()?)));
+            let sent = if let Some((http, carrier)) = carrier {
+                self.send_over_quic(conn, flow, http, carrier)?
+            } else if conn.vision.as_ref().is_some_and(|vision| vision.pads()) {
                 self.send_padded(conn, flow)?
             } else {
                 self.send_some(conn, flow, http)?
@@ -175,10 +188,11 @@ impl Core {
         let mut is_short = false;
         if let Some(http) = http {
             let own = flow.window;
+            let may_open = conn.may_open();
             let h2 = conn.h2();
             let front = flow.head.len() + if http.mode == Mode::Grpc { grpc::HEAD } else { 0 };
             let window = h2.window.min(if is_new { h2.initial } else { own }) - front as i64;
-            if is_new && !h2.may_open() || packets && flow.open >= UPLOADS || window <= 0 {
+            if is_new && !may_open || packets && flow.posts.len() >= UPLOADS || window <= 0 {
                 conn.wait(flow);
                 return Ok(false);
             }
@@ -215,13 +229,73 @@ impl Core {
             self.send(conn, flow, http, count, layout)?;
         }
         if let Some(http) = http.filter(|_| packets && count > 0) {
-            let pause = match flow.near {
-                Near::App(_) => http.pause,
-                Near::Session(_) => http.pause.min(DATAGRAM_PAUSE),
-                Near::Names(_) => 0,
-            };
             // A small window must not make an upload slow.
-            flow.next = if is_short { self.now } else { self.now + pause };
+            flow.next = if is_short { self.now } else { self.now + pause(http, flow) };
+        }
+        Ok(!flow.uploaded)
+    }
+
+    /// The same over QUIC, which looks after records and windows. It keeps what it has got until the server has
+    /// confirmed that.
+    fn send_over_quic(&mut self, conn: &mut Conn, flow: &mut Flow, http: &Http, carrier: &Carrier) -> Result<bool> {
+        let packets = http.mode == Mode::Packets;
+        let is_new = packets || flow.upload == 0;
+        // As long as there is no room for what it has sent, there is none for more.
+        let streams = &conn.streams;
+        let is_full = |h3: &H3| h3.blocked().any(|number| streams.find(number).is_some_and(|it| it.0 == flow.token));
+        let has_room = !matches!(&conn.kind, Kind::H3(h3) if is_full(h3)) && (!packets || flow.posts.len() < UPLOADS);
+        if !has_room || is_new && !conn.may_open() {
+            conn.wait(flow);
+            return Ok(false);
+        }
+
+        let most = if packets { http.most.min(WIRE) } else { PART };
+        let mut count = None;
+        if flow.readable {
+            count = unsafe { flow.fetch(&[part(&self.wire[..most.saturating_sub(flow.head.len())])]) }?;
+        }
+        if count.is_none() && (flow.head.is_empty() || self.is_too_early(flow)) {
+            return Ok(false);
+        }
+        flow.uploaded = count == Some(0);
+        let count = count.unwrap_or(0);
+        let wire = mem::take(&mut self.wire);
+        self.has_sent(flow, &wire[..count], count);
+        let head = mem::take(&mut flow.head);
+        let all = head.len() + count;
+        // Only streams can tell that this was all.
+        if all > 0 || flow.uploaded && !packets {
+            let (mut stream, mut fields) = (flow.upload, Vec::new());
+            if is_new {
+                let role = upload_role(http.mode);
+                stream = conn.open(flow, role);
+                fields = self.fields(http, carrier, flow, role, packets.then_some(all));
+                if packets {
+                    flow.number += 1;
+                    flow.posts.push_back(Some((conn.token, stream)));
+                } else {
+                    flow.upload = stream;
+                    if role == Role::Both {
+                        flow.stream = stream;
+                    }
+                }
+            }
+            let mut out = Vec::with_capacity(fields.len() + all + 16);
+            if is_new {
+                h3::head(&mut out, h3::HEADERS, fields.len());
+                out.extend_from_slice(&fields);
+            }
+            if all > 0 {
+                h3::head(&mut out, h3::DATA, all);
+                out.extend_from_slice(&head);
+                out.extend_from_slice(&wire[..count]);
+            }
+            conn.h3().write(stream, out, packets || flow.uploaded);
+            conn.note_amount(all, self.now);
+        }
+        self.wire = wire;
+        if packets && count > 0 {
+            flow.next = self.now + pause(http, flow);
         }
         Ok(!flow.uploaded)
     }
@@ -321,16 +395,12 @@ impl Core {
             front.append(&mut conn.control);
             stream = flow.upload;
             if packets || stream == 0 {
-                let role = match http.mode {
-                    Mode::Packets => Role::Upload,
-                    Mode::Halves => Role::Long,
-                    Mode::Both | Mode::Grpc => Role::Both,
-                };
-                stream = conn.h2().open(flow.token, role);
+                let role = upload_role(http.mode);
+                stream = conn.open(flow, role);
                 self.request(conn, http, &mut front, flow, (stream, role), packets.then_some(all));
                 if packets {
                     flow.number += 1;
-                    flow.open += 1;
+                    flow.posts.push_back(Some((conn.token, stream)));
                 } else {
                     (flow.upload, flow.window) = (stream, conn.h2().initial);
                     if role == Role::Both {
@@ -407,18 +477,11 @@ impl Core {
         hpack::known(out, if is_get { hpack::GET } else { hpack::POST });
         kept.put(out, &http.authority);
         hpack::known(out, if is_secret { hpack::HTTPS } else { hpack::HTTP });
-        let session = matches!(http.mode, Mode::Packets | Mode::Halves).then_some(&flow.session);
-        let mut path = [0; 700];
-        let used = write_path(&mut path, http, session, (role == Role::Upload).then_some(flow.number));
-        hpack::field(out, hpack::PATH, &path[..used]);
+        hpack::field(out, hpack::PATH, &path(http, flow, role));
         kept.put(out, &http.constant);
         kept.end();
         if http.mode != Mode::Grpc {
-            let padding = (http.padding.0 + self.dice() % (http.padding.1 - http.padding.0 + 1)) as usize;
-            let referer =
-                [b"https://", http.origin.as_bytes(), http.path.as_bytes(), b"?x_padding=", &PADDING[..padding]]
-                    .concat();
-            hpack::field(out, hpack::REFERER, &referer);
+            hpack::field(out, hpack::REFERER, &self.referer(http));
             if let Some(size) = size {
                 hpack::field(out, hpack::CONTENT_LENGTH, size.to_string().as_bytes());
             } else if !is_get && http.grpc {
@@ -428,6 +491,30 @@ impl Core {
         let flags = h2::END_HEADERS | if is_get { h2::END_STREAM } else { 0 };
         let head = h2::head(out.len() - begin - h2::HEAD, h2::HEADERS, flags, stream);
         out[begin..begin + h2::HEAD].copy_from_slice(&head);
+    }
+
+    /// The same fields, as they are written over QUIC.
+    fn fields(&mut self, http: &Http, carrier: &Carrier, flow: &Flow, role: Role, size: Option<usize>) -> Vec<u8> {
+        let is_get = role == Role::Answer;
+        let mut out = qpack::BEGIN.to_vec();
+        qpack::known(&mut out, if is_get { qpack::GET } else { qpack::POST });
+        out.extend_from_slice(&carrier.authority);
+        qpack::known(&mut out, qpack::HTTPS);
+        qpack::field(&mut out, qpack::PATH, &path(http, flow, role));
+        out.extend_from_slice(&carrier.constant);
+        qpack::field(&mut out, qpack::REFERER, &self.referer(http));
+        if let Some(size) = size {
+            qpack::field(&mut out, qpack::CONTENT_LENGTH, size.to_string().as_bytes());
+        } else if !is_get && http.grpc {
+            qpack::field(&mut out, qpack::CONTENT_TYPE, b"application/grpc");
+        }
+        out
+    }
+
+    /// Where a request pretends to come from. Its only purpose is to hide how long the request is.
+    fn referer(&mut self, http: &Http) -> Vec<u8> {
+        let padding = (http.padding.0 + self.dice() % (http.padding.1 - http.padding.0 + 1)) as usize;
+        [b"https://", http.origin.as_bytes(), http.path.as_bytes(), b"?x_padding=", &PADDING[..padding]].concat()
     }
 
     /// Goes on with the flows that wait for the server. Whoever sends something stands behind the others
@@ -461,6 +548,9 @@ impl Core {
     }
 
     pub fn flush_control(&mut self, conn: &mut Conn) -> Result<()> {
+        if let Kind::H3(h3) = &conn.kind {
+            return if h3.quic.is_some() { self.flush_quic(conn) } else { Ok(()) };
+        }
         if conn.control.is_empty() || !matches!(conn.phase, Phase::Open) {
             return Ok(());
         }
@@ -477,15 +567,32 @@ impl Core {
     }
 }
 
+/// What a request with an upload is for.
+fn upload_role(mode: Mode) -> Role {
+    match mode {
+        Mode::Packets => Role::Upload,
+        Mode::Halves => Role::Long,
+        Mode::Both | Mode::Grpc => Role::Both,
+    }
+}
+
+/// How long to wait before the next part of an upload, so that more goes together.
+fn pause(http: &Http, flow: &Flow) -> u64 {
+    match flow.near {
+        Near::App(_) => http.pause,
+        Near::Session(_) => http.pause.min(DATAGRAM_PAUSE),
+        Near::Names(_) => 0,
+    }
+}
+
 /// The path of a request: the one in the config, a UUID, and a number.
-fn write_path(room: &mut [u8], http: &Http, session: Option<&[u8; 16]>, number: Option<u32>) -> usize {
-    let size = room.len();
-    let mut left = room;
-    let _ = left.write_all(http.path.as_bytes());
-    if let Some(session) = session {
-        let id = u128::from_be_bytes(*session);
+fn path(http: &Http, flow: &Flow, role: Role) -> Vec<u8> {
+    let mut out = Vec::with_capacity(http.path.len() + http.query.len() + 48);
+    out.extend_from_slice(http.path.as_bytes());
+    if matches!(http.mode, Mode::Packets | Mode::Halves) {
+        let id = u128::from_be_bytes(flow.session);
         let _ = write!(
-            left,
+            out,
             "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
             id >> 96,
             id >> 80 & 0xffff,
@@ -494,11 +601,11 @@ fn write_path(room: &mut [u8], http: &Http, session: Option<&[u8; 16]>, number: 
             id & 0xffff_ffff_ffff
         );
     }
-    if let Some(number) = number {
-        let _ = write!(left, "/{number}");
+    if role == Role::Upload {
+        let _ = write!(out, "/{}", flow.number);
     }
-    let _ = left.write_all(http.query.as_bytes());
-    size - left.len()
+    out.extend_from_slice(http.query.as_bytes());
+    out
 }
 
 #[cfg(test)]

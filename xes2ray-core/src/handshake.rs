@@ -772,7 +772,7 @@ impl Handshake {
                 };
                 ensure!(
                     is_right().is_some(),
-                    "the server shows the certificate of another site: the password, the short id or the clock is wrong, or someone is in between"
+                    "REALITY does not fit: the server shows the certificate of another site. The password, the short id or the clock is wrong, or someone is in between"
                 );
             }
         }

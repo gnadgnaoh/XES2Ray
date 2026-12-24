@@ -18,6 +18,8 @@ const IPV6_TRANSPARENT: i32 = 75;
 const IP_ORIGINAL: i32 = 20;
 const IPV6_ORIGINAL: i32 = 74;
 const SO_ORIGINAL_DST: i32 = 80;
+const UDP_SEGMENT: i32 = 103;
+const UDP_GRO: i32 = 104;
 
 fn check(mut call: impl FnMut() -> libc::ssize_t) -> io::Result<Option<usize>> {
     loop {
@@ -169,6 +171,8 @@ pub struct Datagram {
     /// Where it wanted to go, if the socket [knows](transparent) that.
     pub to: Option<SocketAddr>,
     pub size: usize,
+    /// How large each datagram is if these are [several](joins_datagrams).
+    pub each: usize,
 }
 
 impl Batch {
@@ -176,9 +180,10 @@ impl Batch {
         unsafe { Box::<Self>::new_zeroed().assume_init() }
     }
 
-    /// Reads what has come in, each datagram into a [`SLOT`] of `room`.
-    pub fn receive(&mut self, from: &impl AsRawFd, room: &mut [u8]) -> io::Result<usize> {
-        for (at, slot) in room.as_chunks_mut::<SLOT>().0.iter_mut().take(BATCH).enumerate() {
+    /// Reads what has come in, each datagram into a `slot` of `room`.
+    pub fn receive(&mut self, from: &impl AsRawFd, room: &mut [u8], slot: usize) -> io::Result<usize> {
+        let count = (room.len() / slot).min(BATCH) as u32;
+        for (at, slot) in room.chunks_exact_mut(slot).take(BATCH).enumerate() {
             self.parts[at] = part(slot);
             let head = &mut self.heads[at].msg_hdr;
             head.msg_name = (&raw mut self.froms[at]).cast();
@@ -189,7 +194,6 @@ impl Batch {
             head.msg_controllen = size_of::<[u64; 8]>() as _;
             head.msg_flags = 0;
         }
-        let count = (room.len() / SLOT).min(BATCH) as u32;
         let nobody = std::ptr::null_mut();
         let flags = libc::MSG_DONTWAIT as _;
         let count =
@@ -203,7 +207,8 @@ impl Batch {
         if head.msg_hdr.msg_flags & libc::MSG_TRUNC != 0 {
             return None;
         }
-        let mut to = None;
+        let size = head.msg_len as usize;
+        let (mut to, mut each) = (None, size);
         let mut control = unsafe { libc::CMSG_FIRSTHDR(&head.msg_hdr) };
         while let Some(found) = unsafe { control.as_ref() } {
             if matches!(
@@ -218,10 +223,12 @@ impl Batch {
                 };
                 unsafe { std::ptr::copy_nonoverlapping(libc::CMSG_DATA(control), (&raw mut storage).cast(), size) };
                 to = address(&storage);
+            } else if (found.cmsg_level, found.cmsg_type) == (libc::SOL_UDP, UDP_GRO) {
+                each = unsafe { libc::CMSG_DATA(control).cast::<libc::c_int>().read_unaligned() }.max(1) as usize;
             }
             control = unsafe { libc::CMSG_NXTHDR(&head.msg_hdr, control) };
         }
-        Some(Datagram { from: address(&self.froms[at])?, to, size: head.msg_len as usize })
+        Some(Datagram { from: address(&self.froms[at])?, to, size, each })
     }
 }
 
@@ -253,6 +260,43 @@ pub unsafe fn send_datagrams(from: &impl AsRawFd, to: SocketAddr, datagrams: &[[
         }
     }
     Ok(())
+}
+
+/// Has the kernel hand over datagrams of the same size that follow each other as one, up to 64 KB. Kernels
+/// before 5.0 cannot do that.
+pub fn joins_datagrams(socket: &impl AsRawFd) -> bool {
+    set(socket, libc::SOL_UDP, UDP_GRO, &1i32).is_ok()
+}
+
+/// Whether the kernel can [cut](send_cut) what is sent into datagrams. That came with 4.18.
+pub fn cuts_datagrams(socket: &impl AsRawFd) -> bool {
+    set(socket, libc::SOL_UDP, UDP_SEGMENT, &0i32).is_ok()
+}
+
+/// Has the kernel keep so much until it is read, if it lets us.
+pub fn keep_more(socket: &impl AsRawFd, count: i32) {
+    if set(socket, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, &count).is_err() {
+        let _ = set(socket, libc::SOL_SOCKET, libc::SO_RCVBUF, &count);
+    }
+}
+
+/// Sends `data` as datagrams that are `each` long. The last one may be shorter.
+pub fn send_cut(to: &impl AsRawFd, data: &[u8], each: usize) -> io::Result<Option<usize>> {
+    let mut parts = [part(data)];
+    let mut control = [0u64; 4];
+    let mut message: libc::msghdr = unsafe { mem::zeroed() };
+    (message.msg_iov, message.msg_iovlen) = (parts.as_mut_ptr(), 1);
+    if each < data.len() {
+        message.msg_control = control.as_mut_ptr().cast();
+        message.msg_controllen = unsafe { libc::CMSG_SPACE(size_of::<u16>() as u32) } as _;
+        unsafe {
+            let head = &mut *libc::CMSG_FIRSTHDR(&message);
+            (head.cmsg_level, head.cmsg_type) = (libc::SOL_UDP, UDP_SEGMENT);
+            head.cmsg_len = libc::CMSG_LEN(size_of::<u16>() as u32) as _;
+            libc::CMSG_DATA(head).cast::<u16>().write_unaligned(each as u16);
+        }
+    }
+    check(|| unsafe { libc::sendmsg(to.as_raw_fd(), &message, libc::MSG_NOSIGNAL) })
 }
 
 /// How much has come in that nobody has read yet.

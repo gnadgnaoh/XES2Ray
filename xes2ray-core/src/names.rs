@@ -164,8 +164,8 @@ impl Names {
     pub fn new(dns: Dns, rules: &Rules, shows: bool) -> Self {
         let ready = |server: NameServer| {
             let way = server.address.map(|address| {
-                let target = Target { ip: Some(address.ip()), name: None, port: address.port() };
-                rules.way(&server.tag, !server.tcp, &target)
+                let target = Target::at(address.ip(), address.port());
+                rules.way(&server.tag, "", !server.tcp, &target)
             });
             Ready { server, way: way.unwrap_or(Way::Block), flow: Token::default() }
         };
@@ -469,7 +469,7 @@ impl Core {
             let is_stream = ready.server.tcp || self.chosen.as_ref().is_some_and(|server| server.vision.is_some());
             let (command, tag) = (if is_stream { TCP } else { UDP }, ready.server.tag.clone());
             token = self.flows.reserve();
-            let target = Target { ip: Some(address.ip()), name: None, port: address.port() };
+            let target = Target::at(address.ip(), address.port());
             let nobody = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0);
             let mut flow = Flow::new(token, Near::Names(server), 0, nobody, target, self.now);
             if let Err(error) = self.send_to_server(&mut flow, command) {
@@ -622,7 +622,7 @@ impl Core {
             match waiter {
                 Waiter::Question(origin, question, message) => self.answer(&origin, &question, &message, known),
                 Waiter::Flow(token) => self.flow_named(token, &known.1),
-                Waiter::Conn(token) => self.conn_named(token, &known.1),
+                Waiter::Conn(token) => self.conn_named(token, known),
             }
         }
     }

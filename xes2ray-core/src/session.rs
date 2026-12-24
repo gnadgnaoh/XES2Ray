@@ -193,7 +193,7 @@ impl Core {
         let is_new = known
             .and_then(|token| self.sessions.get(token))
             .is_none_or(|session| !session.courses.contains_key(&target));
-        if is_new && self.rules.way(&self.doors[door].tag, true, &target) == Way::Names {
+        if is_new && self.rules.way(&self.doors[door].tag, "", true, &target) == Way::Names {
             // There is one answer to a question. It needs no session.
             self.tell("udp", client, &target, door, Way::Names);
             let server = SocketAddr::new(target.ip.unwrap_or(Ipv4Addr::UNSPECIFIED.into()), target.port);
@@ -259,7 +259,7 @@ impl Core {
     }
 
     fn find_road(&mut self, session: &Session, target: &Target) -> Road {
-        let mut way = self.rules.way(&self.doors[session.door].tag, true, target);
+        let mut way = self.rules.way(&self.doors[session.door].tag, "", true, target);
         if way == Way::Proxy && self.is_refused(target.port) {
             way = Way::Block;
         }
@@ -309,7 +309,7 @@ impl Core {
         let Look { target, held, .. } = session.looks.swap_remove(at);
         let mut named = target.clone();
         if let Found::Name(name) = found {
-            named.name = Some(name);
+            (named.name, named.by_address) = (Some(name), self.doors[session.door].by_address);
         }
         let road = self.find_road(session, &named);
         if let Some(course) = session.courses.get_mut(&target) {
@@ -469,7 +469,7 @@ impl Core {
             let mut inbox = mem::take(&mut self.inbox);
             let mut batch = self.take_batch();
             stumble();
-            match batch.receive(socket, &mut inbox) {
+            match batch.receive(socket, &mut inbox, sys::SLOT) {
                 Ok(count) => {
                     session.last = self.now;
                     let slots = (0..count).filter_map(|slot| batch.get(slot).map(|datagram| (slot, datagram)));
@@ -577,7 +577,7 @@ impl Core {
             return;
         };
         let door = relay.door;
-        let count = batch.receive(relay, &mut inbox).unwrap_or_else(|error| {
+        let count = batch.receive(relay, &mut inbox, sys::SLOT).unwrap_or_else(|error| {
             note!(Info, "datagrams of an association: {error}");
             0
         });
@@ -659,7 +659,7 @@ mod tests {
 
     #[test]
     fn frames_have_addresses() {
-        let to = |ip: IpAddr| Target { ip: Some(ip), name: None, port: 443 };
+        let to = |ip: IpAddr| Target::at(ip, 443);
         let mut out = Vec::new();
         write_frame(&mut out, &to([1, 2, 3, 4].into()), Some(&[9; 8]), b"abc");
         assert_eq!(

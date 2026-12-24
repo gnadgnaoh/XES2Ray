@@ -1,0 +1,862 @@
+//! QUIC (RFC 9000), which carries HTTP/3. A library looks after packets, losses and windows. The handshake,
+//! the keys (RFC 9001) and the socket are our own, so that a server sees the same client as over TCP.
+
+use std::any::Any;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::io;
+use std::mem;
+use std::net::SocketAddr;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, ensure};
+use bytes::{Bytes, BytesMut};
+use quinn_proto::crypto::{self, CryptoError, ExportKeyingMaterialError, HeaderKey, KeyPair, Keys, PacketKey};
+use quinn_proto::transport_parameters::TransportParameters;
+use quinn_proto::{
+    ClientConfig, ConnectError, Connection, ConnectionError, ConnectionHandle, ConnectionId, ConnectionIdGenerator,
+    DatagramEvent, Dir, Endpoint, EndpointConfig, Event, NoneTokenStore, RandomConnectionIdGenerator, ReadError, Side,
+    StreamId, TransportError, TransportErrorCode, VarInt, WriteError,
+};
+use ring::aead::quic::{AES_128, AES_256, CHACHA20, HeaderProtectionKey};
+use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use ring::hmac::{self, HMAC_SHA256};
+use socket2::{Domain, Socket, Type};
+
+use crate::config::{Carrier, Options};
+use crate::handshake::{self, Handshake, Progress};
+use crate::sniff::{self, Reader};
+use crate::sys::{self, BATCH, Batch, Epoll, SLOT};
+use crate::tls::{self, Secret, Suite, TAG};
+
+/// What the kernel keeps until we read it.
+const ROOM: i32 = 2 << 20;
+/// Datagrams that the kernel hands over as one, or takes as one.
+const JOINED: usize = 64 << 10;
+const CUT: usize = 32;
+/// How often something is sent before others have their turn.
+const ROUNDS: usize = 8;
+/// What is on its way or waits for that: twice as much as the network takes, but at least this and at most that.
+pub const LEAST_ROOM: u64 = 256 << 10;
+const MOST_ROOM: u64 = 8 << 20;
+/// Codes of HTTP/3: everything is done, and nobody needs this request any more.
+pub const DONE: u64 = 0x100;
+pub const CANCELLED: u64 = 0x10c;
+
+// Keys
+
+/// Hides the first byte of a packet and its number.
+struct Cover(HeaderProtectionKey);
+
+impl Cover {
+    fn turn(&self, start: usize, packet: &mut [u8], is_hidden: bool) {
+        let mask = self.0.new_mask(&packet[start + 4..start + 20]).expect("a sample of 16 bytes");
+        // The type of a packet with a long header can be seen.
+        let first = mask[0] & if packet[0] & 0x80 != 0 { 0x0f } else { 0x1f };
+        let size = usize::from((if is_hidden { packet[0] ^ first } else { packet[0] }) & 3) + 1;
+        packet[0] ^= first;
+        for (byte, mask) in packet[start..start + size].iter_mut().zip(&mask[1..]) {
+            *byte ^= mask;
+        }
+    }
+}
+
+impl HeaderKey for Cover {
+    fn decrypt(&self, start: usize, packet: &mut [u8]) {
+        self.turn(start, packet, true);
+    }
+
+    fn encrypt(&self, start: usize, packet: &mut [u8]) {
+        self.turn(start, packet, false);
+    }
+
+    fn sample_size(&self) -> usize {
+        16
+    }
+}
+
+/// Encrypts packets in one direction.
+struct Lock {
+    key: LessSafeKey,
+    iv: [u8; 12],
+    /// How many packets it may encrypt, and how many of the other side may be wrong.
+    limits: (u64, u64),
+    news: OneThread<Rc<News>>,
+}
+
+impl Lock {
+    fn nonce(&self, packet: u64) -> Nonce {
+        let mut nonce = self.iv;
+        for (byte, number) in nonce[4..].iter_mut().zip(packet.to_be_bytes()) {
+            *byte ^= number;
+        }
+        Nonce::assume_unique_for_key(nonce)
+    }
+}
+
+impl PacketKey for Lock {
+    fn encrypt(&self, packet: u64, data: &mut [u8], head: usize) {
+        let (head, body) = data.split_at_mut(head);
+        let (body, tag) = body.split_at_mut(body.len() - TAG);
+        let made = self.key.seal_in_place_separate_tag(self.nonce(packet), Aad::from(&*head), body);
+        tag.copy_from_slice(made.expect("sealing a packet").as_ref());
+    }
+
+    fn decrypt(&self, packet: u64, head: &[u8], body: &mut BytesMut) -> Result<(), CryptoError> {
+        let news = &self.news.0;
+        let plain = self.key.open_in_place(self.nonce(packet), Aad::from(head), body);
+        news.is_strange.set(plain.is_err());
+        let size = plain.map_err(|_| CryptoError)?.len();
+        body.truncate(size);
+        news.read.set(news.read.get() + 1);
+        Ok(())
+    }
+
+    fn tag_len(&self) -> usize {
+        TAG
+    }
+
+    fn confidentiality_limit(&self) -> u64 {
+        self.limits.0
+    }
+
+    fn integrity_limit(&self) -> u64 {
+        self.limits.1
+    }
+}
+
+fn cover(suite: &Suite, secret: &Secret) -> Box<dyn HeaderKey> {
+    let (mut key, size) = ([0; 32], suite.cipher.key_len());
+    suite.expand(secret, "quic hp", &[], &mut key[..size]);
+    let way = match suite.id {
+        0x1301 => &AES_128,
+        0x1302 => &AES_256,
+        _ => &CHACHA20,
+    };
+    Box::new(Cover(HeaderProtectionKey::new(way, &key[..size]).expect("a key of the right size")))
+}
+
+fn lock(suite: &Suite, secret: &Secret, news: &Rc<News>) -> Box<dyn PacketKey> {
+    let (mut key, mut iv, size) = ([0; 32], [0; 12], suite.cipher.key_len());
+    suite.expand(secret, "quic key", &[], &mut key[..size]);
+    suite.expand(secret, "quic iv", &[], &mut iv);
+    let key = UnboundKey::new(suite.cipher, &key[..size]).expect("a key of the right size");
+    let limits = if suite.id == 0x1303 { (u64::MAX, 1 << 36) } else { (1 << 23, 1 << 52) };
+    Box::new(Lock { key: LessSafeKey::new(key), iv, limits, news: OneThread(news.clone()) })
+}
+
+/// The keys of both directions from the secrets of the client and the server.
+fn keys(suite: &Suite, client: &Secret, server: &Secret, news: &Rc<News>) -> Keys {
+    Keys {
+        header: KeyPair { local: cover(suite, client), remote: cover(suite, server) },
+        packet: KeyPair { local: lock(suite, client, news), remote: lock(suite, server, news) },
+    }
+}
+
+/// The first keys follow from a number that everyone can see.
+fn first_keys(id: &[u8], news: &Rc<News>) -> Keys {
+    let suite = Suite::find(0x1301).expect("a way that every server knows");
+    let secret = suite.extract(&Secret::new(&sniff::SALT), id);
+    keys(&suite, &suite.derive(&secret, "client in", &[]), &suite.derive(&secret, "server in", &[]), news)
+}
+
+/// Whether a server asks us to begin again, and has seen `id` in what we have sent. `packet` ends with the proof.
+fn is_real_retry(id: &[u8], head: &[u8], body: &[u8]) -> bool {
+    const KEY: [u8; 16] = *b"\xbe\x0c\x69\x0b\x9f\x66\x57\x5a\x1d\x76\x6b\x54\xe3\x68\xc8\x4e";
+    const NONCE: [u8; 12] = *b"\x46\x15\x99\xd3\x5d\x63\x2b\xf2\x23\x98\x25\xbb";
+    let Some((body, tag)) = body.split_last_chunk::<TAG>() else { return false };
+    let seen = [&[id.len() as u8], id, head, body].concat();
+    let key = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &KEY).expect("a key of the right size"));
+    key.open_in_place(Nonce::assume_unique_for_key(NONCE), Aad::from(seen), &mut tag.to_owned()).is_ok()
+}
+
+/// The library wants a key for something that only servers do.
+struct Unused(hmac::Key);
+
+impl crypto::HmacKey for Unused {
+    fn sign(&self, data: &[u8], out: &mut [u8]) {
+        out.copy_from_slice(hmac::sign(&self.0, data).as_ref());
+    }
+
+    fn signature_len(&self) -> usize {
+        32
+    }
+
+    fn verify(&self, data: &[u8], signature: &[u8]) -> Result<(), CryptoError> {
+        hmac::verify(&self.0, data, signature).map_err(|_| CryptoError)
+    }
+}
+
+// The handshake
+
+/// The library is made for programs with several threads. This one has only one, so nothing ever gets to
+/// another.
+struct OneThread<T>(T);
+
+unsafe impl<T> Send for OneThread<T> {}
+unsafe impl<T> Sync for OneThread<T> {}
+
+/// What a handshake and its keys tell us, but not the library.
+#[derive(Default)]
+struct News {
+    /// Why it has failed. The server does not get to know so much.
+    why: RefCell<Option<anyhow::Error>>,
+    /// After so many milliseconds without a word the server forgets the connection. 0 means never.
+    idle: Cell<u64>,
+    /// How many packets were from the server.
+    read: Cell<u64>,
+    /// The last one was not, as our keys do not fit. A server that does not know the connection any more, perhaps as
+    /// it has started again, can only say something like that.
+    is_strange: Cell<bool>,
+}
+
+struct Beginning {
+    config: Rc<handshake::Config>,
+    news: Rc<News>,
+}
+
+impl crypto::ClientConfig for OneThread<Beginning> {
+    fn start_session(
+        self: Arc<Self>,
+        _: u32,
+        _: &str,
+        parameters: &TransportParameters,
+    ) -> Result<Box<dyn crypto::Session>, ConnectError> {
+        let mut own = Vec::new();
+        parameters.write(&mut own);
+        let Beginning { config, news } = &self.0;
+        match Handshake::new(config, false, Some(own)) {
+            Ok((handshake, hello)) => Ok(Box::new(OneThread(Talk {
+                handshake,
+                news: news.clone(),
+                next: [(hello, None)].into(),
+                incoming: Vec::new(),
+                suite: None,
+                secrets: None,
+            }))),
+            Err(error) => {
+                news.why.replace(Some(error));
+                Err(ConnectError::EndpointStopping)
+            }
+        }
+    }
+}
+
+/// A handshake whose messages go in packets.
+struct Talk {
+    handshake: Handshake,
+    news: Rc<News>,
+    /// Messages for the server, which still go out in the old way, and new keys.
+    next: VecDeque<(Vec<u8>, Option<Keys>)>,
+    /// The start of a message of the server.
+    incoming: Vec<u8>,
+    suite: Option<Suite>,
+    /// When it is done: what the next keys come from, for us and for the server.
+    secrets: Option<(Secret, Secret)>,
+}
+
+impl Talk {
+    fn hear(&mut self, data: &[u8]) -> Result<()> {
+        self.incoming.extend_from_slice(data);
+        while let Some(size) = tls::message(&self.incoming)? {
+            let rest = self.incoming.split_off(size);
+            let message = mem::replace(&mut self.incoming, rest);
+            match self.handshake.take(&message)? {
+                Progress::More => {}
+                Progress::Again(hello) => self.next.push_back((hello, None)),
+                Progress::Secrets(suite, client, server) => {
+                    ensure!(self.incoming.is_empty(), "something follows the last message without encryption");
+                    self.suite = Some(suite);
+                    self.next.push_back((Vec::new(), Some(keys(&suite, &client, &server, &self.news))));
+                }
+                Progress::Done { messages, client, server, .. } => {
+                    ensure!(self.incoming.is_empty(), "something follows the last message of the handshake");
+                    ensure!(self.handshake.protocol.is_some(), "the server does not say that it speaks HTTP/3");
+                    self.news.idle.set(patience(self.handshake.parameters.as_deref().unwrap_or_default()));
+                    let suite = self.suite.context("there are no keys")?;
+                    self.next.push_back((messages, Some(keys(&suite, &client, &server, &self.news))));
+                    self.secrets = Some((client, server));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How long a server waits for a sign of life, as its parameters say it.
+fn patience(parameters: &[u8]) -> u64 {
+    let mut rest = Reader(parameters);
+    while let (Some(name), Some(size)) = (rest.variable(), rest.length())
+        && let Some(value) = rest.take(size)
+    {
+        if name == 1 {
+            return Reader(value).variable().unwrap_or(0);
+        }
+    }
+    0
+}
+
+impl crypto::Session for OneThread<Talk> {
+    fn initial_keys(&self, id: &ConnectionId, _: Side) -> Keys {
+        first_keys(id, &self.0.news)
+    }
+
+    fn handshake_data(&self) -> Option<Box<dyn Any>> {
+        None
+    }
+
+    fn peer_identity(&self) -> Option<Box<dyn Any>> {
+        None
+    }
+
+    fn early_crypto(&self) -> Option<(Box<dyn HeaderKey>, Box<dyn PacketKey>)> {
+        None
+    }
+
+    fn early_data_accepted(&self) -> Option<bool> {
+        Some(false)
+    }
+
+    fn is_handshaking(&self) -> bool {
+        self.0.secrets.is_none()
+    }
+
+    fn read_handshake(&mut self, data: &[u8]) -> Result<bool, TransportError> {
+        // What comes later are tickets for another connection.
+        if self.is_handshaking()
+            && let Err(error) = self.0.hear(data)
+        {
+            self.0.news.why.replace(Some(error));
+            // 40: a handshake that has failed.
+            return Err(TransportErrorCode::crypto(40).into());
+        }
+        Ok(false)
+    }
+
+    fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError> {
+        let Some(theirs) = &self.0.handshake.parameters else { return Ok(None) };
+        Ok(Some(TransportParameters::read(Side::Client, &mut &theirs[..])?))
+    }
+
+    fn write_handshake(&mut self, out: &mut Vec<u8>) -> Option<Keys> {
+        let (message, keys) = self.0.next.pop_front()?;
+        out.extend_from_slice(&message);
+        keys
+    }
+
+    fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn PacketKey>>> {
+        let suite = self.0.suite?;
+        let (client, server) = self.0.secrets.as_mut()?;
+        *client = suite.derive(client, "quic ku", &[]);
+        *server = suite.derive(server, "quic ku", &[]);
+        Some(KeyPair { local: lock(&suite, client, &self.0.news), remote: lock(&suite, server, &self.0.news) })
+    }
+
+    fn is_valid_retry(&self, id: &ConnectionId, head: &[u8], body: &[u8]) -> bool {
+        is_real_retry(id, head, body)
+    }
+
+    fn export_keying_material(&self, _: &mut [u8], _: &[u8], _: &[u8]) -> Result<(), ExportKeyingMaterialError> {
+        Err(ExportKeyingMaterialError)
+    }
+}
+
+// Connections
+
+/// Where reading from a stream has ended.
+#[derive(Debug, PartialEq)]
+pub enum End {
+    /// There may be more now, or later.
+    More,
+    Later,
+    /// The server has said everything, or has ended it before that with a code.
+    Done,
+    Reset(u64),
+    /// This stream is not there any more.
+    Gone,
+}
+
+/// What has come in for a connection.
+pub struct Heard {
+    pub size: usize,
+    /// Whether something of that is from the server. Others can send something, too, but do not know the keys.
+    pub is_real: bool,
+    pub is_more: bool,
+}
+
+/// A connection over QUIC, which has a socket of its own.
+pub struct Quic {
+    pub address: SocketAddr,
+    socket: Socket,
+    endpoint: Endpoint,
+    handle: ConnectionHandle,
+    connection: Connection,
+    /// Whether the kernel hands over several datagrams as one, and takes them like that.
+    joins: bool,
+    cuts: bool,
+    /// What it had no room for, and how large each datagram of it is.
+    kept: Option<(Vec<u8>, usize)>,
+    /// What epoll tells us about.
+    events: u32,
+    /// Something was done that may lead to something for the server.
+    pub changed: bool,
+    /// When the server has said something the last time, and since when it should confirm something.
+    heard: Instant,
+    owed: Option<Instant>,
+    /// How long we wait for each other. The server may want less.
+    idle: Duration,
+    news: Rc<News>,
+}
+
+impl Quic {
+    /// Says the first words to a server. Whether it takes the connection shows later.
+    pub fn open(
+        address: SocketAddr,
+        options: &Options,
+        config: &Rc<handshake::Config>,
+        carrier: &Carrier,
+        now: Instant,
+    ) -> Result<Self> {
+        let socket = crate::core::datagram_socket(address.is_ipv6(), options)?;
+        // The library tries out how large a datagram may be, so none is cut on its way.
+        if address.is_ipv6() {
+            let _ = sys::set(&socket, libc::SOL_IPV6, libc::IPV6_MTU_DISCOVER, &libc::IPV6_PMTUDISC_PROBE);
+            let _ = sys::set(&socket, libc::SOL_IPV6, libc::IPV6_DONTFRAG, &1i32);
+        } else {
+            let _ = sys::set(&socket, libc::SOL_IP, libc::IP_MTU_DISCOVER, &libc::IP_PMTUDISC_PROBE);
+        }
+        sys::keep_more(&socket, ROOM);
+        socket.connect(&address.into())?;
+
+        let news = Rc::<News>::default();
+        let mut own = EndpointConfig::new(Arc::new(Unused(hmac::Key::new(HMAC_SHA256, &[]))));
+        // The socket is only for this connection, so what comes in needs no number.
+        own.cid_generator(|| Box::new(RandomConnectionIdGenerator::new(0)));
+        let mut endpoint = Endpoint::new(Arc::new(own), None, true, None);
+        let beginning = OneThread(Beginning { config: config.clone(), news: news.clone() });
+        let mut client = ClientConfig::new(Arc::new(beginning));
+        client
+            .transport_config(carrier.transport.clone())
+            .token_store(Arc::new(NoneTokenStore))
+            .initial_dst_cid_provider(Arc::new(|| RandomConnectionIdGenerator::new(8).generate_cid()));
+        let made = endpoint.connect(now, client, address, "server");
+        let (handle, connection) = made.map_err(|error| news.why.take().unwrap_or_else(|| error.into()))?;
+        let (joins, cuts) = (sys::joins_datagrams(&socket), sys::cuts_datagrams(&socket));
+        let mut made = Self {
+            address,
+            socket,
+            endpoint,
+            handle,
+            connection,
+            joins,
+            cuts,
+            kept: None,
+            events: 0,
+            changed: true,
+            heard: now,
+            owed: None,
+            idle: carrier.idle,
+            news,
+        };
+        made.flush(now, &mut Vec::new())?;
+        Ok(made)
+    }
+
+    /// Has epoll tell when something comes in, and only if the kernel had no room, when there is some.
+    /// Otherwise it would tell that after each datagram. What is there already is told once more if `again`.
+    pub fn watch(&mut self, epoll: &Epoll, data: u64, again: bool) -> io::Result<()> {
+        let events = if self.kept.is_some() { sys::IN | sys::OUT } else { sys::IN };
+        if self.events == 0 {
+            epoll.add(&self.socket, events, data)?;
+        } else if self.events != events || again {
+            epoll.change(&self.socket, events, data)?;
+        }
+        self.events = events;
+        Ok(())
+    }
+
+    /// How many milliseconds the server waits for a sign of life. 0 means that it does not mind.
+    pub fn idle(&self) -> u64 {
+        self.news.idle.get()
+    }
+
+    /// Reads what has come in.
+    pub fn receive(&mut self, batch: &mut Batch, inbox: &mut [u8], now: Instant) -> Result<Heard> {
+        let slot = if self.joins { JOINED } else { SLOT };
+        let count = match batch.receive(&self.socket, inbox, slot) {
+            Ok(count) => count,
+            Err(error) => {
+                // The kernel says it only once. Something may be behind it.
+                self.judge(error)?;
+                return Ok(Heard { size: 0, is_real: false, is_more: true });
+            }
+        };
+        let (mut all, before) = (0, self.news.read.get());
+        for at in 0..count {
+            let Some(about) = batch.get(at) else { continue };
+            all += about.size;
+            let mut rest = BytesMut::from(&inbox[at * slot..][..about.size]);
+            while !rest.is_empty() {
+                let one = rest.split_to(about.each.min(rest.len()));
+                // The socket is connected, so everything comes from the server.
+                let event = self.endpoint.handle(now, self.address, None, None, one, &mut Vec::new());
+                if let Some(DatagramEvent::ConnectionEvent(_, event)) = event {
+                    self.connection.handle_event(event);
+                }
+            }
+        }
+        self.arrange();
+        let is_real = self.news.read.get() != before;
+        if is_real {
+            (self.heard, self.owed) = (now, None);
+        }
+        Ok(Heard { size: all, is_real, is_more: count == (inbox.len() / slot).min(BATCH) })
+    }
+
+    /// Has both parts of the library tell each other what is new.
+    fn arrange(&mut self) {
+        self.changed = true;
+        while let Some(event) = self.connection.poll_endpoint_events() {
+            if let Some(event) = self.endpoint.handle_event(self.handle, event) {
+                self.connection.handle_event(event);
+            }
+        }
+    }
+
+    /// When there is something to do again.
+    pub fn deadline(&mut self) -> Option<Instant> {
+        self.connection.poll_timeout()
+    }
+
+    /// Does what is due.
+    pub fn tick(&mut self, now: Instant) {
+        if self.deadline().is_some_and(|time| time <= now) {
+            self.connection.handle_timeout(now);
+            self.arrange();
+        }
+    }
+
+    pub fn next(&mut self) -> Option<Event> {
+        self.connection.poll()
+    }
+
+    /// Sends what is ready, as far as the kernel takes it. Returns whether there may be more when the others
+    /// have had their turn. `room` is for datagrams while they are put together.
+    pub fn flush(&mut self, now: Instant, room: &mut Vec<u8>) -> Result<bool> {
+        let is_more = self.send_ready(now, room)?;
+        self.owed = self.is_waiting().then(|| self.owed.unwrap_or(now));
+        Ok(is_more)
+    }
+
+    /// Whether the server has to confirm something. The library then has a clock for sending it again. Otherwise there
+    /// is only the one for the end of the whole connection.
+    fn is_waiting(&mut self) -> bool {
+        let theirs = self.news.idle.get();
+        let idle = if theirs == 0 { self.idle } else { self.idle.min(Duration::from_millis(theirs)) };
+        // A packet that comes twice counts here, but not there.
+        self.deadline().is_some_and(|at| at + Duration::from_secs(1) < self.heard + idle)
+    }
+
+    fn send_ready(&mut self, now: Instant, room: &mut Vec<u8>) -> Result<bool> {
+        self.changed = false;
+        if let Some((data, each)) = self.kept.take()
+            && !self.send(&data, each)?
+        {
+            self.kept = Some((data, each));
+            return Ok(false);
+        }
+        // What was sent stays here until the server has confirmed it.
+        let window = self.connection.congestion_state().window();
+        self.connection.set_send_window((2 * window).clamp(LEAST_ROOM, MOST_ROOM));
+        for _ in 0..ROUNDS {
+            room.clear();
+            let most = if self.cuts { CUT } else { 1 };
+            let Some(made) = self.connection.poll_transmit(now, most, room) else { return Ok(false) };
+            let each = made.segment_size.unwrap_or(made.size);
+            if !self.send(&room[..made.size], each)? {
+                self.kept = Some((room[..made.size].to_vec(), each));
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Returns whether there was room for these datagrams.
+    fn send(&mut self, data: &[u8], each: usize) -> Result<bool> {
+        match sys::send_cut(&self.socket, data, each) {
+            Ok(sent) => return Ok(sent.is_some()),
+            // Not every network can do that.
+            Err(error) if each < data.len() && matches!(error.raw_os_error(), Some(libc::EIO | libc::EINVAL)) => {
+                self.cuts = false;
+            }
+            Err(error) => return self.judge(error).map(|()| true),
+        }
+        for datagram in data.chunks(each) {
+            if let Err(error) = sys::send_cut(&self.socket, datagram, each) {
+                self.judge(error)?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether the connection can go on after this error of its socket. Then something is lost, but nothing more.
+    fn judge(&self, error: io::Error) -> Result<()> {
+        let is_harmless = match error.raw_os_error() {
+            Some(libc::EMSGSIZE | libc::ENOBUFS | libc::ENOMEM) => true,
+            // There is no way to the server right now.
+            Some(
+                libc::ENETUNREACH | libc::EHOSTUNREACH | libc::ENETDOWN | libc::EHOSTDOWN | libc::EPERM | libc::EACCES,
+            ) => !self.connection.is_handshaking() && self.has_place(),
+            _ => false,
+        };
+        if is_harmless { Ok(()) } else { Err(error.into()) }
+    }
+
+    /// Whether this phone still has the address from which the connection comes.
+    fn has_place(&self) -> bool {
+        let Some(mut own) = self.socket.local_addr().ok().and_then(|own| own.as_socket()) else { return false };
+        own.set_port(0);
+        Socket::new(Domain::for_address(own), Type::DGRAM.cloexec(), None)
+            .is_ok_and(|socket| socket.bind(&own.into()).is_ok())
+    }
+
+    /// The error that the kernel has kept for this socket, unless the connection can go on after it.
+    pub fn check(&self) -> Result<()> {
+        self.socket.take_error()?.map_or(Ok(()), |error| self.judge(error))
+    }
+
+    /// Why the connection has ended.
+    pub fn explain(&self, reason: ConnectionError) -> anyhow::Error {
+        if let Some(why) = self.news.why.take() {
+            return why;
+        }
+        match reason {
+            ConnectionError::TimedOut => anyhow!("the server does not answer any more"),
+            ConnectionError::Reset => anyhow!("the server does not know this connection any more"),
+            ConnectionError::VersionMismatch => anyhow!("the server speaks another version of QUIC"),
+            ConnectionError::ConnectionClosed(close) => match u64::from(close.error_code) {
+                0 => anyhow!("the server has closed the connection"),
+                2 => anyhow!("the server refuses the connection"),
+                code @ 0x100..=0x1ff => tls::alert(&[2, code as u8]),
+                code => anyhow!("the server ends the connection: code {code} of QUIC"),
+            },
+            ConnectionError::ApplicationClosed(close) => match u64::from(close.error_code) {
+                DONE => anyhow!("the server has closed the connection"),
+                code => anyhow!("the server ends the connection: code {code:#x} of HTTP/3"),
+            },
+            reason => anyhow!("{reason}"),
+        }
+    }
+
+    /// Tells the server that this is the end.
+    pub fn say_goodbye(&mut self, now: Instant) {
+        self.connection.close(now, code(DONE), Bytes::new());
+        let _ = self.flush(now, &mut Vec::new());
+    }
+
+    /// Asks the server for a sign of life.
+    pub fn ping(&mut self) {
+        self.connection.ping();
+        self.changed = true;
+    }
+
+    /// From when on it is strange that the server has not confirmed what it got. It does so at once, but in mobile
+    /// networks something may take a while now and then.
+    pub fn doubt(&self) -> Option<Instant> {
+        let patience = Duration::from_millis(if self.news.is_strange.get() { 50 } else { 1000 });
+        Some(self.owed? + patience + 2 * self.connection.rtt())
+    }
+
+    /// How many milliseconds a server that can be reached needs at most to say that it still knows the connection.
+    pub fn patience(&mut self, now: Instant) -> u64 {
+        if self.news.is_strange.get() {
+            return self.answer().max(400);
+        }
+        // What is lost may be in the way of anything new until the library sends it again.
+        let next = self.deadline().map_or(Duration::ZERO, |at| at.saturating_duration_since(now));
+        (next.as_millis() as u64 + self.answer()).max(1500)
+    }
+
+    /// How many milliseconds an answer takes at most, if nothing gets lost.
+    pub fn answer(&self) -> u64 {
+        3 * self.connection.rtt().as_millis() as u64
+    }
+
+    /// How much the server may send on all streams together before we have read it.
+    pub fn allow(&mut self, window: u64) {
+        self.connection.set_receive_window(code(window));
+        self.changed = true;
+    }
+
+    // Streams
+
+    /// Opens a stream if the server allows one more.
+    pub fn open_stream(&mut self, dir: Dir) -> Option<StreamId> {
+        self.connection.streams().open(dir)
+    }
+
+    /// A stream that the server has opened.
+    pub fn accept(&mut self) -> Option<StreamId> {
+        self.connection.streams().accept(Dir::Uni)
+    }
+
+    /// This stream goes before all others.
+    pub fn hurry(&mut self, id: StreamId) {
+        let _ = self.connection.send_stream(id).set_priority(1);
+    }
+
+    /// Takes at most this much of what has come in on a stream.
+    pub fn read(&mut self, id: StreamId, mut most: usize, parts: &mut Vec<Bytes>) -> End {
+        self.changed = true;
+        let mut stream = self.connection.recv_stream(id);
+        let Ok(mut chunks) = stream.read(true) else { return End::Gone };
+        let end = loop {
+            if most == 0 {
+                break End::More;
+            }
+            match chunks.next(most) {
+                Ok(Some(chunk)) => {
+                    most -= chunk.bytes.len();
+                    parts.push(chunk.bytes);
+                }
+                Ok(None) => break End::Done,
+                Err(ReadError::Blocked) => break End::Later,
+                Err(ReadError::Reset(code)) => break End::Reset(code.into()),
+            }
+        };
+        let _ = chunks.finalize();
+        end
+    }
+
+    /// Takes as much of `data` as there is room for. Returns whether that was all, or nobody wants the rest.
+    pub fn write(&mut self, id: StreamId, data: &mut Bytes) -> bool {
+        self.changed = true;
+        let mut stream = self.connection.send_stream(id);
+        while !data.is_empty() {
+            match stream.write_chunks(std::slice::from_mut(data)) {
+                Ok(_) => {}
+                Err(WriteError::Blocked) => return false,
+                Err(_) => *data = Bytes::new(),
+            }
+        }
+        true
+    }
+
+    /// Nothing more follows on a stream.
+    pub fn finish(&mut self, id: StreamId) {
+        self.changed = true;
+        let _ = self.connection.send_stream(id).finish();
+    }
+
+    /// Sends nothing more on a stream, not even what has not gone out yet.
+    pub fn reset(&mut self, id: StreamId, reason: u64) {
+        self.changed = true;
+        let _ = self.connection.send_stream(id).reset(code(reason));
+    }
+
+    /// Tells the server that nobody listens to a stream.
+    pub fn stop(&mut self, id: StreamId, reason: u64) {
+        self.changed = true;
+        let _ = self.connection.recv_stream(id).stop(code(reason));
+    }
+}
+
+fn code(number: u64) -> VarInt {
+    VarInt::from_u64(number).unwrap_or(VarInt::MAX)
+}
+
+/// The examples of RFC 9001, A.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: &[u8] = b"\x83\x94\xc8\xf0\x3e\x51\x57\x08";
+
+    fn hex(text: &str) -> Vec<u8> {
+        let digits: Vec<u32> = text.chars().filter_map(|letter| letter.to_digit(16)).collect();
+        digits.chunks(2).map(|pair| (pair[0] << 4 | pair[1]) as u8).collect()
+    }
+
+    /// Encrypts a packet whose number is at `start`.
+    fn close(
+        cover: &dyn HeaderKey,
+        lock: &dyn PacketKey,
+        (number, start): (u64, usize),
+        head: &[u8],
+        body: &[u8],
+    ) -> Vec<u8> {
+        let mut packet = [head, body, &[0; TAG]].concat();
+        lock.encrypt(number, &mut packet, head.len());
+        cover.encrypt(start, &mut packet);
+        packet
+    }
+
+    #[test]
+    fn everyone_finds_the_first_keys() {
+        let head = hex("c1000000010008f067a5502a4262b50040750001");
+        let body = hex(
+            "02000000000600405a020000560303eefce7f7b37ba1d1632e96677825ddf73988cfc79825df566dc5430b9a045a1200130100002e
+             00330024001d00209d3c940d89690b84d08a60993c144eca684d1081287c834d5311bcf32bb9da1a002b00020304",
+        );
+        let packet = hex(
+            "cf000000010008f067a5502a4262b5004075c0d95a482cd0991cd25b0aac406a5816b6394100f37a1c69797554780bb38cc5a99f5e
+             de4cf73c3ec2493a1839b3dbcba3f6ea46c5b7684df3548e7ddeb9c3bf9c73cc3f3bded74b562bfb19fb84022f8ef4cdd93795d77d
+             06edbb7aaf2f58891850abbdca3d20398c276456cbc42158407dd074ee",
+        );
+        let keys = first_keys(ID, &Rc::default());
+        // Both directions work in the same way, so the server's keys can also close its packet.
+        assert_eq!(close(&*keys.header.remote, &*keys.packet.remote, (1, 18), &head, &body), packet);
+        let mut open = packet.clone();
+        keys.header.remote.decrypt(18, &mut open);
+        let (first, rest) = open.split_at(head.len());
+        assert_eq!(first, head);
+        let mut rest = BytesMut::from(rest);
+        keys.packet.remote.decrypt(1, first, &mut rest).unwrap();
+        assert_eq!(rest, body);
+        assert!(keys.packet.remote.decrypt(2, first, &mut BytesMut::from(&packet[20..])).is_err());
+
+        // A packet of the client begins like this after it was closed.
+        let hello =
+            hex("060040f1010000ed0303ebf8fa56f12939b9584a3896472ec40bb863cfd3e86804fe3a47f06a2b69484c0000041301130201
+             0000c000000010000e00000b6578616d706c652e636f6dff01000100000a00080006001d00170018001000070005
+             04616c706e000500050100000000003300260024001d00209370b2c9caa47fbabaf4559fedba753de171fa71f50f1ce1
+             5d43e994ec74d748002b0003020304000d0010000e0403050306030203080408050806002d00020101001c00024001
+             003900320408ffffffffffffffff05048000ffff07048000ffff0801100104800075300901100f088394c8f03e51570806
+             048000ffff");
+        let body = [hello, vec![0; 1162]].concat();
+        let head = hex("c300000001088394c8f03e5157080000449e00000002");
+        let packet = close(&*keys.header.local, &*keys.packet.local, (2, 18), &head, &body[..1162]);
+        assert_eq!(packet[..38], hex("c000000001088394c8f03e5157080000449e7b9aec34d1b1c98dd7689fb8ec11d242b123dc9b"));
+    }
+
+    #[test]
+    fn chacha_hides_short_packets() {
+        let suite = Suite::find(0x1303).unwrap();
+        let secret = Secret::new(&hex("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b"));
+        let (cover, lock) = (cover(&suite, &secret), lock(&suite, &secret, &Rc::default()));
+        let packet = close(&*cover, &*lock, (654_360_564, 1), &hex("4200bff4"), &[1]);
+        assert_eq!(packet, hex("4cfe4189655e5cd55c41f69080575d7999c25a5bfb"));
+        let mut open = packet.clone();
+        cover.decrypt(1, &mut open);
+        assert_eq!(open[..4], hex("4200bff4"));
+    }
+
+    #[test]
+    fn a_server_may_ask_to_begin_again() {
+        let packet = hex("ff000000010008f067a5502a4262b5746f6b656e04a265ba2eff4d829058fb3f0f2496ba");
+        for cut in [0, 1, 15, 20] {
+            assert!(is_real_retry(ID, &packet[..cut], &packet[cut..]));
+        }
+        assert!(!is_real_retry(&ID[1..], &packet[..15], &packet[15..]));
+        assert!(!is_real_retry(ID, &packet[..15], &packet[25..]));
+    }
+
+    #[test]
+    fn the_patience_of_a_server_is_known() {
+        // Something else, 30 seconds, and something else again.
+        assert_eq!(patience(b"\x04\x04\x80\x0f\x00\x00\x01\x04\x80\x00\x75\x30\x03\x02\x45\xac"), 30_000);
+        assert_eq!((patience(b"\x04\x04\x80\x0f\x00\x00"), patience(b"\x01\x04\x80\x00"), patience(b"")), (0, 0, 0));
+    }
+}

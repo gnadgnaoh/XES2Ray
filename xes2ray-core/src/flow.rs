@@ -10,7 +10,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use socket2::SockRef;
 
 use crate::config::{Mode, Server};
-use crate::conn::Conn;
+use crate::conn::{Conn, MOVES};
 use crate::core::{CONN, Core, FLOW, Timer};
 use crate::names::{Origin, Waiter};
 use crate::rescue::stumble;
@@ -50,6 +50,8 @@ pub enum Stage {
     Greeting,
     Login,
     Request,
+    /// It talks HTTP.
+    Command,
     /// It may say a name first.
     Look,
     /// Someone looks for the address it wants to go to.
@@ -76,6 +78,8 @@ pub struct Flow {
     pub near: Near,
     pub stage: Stage,
     pub door: usize,
+    /// Which of the accounts of the door it has.
+    user: usize,
     pub client: SocketAddr,
     pub target: Target,
     /// How many kinds of addresses were looked for.
@@ -121,9 +125,10 @@ pub struct Flow {
     /// How much the server takes on the stream with the upload.
     pub window: i64,
     pub session: [u8; 16],
-    /// Requests with parts of the upload, and those that were not confirmed yet.
+    /// Requests with parts of the upload. Those since the first one that the server has not confirmed yet are here,
+    /// each with its connection and its stream, or nothing if it is confirmed.
     pub number: u32,
-    pub open: u32,
+    pub posts: VecDeque<Option<(Token, u32)>>,
     pub next: u64,
     pub since: u64,
     pub last: u64,
@@ -149,6 +154,7 @@ impl Flow {
             door,
             client,
             target,
+            user: 0,
             looked: 0,
             server: None,
             command: TCP,
@@ -179,7 +185,7 @@ impl Flow {
             window: 0,
             session: [0; 16],
             number: 0,
-            open: 0,
+            posts: VecDeque::new(),
             next: 0,
             since: now,
             last: now,
@@ -195,6 +201,28 @@ impl Flow {
             Near::App(socket) => Ok(socket),
             _ => bail!("it has no socket"),
         }
+    }
+
+    /// The server has got a part of the upload.
+    pub fn confirm(&mut self, conn: Token, stream: u32) {
+        if let Some(post) = self.posts.iter_mut().find(|post| **post == Some((conn, stream))) {
+            *post = None;
+        }
+        while self.posts.front().is_some_and(Option::is_none) {
+            self.posts.pop_front();
+        }
+    }
+
+    /// Whether it may begin once more on another connection, as nobody can have noticed anything of it.
+    pub fn may_move(&self, conn: &Conn) -> bool {
+        // The server may have closed the connection because of what was sent.
+        let is_good = |sent: &Vec<u8>| self.moves < MOVES && (sent.is_empty() || self.moves == 0 && !conn.ended);
+        !(conn.is_final || self.uploaded || self.downloaded) && self.sent.as_ref().is_some_and(is_good)
+    }
+
+    /// Whether it goes before what apps say in their connections: a question, or something in datagrams.
+    pub fn is_urgent(&self) -> bool {
+        !matches!(self.near, Near::App(_))
     }
 
     /// Its datagrams go to several places. The first of them is different.
@@ -307,7 +335,7 @@ fn position(parts: &[libc::iovec], mut done: usize) -> (usize, usize) {
 /// Writes an address with its port in front, as VLESS wants it.
 pub fn write_address(out: &mut Vec<u8>, target: &Target) {
     out.extend_from_slice(&target.port.to_be_bytes());
-    match (&target.name, target.ip) {
+    match (target.name(), target.ip) {
         (Some(name), _) => {
             out.extend_from_slice(&[2, name.len() as u8]);
             out.extend_from_slice(name.as_bytes());
@@ -392,7 +420,8 @@ pub fn read_socks_address(data: &[u8]) -> Result<Option<(Target, usize)>> {
             }
         }
     }
-    Ok(Some((Target { ip, name, port: u16::from_be_bytes([high, low]) }, start + size + 2)))
+    let port = u16::from_be_bytes([high, low]);
+    Ok(Some((Target { ip, name, port, by_address: false }, start + size + 2)))
 }
 
 impl Core {
@@ -459,8 +488,8 @@ impl Core {
     /// What comes before the first byte for the server, and after the last one. Returns whether it is known
     /// now where the flow goes.
     fn prepare(&mut self, flow: &mut Flow) -> Result<bool> {
-        if matches!(flow.stage, Stage::Greeting | Stage::Login | Stage::Request) {
-            self.greet(flow)?;
+        if matches!(flow.stage, Stage::Greeting | Stage::Login | Stage::Request | Stage::Command) {
+            if flow.stage == Stage::Command { self.obey(flow) } else { self.greet(flow) }?;
             if flow.stage == Stage::Look && !self.doors[flow.door].sniffs {
                 return Ok(true);
             }
@@ -498,7 +527,7 @@ impl Core {
                     // The next part tells itself when it has come.
                     Found::More if !late && !flow.hangup && count < room.len() => {}
                     Found::Name(name) => {
-                        flow.target.name = Some(name);
+                        (flow.target.name, flow.target.by_address) = (Some(name), self.doors[flow.door].by_address);
                         return Ok(true);
                     }
                     _ => return Ok(true),
@@ -549,11 +578,14 @@ impl Core {
                     flow.stage = next;
                 }
                 (Stage::Login, _) => {
-                    let is_known = read_login(data).is_some_and(|(name, word)| {
-                        accounts.iter().any(|(user, password)| (user.as_bytes(), password.as_bytes()) == (name, word))
+                    let user = read_login(data).and_then(|(name, word)| {
+                        accounts
+                            .iter()
+                            .position(|(user, password)| (user.as_bytes(), password.as_bytes()) == (name, word))
                     });
-                    reply(flow, &[1, u8::from(!is_known)])?;
-                    ensure!(is_known, "someone without the right password has come from {}", flow.client);
+                    reply(flow, &[1, u8::from(user.is_none())])?;
+                    flow.user =
+                        user.with_context(|| format!("someone without the right password is at {}", flow.client))?;
                     flow.stage = Stage::Request;
                 }
                 (_, 1) => {
@@ -572,6 +604,50 @@ impl Core {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// The HTTP server. It only knows the command that opens a connection to somewhere else.
+    fn obey(&mut self, flow: &mut Flow) -> Result<()> {
+        if !flow.readable {
+            return Ok(());
+        }
+        let mut room = [0; 2048];
+        let Some(count) = sys::peek(flow.socket()?, &mut room)? else {
+            flow.readable = false;
+            return Ok(());
+        };
+        ensure!(count > 0, "the app has closed the connection");
+        let Some(end) = room[..count].windows(4).position(|end| end == b"\r\n\r\n") else {
+            ensure!(!flow.hangup && count < room.len(), "this is not HTTP");
+            flow.readable = false;
+            return Ok(());
+        };
+        let text = std::str::from_utf8(&room[..end]).context("this is not HTTP")?;
+        let mut lines = text.split("\r\n");
+        let mut words = lines.next().unwrap_or_default().split(' ');
+        ensure!(words.next() == Some("CONNECT"), "the app wants something unusual");
+        let place = words.next().unwrap_or_default();
+        let (host, port) = place.rsplit_once(':').context("the app does not say where to go")?;
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        ensure!(!host.is_empty() && host.len() < 256, "the app says no name");
+        let ip = host.parse().ok();
+        let name = ip.is_none().then(|| host.to_lowercase().into_boxed_str());
+        let port = port.parse().context("the app says no port")?;
+        flow.target = Target { ip, name, port, by_address: false };
+        let accounts = &self.doors[flow.door].accounts;
+        if !accounts.is_empty() {
+            let login = lines.filter_map(|line| line.split_once(':')).find_map(|(name, value)| {
+                name.eq_ignore_ascii_case("proxy-authorization").then(|| value.trim().strip_prefix("Basic "))?
+            });
+            let is_same = |(user, word): &(String, String)| {
+                Some(&*crate::conn::base64(format!("{user}:{word}").as_bytes(), false)) == login
+            };
+            flow.user = accounts.iter().position(is_same).context("someone without the right password")?;
+        }
+        sys::skip(flow.socket()?, end + 4)?;
+        reply(flow, b"HTTP/1.1 200 Connection established\r\n\r\n")?;
+        (flow.stage, flow.since) = (Stage::Look, self.now);
         Ok(())
     }
 
@@ -632,13 +708,20 @@ impl Core {
         if self.rules.want_address(&flow.target) && self.find_address(&mut flow) {
             return self.flows.put(token, flow);
         }
-        let way = self.rules.way(&self.doors[flow.door].tag, false, &flow.target);
+        let door = &self.doors[flow.door];
+        let user = door.accounts.get(flow.user).map_or("", |(name, _)| name);
+        let way = self.rules.way(&door.tag, user, false, &flow.target);
         if way == Way::Direct && self.find_address(&mut flow) {
             return self.flows.put(token, flow);
         }
         self.tell("tcp", flow.client, &flow.target, flow.door, way);
         let result = match (way, flow.target.ip) {
             (Way::Proxy, _) => self.send_to_server(&mut flow, TCP),
+            (Way::Server(at), _) => {
+                let tag = &self.rules.chosen[at];
+                flow.server = self.servers.iter().find(|server| server.tag == *tag).cloned();
+                self.send_to_server(&mut flow, TCP)
+            }
             (Way::Names, _) => {
                 flow.stage = Stage::Questions;
                 self.take_questions(&mut flow)
@@ -662,9 +745,10 @@ impl Core {
         self.again.push((FLOW, token));
     }
 
-    /// Has a flow go through the server.
+    /// Has a flow go through its server. Without one of its own that is the one in use.
     pub fn send_to_server(&mut self, flow: &mut Flow, command: u8) -> Result<()> {
-        flow.server = Some(self.chosen.clone().context("there is no server")?);
+        let server = flow.server.take().or_else(|| self.chosen.clone());
+        flow.server = Some(server.context("there is no server")?);
         (flow.stage, flow.command, flow.since) = (Stage::Open, command, self.now);
         self.start_again(flow, Vec::new())?;
         self.find_lane(flow)
@@ -689,7 +773,8 @@ impl Core {
         (flow.conn, flow.lane) = (Token::default(), Token::default());
         (flow.started, flow.waiting, flow.readable) = (false, false, true);
         (flow.stream, flow.upload, flow.window, flow.taken) = (0, 0, 0, 0);
-        (flow.number, flow.open, flow.next) = (0, 0, 0);
+        (flow.number, flow.next) = (0, 0);
+        flow.posts.clear();
         Ok(())
     }
 
@@ -721,22 +806,39 @@ impl Core {
         }
     }
 
-    /// The last thing that happens to a flow. `conn` is a connection that is taken out.
-    pub fn end(&mut self, mut conn: Option<&mut Conn>, flow: Flow, why: &anyhow::Error) {
-        let time = (self.now - flow.since) as f32 / 1000.0;
-        note!(Info, "{} ends after {time:.1} s with {} bytes up, {} down: {why:#}", flow.target, flow.up, flow.down);
-        self.held -= flow.held;
-        for token in [flow.conn, flow.lane] {
-            match &mut conn {
-                Some(conn) if conn.token == token => conn.forget(&flow),
-                _ => {
-                    if let Some(conn) = self.conns.get(token) {
-                        conn.forget(&flow);
-                        self.again.push((CONN, token));
-                    }
+    /// A flow needs nothing more from all its connections but `own`, or it `moves` to another one.
+    pub fn withdraw(&mut self, flow: &Flow, own: Token, moves: bool) {
+        let mut seen = vec![own];
+        for token in [flow.conn, flow.lane].into_iter().chain(flow.posts.iter().flatten().map(|post| post.0)) {
+            if !seen.contains(&token) {
+                seen.push(token);
+                if let Some(conn) = self.conns.get(token) {
+                    conn.forget(flow, moves);
+                    self.again.push((CONN, token));
                 }
             }
         }
+    }
+
+    /// The last thing that happens to a flow. `conn` is a connection that is taken out.
+    pub fn end(&mut self, conn: Option<&mut Conn>, flow: Flow, why: &anyhow::Error) {
+        let time = (self.now - flow.since) as f32 / 1000.0;
+        let server = flow.server.as_ref().map_or("", |server| &server.tag);
+        let through = if server.is_empty() { "" } else { " through " };
+        note!(
+            Info,
+            "{}{through}{server} ends after {time:.1} s with {} bytes up, {} down: {why:#}",
+            flow.target,
+            flow.up,
+            flow.down
+        );
+        self.held -= flow.held;
+        let mut own = Token::default();
+        if let Some(conn) = conn {
+            own = conn.token;
+            conn.forget(&flow, false);
+        }
+        self.withdraw(&flow, own, false);
         match (&flow.near, flow.stage) {
             (Near::App(_), Stage::Relay(relay)) => self.close_relay(relay),
             (Near::App(socket), stage) => {

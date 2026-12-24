@@ -2,6 +2,10 @@
 
 use std::cell::RefCell;
 use std::fmt::{Arguments, Write as _};
+use std::fs::File;
+use std::mem::ManuallyDrop;
+use std::os::fd::FromRawFd;
+use std::os::unix::fs::FileTypeExt;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -86,11 +90,10 @@ fn would_wait() -> bool {
 
 /// Makes sure that nothing ever waits for the reader of the log.
 pub fn prepare() {
-    unsafe {
-        let mut about: libc::stat = std::mem::zeroed();
-        if libc::fstat(1, &mut about) == 0 && about.st_mode & libc::S_IFMT == libc::S_IFIFO {
-            libc::fcntl(1, libc::F_SETFL, libc::fcntl(1, libc::F_GETFL) | libc::O_NONBLOCK);
-        }
+    // It stays open after this.
+    let out = ManuallyDrop::new(unsafe { File::from_raw_fd(1) });
+    if out.metadata().is_ok_and(|about| about.file_type().is_fifo()) {
+        unsafe { libc::fcntl(1, libc::F_SETFL, libc::fcntl(1, libc::F_GETFL) | libc::O_NONBLOCK) };
     }
 }
 

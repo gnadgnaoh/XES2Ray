@@ -28,6 +28,7 @@ const LONGEST: usize = 64 << 10;
 
 /// How large the record is that begins with these bytes.
 pub fn size(head: &[u8]) -> Result<usize> {
+    ensure!(matches!(head[0], CHANGE..=DATA) && head[1] == 3, "the server does not speak TLS");
     let size = HEAD + usize::from(u16::from_be_bytes([head[3], head[4]]));
     ensure!(size <= RECORD, "a record is too large");
     Ok(size)
@@ -66,7 +67,7 @@ pub fn alert(content: &[u8]) -> anyhow::Error {
 #[derive(Clone, Copy)]
 pub struct Suite {
     pub id: u16,
-    cipher: &'static aead::Algorithm,
+    pub cipher: &'static aead::Algorithm,
     pub digest: &'static digest::Algorithm,
     hmac: hmac::Algorithm,
 }
@@ -79,7 +80,7 @@ pub struct Secret {
 }
 
 impl Secret {
-    fn new(from: &[u8]) -> Self {
+    pub fn new(from: &[u8]) -> Self {
         let mut bytes = [0; 48];
         bytes[..from.len()].copy_from_slice(from);
         Self { bytes, size: from.len() }

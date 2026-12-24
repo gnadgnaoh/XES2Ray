@@ -8,9 +8,12 @@ use std::net::{IpAddr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use quinn_proto::congestion::{BbrConfig, NewRenoConfig};
+use quinn_proto::{TransportConfig, VarInt};
 use ring::digest::{self, SHA1_FOR_LEGACY_USE_ONLY};
 use serde_json::Value;
 use socket2::{Socket, TcpKeepalive};
@@ -18,9 +21,13 @@ use socket2::{Socket, TcpKeepalive};
 use crate::handshake::{self, Trust};
 use crate::hpack::Constant;
 use crate::log::Level;
+use crate::quic::LEAST_ROOM;
 use crate::route::{self, Names, Nets, Rule, Rules, Way};
 use crate::slab::Token;
-use crate::sys;
+use crate::{h2, qpack, sys};
+
+/// Where the settings of QUIC are.
+const QUIC: &str = "finalmask.quicParams";
 
 /// What Chrome says about itself, as Xray does.
 pub const AGENT: &str =
@@ -51,6 +58,8 @@ pub enum Kind {
     /// It gives them another destination.
     Redirect,
     Socks,
+    /// HTTP, but only the command that opens a connection to somewhere else.
+    Http,
     /// Whoever comes here wants to see numbers.
     Metrics,
 }
@@ -66,6 +75,8 @@ pub struct Inbound {
     pub place: Place,
     /// Whether to find out the names that connections are for.
     pub sniffs: bool,
+    /// Whether they go to the address that the app has found, whatever name they are for.
+    pub by_address: bool,
     /// Who may come in, with their passwords. Nobody has to say that if there is no one here.
     pub accounts: Vec<(String, String)>,
     pub options: Options,
@@ -170,6 +181,18 @@ pub enum Mode {
     Grpc,
 }
 
+/// What requests need that go over HTTP/3.
+pub struct Carrier {
+    pub transport: Arc<TransportConfig>,
+    /// After this time without a word a connection is over.
+    pub idle: Duration,
+    /// Milliseconds for which a connection with requests may be quiet.
+    pub beat: u64,
+    /// The name of the host, and the fields that are the same in all requests.
+    pub authority: Vec<u8>,
+    pub constant: Vec<u8>,
+}
+
 /// XHTTP and gRPC.
 pub struct Http {
     pub mode: Mode,
@@ -179,6 +202,7 @@ pub struct Http {
     pub query: String,
     pub authority: Constant,
     pub constant: Constant,
+    pub carrier: Option<Carrier>,
     /// Whether an upload pretends to be gRPC.
     pub grpc: bool,
     pub padding: (u64, u64),
@@ -399,6 +423,7 @@ pub fn read(text: &[u8]) -> Result<Config> {
     };
     let api = all["api"]["listen"].as_str().map(file).transpose()?;
     let inbounds = list(&all["inbounds"]).map(inbound).collect::<Result<_>>()?;
+    let servers = servers(&all)?;
 
     let mut ways = vec![(all["metrics"]["tag"].as_str().unwrap_or("metrics").to_owned(), Way::Metrics)];
     let (mut direct, mut answers, mut detour) = (Options::default(), Vec::new(), "");
@@ -450,6 +475,14 @@ pub fn read(text: &[u8]) -> Result<Config> {
 
     let routing = &all["routing"];
     only(routing, "routing", &["domainStrategy", "balancers", "rules"])?;
+    // Rules may name servers. All others mean the one that is in use.
+    let mut chosen = Vec::new();
+    for value in self::list(&routing["rules"]) {
+        if let Some(server) = servers.iter().find(|server| value["outboundTag"] == *server.tag) {
+            ways.push((server.tag.clone(), Way::Server(chosen.len())));
+            chosen.push(server.tag.clone());
+        }
+    }
     let list = self::list(&routing["rules"]).map(|value| rule(value, &ways)).collect::<Result<_>>()?;
     Ok(Config {
         level,
@@ -457,15 +490,20 @@ pub fn read(text: &[u8]) -> Result<Config> {
         log_names: log["dnsLog"] == true,
         api,
         inbounds,
-        servers: servers(&all)?,
+        servers,
         direct,
-        rules: Rules { list },
+        rules: Rules { list, chosen },
         dns: dns(&all["dns"], answers, passes_through)?,
     })
 }
 
 fn text_of<'a>(value: &'a Value, or: &'a str) -> &'a str {
     text(value, or)
+}
+
+fn accounts(settings: &Value) -> Result<Vec<(String, String)>> {
+    let account = |one: &Value| Some((one["user"].as_str()?.to_owned(), one["pass"].as_str()?.to_owned()));
+    list(&settings["accounts"]).map(account).collect::<Option<_>>().context("an account without a password")
 }
 
 fn inbound(value: &Value) -> Result<Inbound> {
@@ -490,19 +528,21 @@ fn inbound(value: &Value) -> Result<Inbound> {
         ("socks", _) => {
             only(settings, tag, &["auth", "accounts", "udp"])?;
             if text(&settings["auth"], "noauth") != "noauth" {
-                let account = |one: &Value| Some((one["user"].as_str()?.to_owned(), one["pass"].as_str()?.to_owned()));
-                accounts = list(&settings["accounts"])
-                    .map(account)
-                    .collect::<Option<_>>()
-                    .context("an account without a password")?;
+                accounts = self::accounts(settings)?;
                 ensure!(!accounts.is_empty(), "{tag} has no accounts");
             }
             Kind::Socks
         }
+        ("http", _) => {
+            only(settings, tag, &["accounts"])?;
+            accounts = self::accounts(settings)?;
+            Kind::Http
+        }
         (protocol, _) => bail!("the inbound {protocol} needs Xray"),
     };
     let sniffing = &value["sniffing"];
-    only(sniffing, tag, &["enabled", "destOverride"])?;
+    only(sniffing, tag, &["enabled", "destOverride", "routeOnly"])?;
+    let (sniffs, by_address) = (sniffing["enabled"] == true, sniffing["routeOnly"] == true);
     let place = if listen.starts_with('/') {
         let (path, rights) = file(listen)?;
         Place::File(path, rights)
@@ -515,7 +555,7 @@ fn inbound(value: &Value) -> Result<Inbound> {
         sockets.remove("tproxy");
     }
     let options = options(&sockets, tag)?;
-    Ok(Inbound { tag: tag.into(), kind, place, sniffs: sniffing["enabled"] == true, accounts, options })
+    Ok(Inbound { tag: tag.into(), kind, place, sniffs, by_address, accounts, options })
 }
 
 fn options(value: &Value, place: &str) -> Result<Options> {
@@ -593,9 +633,11 @@ fn server(outbound: &Value) -> Result<Server> {
         "grpcSettings",
         "xhttpSettings",
         "splithttpSettings",
+        "finalmask",
         "sockopt",
     ];
     only(stream, "streamSettings", &known)?;
+    only(&stream["finalmask"], "finalmask", &["quicParams"])?;
     let address =
         settings["address"].as_str().context("there is no address")?.trim_start_matches('[').trim_end_matches(']');
     let host = address.parse().map_or_else(|_| Host::Name(address.to_lowercase().into()), Host::Address);
@@ -634,12 +676,15 @@ fn server(outbound: &Value) -> Result<Server> {
             Transport::Http(Box::new(grpc(&stream["grpcSettings"], if is_real { &place } else { name })?))
         }
         "xhttp" | "splithttp" if is_secure => {
+            // Only then Xray takes HTTP/3, too.
+            let is_quic = !is_real && protocols(own) == ["h3"];
+            let params = is_quic.then(|| &stream["finalmask"]["quicParams"]);
             let own = if stream["xhttpSettings"].is_object() {
                 &stream["xhttpSettings"]
             } else {
                 &stream["splithttpSettings"]
             };
-            Transport::Http(Box::new(http(own, name, is_real)?))
+            Transport::Http(Box::new(http(own, name, is_real, params)?))
         }
         _ => bail!("streamSettings.network {network} with the security {security} needs Xray"),
     };
@@ -656,6 +701,11 @@ fn server(outbound: &Value) -> Result<Server> {
     let families = text(&sockets["domainStrategy"], "AsIs").to_lowercase();
     let eyes = &sockets["happyEyeballs"];
     only(eyes, "sockopt.happyEyeballs", &["prioritizeIPv6", "interleave", "tryDelayMs", "maxConcurrentTry"])?;
+    let is_quic = transport.http().is_some_and(|http| http.carrier.is_some());
+    ensure!(
+        !is_quic || list(&sockets["customSockopt"]).next().is_none(),
+        "sockopt.customSockopt over HTTP/3 needs Xray"
+    );
     Ok(Server {
         tag: outbound["tag"].as_str().unwrap_or_default().to_owned(),
         host,
@@ -681,6 +731,12 @@ fn looks_like_chrome(settings: &Value, place: &str) -> Result<()> {
     usual(settings, place, "fingerprint", &["chrome", "random", "unsafe"])
 }
 
+/// What the user wants to speak with the server. Nothing leaves it to us.
+fn protocols(settings: &Value) -> Vec<&str> {
+    let names = texts(&settings["alpn"]).flat_map(|names| names.split(','));
+    names.map(str::trim).filter(|name| !name.is_empty()).collect()
+}
+
 fn tls(settings: &Value, name: &str, transport: &Transport) -> Result<handshake::Config> {
     let known = [
         "serverName",
@@ -695,12 +751,9 @@ fn tls(settings: &Value, name: &str, transport: &Transport) -> Result<handshake:
     only(settings, "tlsSettings", &known)?;
     looks_like_chrome(settings, "tlsSettings")?;
     usual(settings, "tlsSettings", "maxVersion", &["1.3"])?;
-    let wanted: Vec<&str> = texts(&settings["alpn"])
-        .flat_map(|names| names.split(','))
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .collect();
+    let wanted = protocols(settings);
     let protocols = match transport {
+        Transport::Http(http) if http.carrier.is_some() => wanted,
         Transport::Raw if !wanted.is_empty() => wanted,
         Transport::WebSocket(_) | Transport::Upgrade(_) => vec!["http/1.1"],
         Transport::Http(http) if http.mode != Mode::Grpc && wanted.len() == 1 && wanted != ["h2"] => {
@@ -879,6 +932,7 @@ fn grpc(settings: &Value, name: &str) -> Result<Http> {
         mode: Mode::Grpc,
         authority: Constant::new(&[(":authority", &origin)], fields.len()),
         constant: Constant::new(&fields, 0),
+        carrier: None,
         origin,
         path,
         query: String::new(),
@@ -894,7 +948,64 @@ fn grpc(settings: &Value, name: &str) -> Result<Http> {
     })
 }
 
-fn http(settings: &Value, name: &str, is_real: bool) -> Result<Http> {
+/// How connections over QUIC work, with what the user wants to have otherwise.
+fn quic(params: &Value) -> Result<(TransportConfig, Duration, u64)> {
+    let known = [
+        "congestion",
+        "bbrProfile",
+        "debug",
+        "initStreamReceiveWindow",
+        "maxStreamReceiveWindow",
+        "initConnectionReceiveWindow",
+        "maxConnectionReceiveWindow",
+        "maxIdleTimeout",
+        "keepAlivePeriod",
+        "disablePathMTUDiscovery",
+        "disableGSO",
+        // Our packets do not look like those of Chrome in any case.
+        "disableChromeParrot",
+        // Only of interest for a server.
+        "maxIncomingStreams",
+        "disableStatelessReset",
+    ];
+    only(params, QUIC, &known)?;
+    usual(params, QUIC, "congestion", &["bbr", "reno"])?;
+    // Zero leaves it to us.
+    let amount = |name: &str, or: u64| number(&params[name], 0).map(|number| if number == 0 { or } else { number });
+    let window = |first: &str, last: &str, or: u32| -> Result<VarInt> {
+        let size = amount(last, amount(first, or.into())?)?.clamp(16 << 10, 1 << 30);
+        Ok(VarInt::from_u32(size as u32))
+    };
+    let idle = Duration::from_secs(amount("maxIdleTimeout", 300)?.clamp(4, 600));
+    let mut made = TransportConfig::default();
+    made.max_concurrent_bidi_streams(0u32.into())
+        .max_concurrent_uni_streams(103u32.into())
+        .stream_receive_window(window("initStreamReceiveWindow", "maxStreamReceiveWindow", h2::STREAM_WINDOW)?)
+        .receive_window(window("initConnectionReceiveWindow", "maxConnectionReceiveWindow", h2::CONNECTION_WINDOW)?)
+        .send_window(LEAST_ROOM)
+        .max_idle_timeout(Some(idle.try_into()?))
+        // Until it is known, as in Chrome. If the first packet is lost, it is sent again after three times that.
+        .initial_rtt(Duration::from_millis(100))
+        .allow_spin(false)
+        .datagram_receive_buffer_size(None)
+        .enable_segmentation_offload(params["disableGSO"] != true);
+    if params["disablePathMTUDiscovery"] == true {
+        made.mtu_discovery_config(None);
+    }
+    if text(&params["congestion"], "bbr").eq_ignore_ascii_case("reno") {
+        made.congestion_controller_factory(Arc::new(NewRenoConfig::default()));
+    } else {
+        // Others take every lost packet for a full queue, which makes them slow in mobile networks. The usual
+        // beginning is too much for a slow one of them.
+        let mut bbr = BbrConfig::default();
+        bbr.initial_window(64 * 1200);
+        made.congestion_controller_factory(Arc::new(bbr));
+    }
+    Ok((made, idle, amount("keepAlivePeriod", 10)?.clamp(2, 60) * 1000))
+}
+
+/// Requests of XHTTP. `params` are for QUIC, if they go over that.
+fn http(settings: &Value, name: &str, is_real: bool, params: Option<&Value>) -> Result<Http> {
     // These come from elsewhere, and take the place of all the others.
     let mut own = settings.clone();
     if settings["extra"].is_object() {
@@ -980,10 +1091,18 @@ fn http(settings: &Value, name: &str, is_real: bool) -> Result<Http> {
     let padding = range(&settings["xPaddingBytes"], (100, 1000))?;
     ensure!(padding.0 <= padding.1 && padding.1 <= 1000, "xhttpSettings.xPaddingBytes needs Xray");
     let most = range(&settings["scMaxEachPostBytes"], (1_000_000, 1_000_000))?;
+    let carrier = params.map(quic).transpose()?.map(|(transport, idle, beat)| Carrier {
+        transport: Arc::new(transport),
+        idle,
+        beat,
+        authority: qpack::fields(&[(":authority", &origin)]),
+        constant: qpack::fields(&fields),
+    });
     Ok(Http {
         mode,
         authority: Constant::new(&[(":authority", &origin)], fields.len()),
         constant: Constant::new(&fields, 0),
+        carrier,
         origin,
         path,
         query: if query.is_empty() { query } else { format!("?{query}") },
@@ -1001,7 +1120,8 @@ fn http(settings: &Value, name: &str, is_real: bool) -> Result<Http> {
 }
 
 fn rule(value: &Value, ways: &[(String, Way)]) -> Result<(Rule, Way)> {
-    only(value, "rule", &["type", "inboundTag", "ip", "port", "domain", "network", "outboundTag", "balancerTag"])?;
+    let known = ["type", "inboundTag", "user", "ip", "port", "domain", "network", "outboundTag", "balancerTag"];
+    only(value, "rule", &known)?;
     let way = match value["outboundTag"].as_str() {
         None => Way::Proxy,
         Some(tag) => ways
@@ -1010,6 +1130,8 @@ fn rule(value: &Value, ways: &[(String, Way)]) -> Result<(Rule, Way)> {
             .map(|(_, way)| *way)
             .with_context(|| format!("the outbound {tag} needs Xray"))?,
     };
+    let users: Vec<_> = texts(&value["user"]).map(str::to_owned).collect();
+    ensure!(!matches!(way, Way::Server(_)) || !users.is_empty(), "a rule about one of several servers needs Xray");
     let networks = value["network"].as_str().unwrap_or("tcp,udp");
     let has = |name| networks.split(',').any(|network| network.trim() == name);
     let is_set = |name: &str| texts(&value[name]).next().is_some();
@@ -1020,6 +1142,7 @@ fn rule(value: &Value, ways: &[(String, Way)]) -> Result<(Rule, Way)> {
     };
     let rule = Rule {
         doors: texts(&value["inboundTag"]).map(str::to_owned).collect(),
+        users,
         tcp: has("tcp"),
         udp: has("udp"),
         ports,
@@ -1091,8 +1214,10 @@ fn name_server(value: &Value, tag: &str) -> Result<NameServer> {
         None
     } else {
         let usual = number(&value["port"], 53)? as u16;
-        let ip = || rest.trim_start_matches('[').trim_end_matches(']').parse().map(|ip| SocketAddr::new(ip, usual));
-        Some(rest.parse().or_else(|_| ip()).map_err(|_| anyhow!("the DNS server {place} needs Xray"))?)
+        // An address may only hold for one interface: fe80::1%3.
+        let v6 = || format!("[{}]:{usual}", rest.trim_start_matches('[').trim_end_matches(']')).parse();
+        let place = rest.parse().or_else(|_| v6()).or_else(|_| format!("{rest}:{usual}").parse());
+        Some(place.map_err(|_| anyhow!("the DNS server {rest} needs Xray"))?)
     };
     let strategy = text(&value["queryStrategy"], "UseIP");
     let is = |name: &str| strategy.eq_ignore_ascii_case(name);
@@ -1186,6 +1311,32 @@ mod tests {
         // What is switched off does not matter.
         let stream = json!({ "network": "raw", "sockopt": { "dialerProxy": "", "acceptProxyProtocol": false } });
         assert!(server(&with(stream)).is_ok());
+    }
+
+    #[test]
+    fn http3_is_for_those_who_want_nothing_else() {
+        let made = |protocols: Value, params: Value| {
+            let stream = json!({
+                "network": "xhttp", "security": "tls", "tlsSettings": { "alpn": protocols },
+                "finalmask": { "quicParams": params },
+            });
+            server(&with(stream))
+        };
+        let beat = |protocols, params| {
+            let http = made(protocols, params).unwrap().transport;
+            http.http().unwrap().carrier.as_ref().map(|carrier| carrier.beat)
+        };
+        assert_eq!(beat(json!(["h3"]), Value::Null), Some(10_000));
+        assert_eq!(
+            beat(json!("h3"), json!({ "keepAlivePeriod": 30, "congestion": "reno", "bbrProfile": "" })),
+            Some(30_000)
+        );
+        assert_eq!(beat(json!(["h3", "h2"]), json!({ "congestion": "bbr" })), None);
+        for params in [json!({ "congestion": "force-brutal" }), json!({ "brutalUp": "10 mbps" })] {
+            let error = made(json!(["h3"]), params).err().unwrap();
+            assert!(format!("{error:#}").contains("needs Xray"), "{error:#}");
+        }
+        assert!(made(json!(["h3"]), json!({ "maxIdleTimeout": "x" })).is_err());
     }
 
     #[test]

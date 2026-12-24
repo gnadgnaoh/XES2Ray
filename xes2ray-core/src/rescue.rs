@@ -8,7 +8,7 @@ use std::panic;
 
 use anyhow::{Result, anyhow, ensure};
 
-use crate::conn::{Kind, Phase};
+use crate::conn::Phase;
 use crate::core::{APP, CONN, Core, FLOW, LOOKUP, SESSION4};
 use crate::flow::Stage;
 use crate::log::{self, Level};
@@ -136,9 +136,10 @@ impl Core {
                     false
                 }
                 Stage::Open if has_lost(flow.conn) => true,
+                Stage::Open if flow.posts.iter().flatten().any(|post| has_lost(post.0)) => true,
                 Stage::Open if has_lost(flow.lane) => {
                     // Perhaps a part of its upload has been there.
-                    let is_incomplete = flow.open > 0 || flow.upload != 0;
+                    let is_incomplete = flow.upload != 0;
                     (flow.lane, flow.waiting) = (nobody, false);
                     is_incomplete
                 }
@@ -164,13 +165,12 @@ impl Core {
             for list in &mut conn.waiting {
                 list.retain(|flow| self.flows.is_known(*flow));
             }
-            if let Kind::H2(h2) = &mut conn.kind {
-                for (stream, flow, _) in h2.streams.clone() {
-                    if !self.flows.is_known(flow) {
-                        h2.cancel(stream, flow, &mut conn.control);
-                    }
+            for (stream, flow, _) in conn.streams.list.clone() {
+                if !self.flows.is_known(flow) {
+                    conn.cancel(stream, flow);
                 }
-            } else if conn.flow != Token::default() && !self.flows.is_known(conn.flow) {
+            }
+            if conn.flow != Token::default() && !self.flows.is_known(conn.flow) {
                 conn.broken.get_or_insert_with(|| anyhow!("its flow is lost"));
             }
             if matches!(conn.phase, Phase::Naming) && !named.contains(&token) {

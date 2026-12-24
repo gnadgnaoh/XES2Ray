@@ -11,6 +11,7 @@ use crate::conn::{Conn, Kind, Role};
 use crate::core::{CONN, Core, FLOW};
 use crate::flow::{Answer, Flow, Near};
 use crate::h2::{self, Frame};
+use crate::hpack::Outcome;
 use crate::sys::{self, part};
 use crate::upload::{AFTER_UPLOAD, TURNS};
 use crate::vision::Tail;
@@ -236,9 +237,14 @@ impl Core {
                 ensure!(answer.len() < LONGEST_ANSWER, "the first answer of the server is too long");
                 return Ok(());
             };
-            let first = answer.split(|byte| *byte == b'\r').next().unwrap_or_default();
-            let is_taken = first.starts_with(b"HTTP/1.1 101");
-            ensure!(is_taken, "the server refuses the first request: {}", String::from_utf8_lossy(first));
+            let first = String::from_utf8_lossy(answer.split(|byte| *byte == b'\r').next().unwrap_or_default());
+            let status = first.strip_prefix("HTTP/1.1 ").and_then(|rest| rest.split(' ').next());
+            let status = status.context("the server does not speak HTTP")?;
+            if status != "101" {
+                // Whoever does not know the path will not know it the next time either.
+                conn.is_final = status.starts_with('4');
+                bail!("the server answers with {status}");
+            }
             data = &data[end + 4 - old..];
             (conn.answer, conn.awaits) = (None, false);
             self.resume(conn);
@@ -252,6 +258,7 @@ impl Core {
                 self.parts.push(part(data));
                 Ok(())
             }
+            Kind::H3(_) => bail!("this belongs to no request"),
             Kind::H2(h2) => {
                 let mut frames = mem::take(&mut h2.frames);
                 let mut result = Ok(());
@@ -370,15 +377,7 @@ impl Core {
                     let arrived = mem::take(&mut h2.arrived);
                     h2::allow(&mut conn.control, 0, arrived);
                 }
-                let Some((flow, role)) = conn.h2().find(stream) else { return Ok(()) };
-                // What a server says to an upload is only there to keep it alive.
-                if matches!(role, Role::Answer | Role::Both) && !data.is_empty() {
-                    if self.receiver != flow {
-                        self.deliver(conn);
-                        self.receiver = flow;
-                    }
-                    self.parts.push(part(data));
-                }
+                self.body(conn, stream, data);
                 if last {
                     self.deliver(conn);
                     self.ended(conn, stream);
@@ -409,16 +408,7 @@ impl Core {
             }
             h2::RESET => {
                 let code = u32::from_be_bytes(body.try_into()?);
-                let Some((flow, role)) = conn.h2().find(stream) else { return Ok(()) };
-                self.deliver(conn);
-                if code == 0 && matches!(role, Role::Upload | Role::Long) {
-                    // A server may end an upload that it has understood.
-                    self.ended(conn, stream);
-                } else {
-                    conn.h2().remove(stream);
-                    self.serve(conn, flow, |_, _, _| bail!("the server has ended a request, code {code}"));
-                }
-                self.resume(conn);
+                self.broken_off(conn, stream, code == 0, &format!("the server has ended a request, code {code}"));
             }
             h2::SETTINGS if flags & h2::ACK == 0 => {
                 let server = conn.server.clone();
@@ -428,11 +418,11 @@ impl Core {
                     let h2 = conn.h2();
                     match u16::from_be_bytes([*a, *b]) {
                         1 => h2.kept.limit(value as usize, &[&http.authority, &http.constant]),
-                        3 => h2.most = value as usize,
+                        3 => conn.streams.most = value as usize,
                         4 => {
                             let more = i64::from(value) - h2.initial;
                             h2.initial = value.into();
-                            for (_, flow, role) in &h2.streams {
+                            for (_, flow, role) in &conn.streams.list {
                                 if matches!(role, Role::Both | Role::Long)
                                     && let Some(flow) = self.flows.get(*flow)
                                 {
@@ -449,31 +439,14 @@ impl Core {
             h2::PING if flags & h2::ACK == 0 => h2::put(&mut conn.control, h2::PING, h2::ACK, 0, body),
             h2::GOAWAY => {
                 let last = u32::from_be_bytes(*body.first_chunk().context("a frame is too short")?);
-                conn.leaving = true;
-                conn.server.pool.borrow_mut().retain(|token| *token != conn.token);
-                self.deliver(conn);
-                let h2 = conn.h2();
-                let lost = h2.streams.split_off(h2.streams.partition_point(|entry| entry.0 <= last));
-                let mut seen = Vec::new();
-                for (_, token, _) in lost {
-                    // A flow may have several streams, but moves only once.
-                    if !seen.contains(&token)
-                        && let Some(flow) = self.flows.take(token)
-                    {
-                        seen.push(token);
-                        conn.forget(&flow);
-                        self.go_elsewhere(flow, conn, &anyhow!("the server takes no more requests"));
-                    }
-                }
-                // Those that have not begun find another connection.
-                self.resume(conn);
+                self.takes_no_more(conn, last & 0x7fff_ffff);
             }
             h2::WINDOW => {
                 let more = i64::from(u32::from_be_bytes(body.try_into()?) & 0x7fff_ffff);
                 if stream == 0 {
                     conn.h2().window += more;
                     self.resume(conn);
-                } else if let Some((flow, Role::Both | Role::Long)) = conn.h2().find(stream) {
+                } else if let Some((flow, Role::Both | Role::Long)) = conn.streams.find(stream) {
                     self.serve(conn, flow, |core, conn, flow| {
                         flow.window += more;
                         core.upload(conn, flow)
@@ -489,26 +462,83 @@ impl Core {
     /// The server has sent the fields of an answer, or those at its end.
     fn answered(&mut self, conn: &mut Conn, stream: u32, flags: u8, fields: &[u8]) -> Result<()> {
         let outcome = conn.h2().decoder.read(fields)?;
-        let Some((flow, _)) = conn.h2().find(stream) else { return Ok(()) };
+        self.judge(conn, stream, outcome, flags & h2::END_STREAM != 0);
+        Ok(())
+    }
+
+    // Requests, over any version of HTTP
+
+    /// A part of an answer has come in. It must stay where it is until it is [delivered](Self::deliver).
+    pub fn body(&mut self, conn: &mut Conn, stream: u32, data: &[u8]) {
+        // What a server says to an upload is only there to keep it alive.
+        if let Some((flow, Role::Answer | Role::Both)) = conn.streams.find(stream)
+            && !data.is_empty()
+        {
+            if self.receiver != flow {
+                self.deliver(conn);
+                self.receiver = flow;
+            }
+            self.parts.push(part(data));
+        }
+    }
+
+    /// The server tells whether it does what it was asked for.
+    pub fn judge(&mut self, conn: &mut Conn, stream: u32, outcome: Outcome, is_last: bool) {
+        let Some((flow, _)) = conn.streams.find(stream) else { return };
         // 1xx are not the answer yet. Fields at the end have no status, which counts as 0.
         if outcome.status > 200 {
             self.serve(conn, flow, |_, _, _| bail!("the server answers with {}", outcome.status));
         } else if let Some(code) = outcome.code.filter(|code| *code != 0) {
             self.deliver(conn);
             self.serve(conn, flow, |_, _, _| bail!("the server ends it with the code {code} of gRPC"));
-        } else if flags & h2::END_STREAM != 0 {
+        } else if is_last {
             self.deliver(conn);
             self.ended(conn, stream);
         }
-        Ok(())
+    }
+
+    /// The server has ended a request before its time. It may do so with an upload that it has understood.
+    pub fn broken_off(&mut self, conn: &mut Conn, stream: u32, is_fine: bool, why: &str) {
+        let Some((flow, role)) = conn.streams.find(stream) else { return };
+        self.deliver(conn);
+        if is_fine && matches!(role, Role::Upload | Role::Long) {
+            self.ended(conn, stream);
+        } else {
+            conn.remove(stream);
+            self.serve(conn, flow, |_, _, _| bail!("{why}"));
+        }
+        self.resume(conn);
+    }
+
+    /// The server takes no new requests. It has not looked at those after `last`, so they can go elsewhere.
+    pub fn takes_no_more(&mut self, conn: &mut Conn, last: u32) {
+        conn.leaving = true;
+        conn.server.pool.borrow_mut().retain(|token| *token != conn.token);
+        self.deliver(conn);
+        let first = conn.streams.list.partition_point(|entry| entry.0 <= last);
+        let lost: Vec<_> = conn.streams.list[first..].to_vec();
+        let mut seen = Vec::new();
+        for (stream, token, _) in lost {
+            conn.remove(stream);
+            // A flow may have several streams, but moves only once.
+            if !seen.contains(&token)
+                && let Some(flow) = self.flows.take(token)
+            {
+                seen.push(token);
+                conn.forget(&flow, true);
+                self.go_elsewhere(flow, conn, &anyhow!("the server takes no more requests"));
+            }
+        }
+        // Those that have not begun find another connection.
+        self.resume(conn);
     }
 
     /// The server has said everything on this stream.
-    fn ended(&mut self, conn: &mut Conn, stream: u32) {
-        let Some((flow, role)) = conn.h2().remove(stream) else { return };
+    pub fn ended(&mut self, conn: &mut Conn, stream: u32) {
+        let Some((flow, role)) = conn.remove(stream) else { return };
         self.serve(conn, flow, |core, conn, flow| match role {
             Role::Upload => {
-                flow.open = flow.open.saturating_sub(1);
+                flow.confirm(conn.token, stream);
                 if flow.waiting && flow.lane != conn.token {
                     core.again.push((FLOW, flow.token));
                 }
@@ -516,7 +546,7 @@ impl Core {
             }
             Role::Long => {
                 if !flow.uploaded {
-                    h2::reset(&mut conn.control, stream);
+                    conn.reset(stream);
                     core.all_sent(flow);
                 }
                 Ok(())
@@ -524,11 +554,9 @@ impl Core {
             Role::Answer | Role::Both => {
                 // The server does not listen any more.
                 if !flow.uploaded && role == Role::Both {
-                    h2::reset(&mut conn.control, stream);
-                } else if flow.upload != 0 && flow.lane == conn.token {
-                    let mut control = mem::take(&mut conn.control);
-                    conn.h2().cancel(flow.upload, flow.token, &mut control);
-                    conn.control = control;
+                    conn.reset(stream);
+                } else if flow.lane == conn.token {
+                    conn.cancel(flow.upload, flow.token);
                 }
                 core.all_received(flow)
             }
@@ -546,7 +574,7 @@ impl Core {
         flow.last = self.now;
         let stopped = conn.stopped;
         conn.credit(flow);
-        if stopped && !conn.stopped {
+        if stopped && !conn.stopped || matches!(&conn.kind, Kind::H3(h3) if h3.is_readable()) {
             self.again.push((CONN, conn.token));
         }
         if flow.pending.is_empty() && flow.downloaded { self.complete(flow) } else { Ok(()) }

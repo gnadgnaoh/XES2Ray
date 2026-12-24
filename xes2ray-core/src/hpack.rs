@@ -20,7 +20,7 @@ pub const CONTENT_LENGTH: usize = 28;
 pub const CONTENT_TYPE: usize = 31;
 pub const REFERER: usize = 51;
 
-fn integer(out: &mut Vec<u8>, first: u8, bits: u32, mut value: usize) {
+pub fn integer(out: &mut Vec<u8>, first: u8, bits: u32, mut value: usize) {
     let most = (1 << bits) - 1;
     if value < most {
         return out.push(first | value as u8);
@@ -34,7 +34,7 @@ fn integer(out: &mut Vec<u8>, first: u8, bits: u32, mut value: usize) {
     out.push(value as u8);
 }
 
-fn string(out: &mut Vec<u8>, text: &[u8]) {
+pub fn string(out: &mut Vec<u8>, text: &[u8]) {
     integer(out, 0, 7, text.len());
     out.extend_from_slice(text);
 }
@@ -228,17 +228,17 @@ impl Decoder {
         let mut field = if index > 0 {
             self.at(index)?
         } else {
-            let name = text(block, &mut self.text)?;
+            let name = text(block, 7, &mut self.text)?;
             Field { name: name.len(), value: 0, meaning: Meaning::read(name, b"0") }
         };
-        let value = text(block, &mut self.text)?;
+        let value = text(block, 7, &mut self.text)?;
         field.value = value.len();
         field.meaning = Meaning::read(field.meaning.name(), value);
         Ok(field)
     }
 }
 
-fn number(block: &mut &[u8], bits: u32) -> Result<usize> {
+pub fn number(block: &mut &[u8], bits: u32) -> Result<usize> {
     let mut next = || -> Result<u8> {
         let (&byte, rest) = block.split_first().context("the fields end too early")?;
         *block = rest;
@@ -259,9 +259,10 @@ fn number(block: &mut &[u8], bits: u32) -> Result<usize> {
     bail!("a number that is too large")
 }
 
-fn text<'a: 'b, 'b>(block: &mut &'a [u8], room: &'b mut Vec<u8>) -> Result<&'b [u8]> {
-    let huffman = block.first().is_some_and(|first| first & 0x80 != 0);
-    let length = number(block, 7)?;
+/// A text whose length has so many bits in its first byte. The bit before them tells whether it is compressed.
+pub fn text<'a: 'b, 'b>(block: &mut &'a [u8], bits: u32, room: &'b mut Vec<u8>) -> Result<&'b [u8]> {
+    let huffman = block.first().is_some_and(|first| first >> bits & 1 != 0);
+    let length = number(block, bits)?;
     ensure!(length <= block.len(), "a text is longer than the fields");
     let (text, rest) = block.split_at(length);
     *block = rest;

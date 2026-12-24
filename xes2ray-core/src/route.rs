@@ -13,11 +13,25 @@ pub struct Target {
     pub ip: Option<IpAddr>,
     pub name: Option<Box<str>>,
     pub port: u16,
+    /// The name is only for rules and for the log. The connection goes to the address.
+    pub by_address: bool,
+}
+
+impl Target {
+    pub fn at(ip: IpAddr, port: u16) -> Self {
+        Self { ip: Some(ip), name: None, port, by_address: false }
+    }
+
+    /// The name that the server gets instead of the address.
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref().filter(|_| !self.by_address || self.ip.is_none())
+    }
 }
 
 impl Display for Target {
     fn fmt(&self, out: &mut fmt::Formatter) -> fmt::Result {
         match (&self.name, self.ip) {
+            (Some(name), Some(ip)) if self.by_address => write!(out, "{name}:{} at {ip}", self.port),
             (Some(name), _) => write!(out, "{name}:{}", self.port),
             (None, Some(IpAddr::V6(ip))) => write!(out, "[{ip}]:{}", self.port),
             (None, Some(ip)) => write!(out, "{ip}:{}", self.port),
@@ -110,7 +124,10 @@ impl Nets {
 /// What happens to a connection.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Way {
+    /// Through the server that is in use.
     Proxy,
+    /// Through this one of [Rules::chosen].
+    Server(usize),
     Direct,
     /// It ends at once.
     Block,
@@ -125,6 +142,8 @@ pub enum Way {
 pub struct Rule {
     /// Tags of inbounds. Empty means all, here and below.
     pub doors: Vec<String>,
+    /// Those who have logged in there.
+    pub users: Vec<String>,
     pub tcp: bool,
     pub udp: bool,
     pub ports: Vec<(u16, u16)>,
@@ -138,16 +157,20 @@ impl Rule {
     }
 }
 
+#[derive(Default)]
 pub struct Rules {
     pub list: Vec<(Rule, Way)>,
+    /// Tags of servers that have rules of their own.
+    pub chosen: Vec<String>,
 }
 
 impl Rules {
-    /// Where a connection goes that has come in at `door`.
-    pub fn way(&self, door: &str, udp: bool, target: &Target) -> Way {
+    /// Where a connection of `user` goes that has come in at `door`. Most users have no name.
+    pub fn way(&self, door: &str, user: &str, udp: bool, target: &Target) -> Way {
         let fits = |rule: &Rule| {
             (if udp { rule.udp } else { rule.tcp })
                 && (rule.doors.is_empty() || rule.doors.iter().any(|name| name == door))
+                && (rule.users.is_empty() || rule.users.iter().any(|name| name == user))
                 && rule.has_port(target.port)
                 && rule.nets.as_ref().is_none_or(|nets| target.ip.is_some_and(|ip| nets.has(ip)))
                 && rule.names.as_ref().is_none_or(|names| target.name.as_ref().is_some_and(|name| names.has(name)))
@@ -217,20 +240,27 @@ mod tests {
                 (rule("853", Some("regexp:.")), Way::Proxy),
                 (rule("853", None), Way::Block),
                 (push, Way::Direct),
+                (Rule { tcp: true, users: vec!["me".into()], ..Rule::default() }, Way::Server(0)),
             ],
+            ..Rules::default()
         };
-        let to = |name: Option<&str>, port| Target { ip: Some([1, 1, 1, 1].into()), name: name.map(Into::into), port };
-        assert_eq!(rules.way("tproxy4", true, &to(None, 53)), Way::Names);
-        assert_eq!(rules.way("dns-direct", true, &to(None, 53)), Way::Direct);
-        assert_eq!(rules.way("tproxy4", false, &to(None, 853)), Way::Block);
-        assert_eq!(rules.way("tproxy4", false, &to(Some("dns.x"), 853)), Way::Proxy);
-        assert_eq!(rules.way("tproxy4", false, &to(None, 5229)), Way::Direct);
-        assert_eq!(rules.way("tproxy4", true, &to(None, 5229)), Way::Proxy);
+        let to =
+            |name: Option<&str>, port| Target { name: name.map(Into::into), ..Target::at([1, 1, 1, 1].into(), port) };
+        let way = |door: &str, udp, target| rules.way(door, "", udp, &target);
+        assert_eq!(way("tproxy4", true, to(None, 53)), Way::Names);
+        assert_eq!(way("dns-direct", true, to(None, 53)), Way::Direct);
+        assert_eq!(way("tproxy4", false, to(None, 853)), Way::Block);
+        assert_eq!(way("tproxy4", false, to(Some("dns.x"), 853)), Way::Proxy);
+        assert_eq!(way("tproxy4", false, to(None, 5229)), Way::Direct);
+        assert_eq!(way("tproxy4", true, to(None, 5229)), Way::Proxy);
+        assert_eq!(way("door", false, to(None, 443)), Way::Proxy);
+        assert_eq!(rules.way("door", "me", false, &to(None, 443)), Way::Server(0));
+        assert_eq!(rules.way("door", "you", false, &to(None, 443)), Way::Proxy);
         assert!(!rules.want_address(&to(None, 9)));
         let net = |ports: &str| {
             (Rule { ports: ports_of(ports), nets: Some(Nets(Vec::new())), ..Rule::default() }, Way::Direct)
         };
-        let rules = Rules { list: vec![net("9,80-90")] };
+        let rules = Rules { list: vec![net("9,80-90")], ..Rules::default() };
         assert!(rules.want_address(&to(None, 85)) && !rules.want_address(&to(None, 443)));
     }
 }

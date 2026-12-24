@@ -5,16 +5,20 @@ use std::io::Write as _;
 use std::mem;
 use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
+use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use quinn_proto::Event;
 use socket2::Socket;
 
 use crate::config::{Host, Http, Server, Transport};
 use crate::core::{self, CONN, Core, FLOW, Timer};
-use crate::flow::{Answer, Flow, Near};
+use crate::flow::{Answer, Flow};
+use crate::h3::H3;
 use crate::handshake::{self, Exchange};
 use crate::hpack::{Decoder, Kept};
-use crate::names::Waiter;
+use crate::names::{Known, Waiter};
+use crate::quic::{CANCELLED, Quic};
 use crate::rescue::stumble;
 use crate::slab::Token;
 use crate::sys::{self, Epoll, part};
@@ -34,8 +38,9 @@ const SETUP: u64 = 15_000;
 const STUCK: u64 = 4_000;
 /// How long that is remembered.
 const SMALL: u64 = 3_600_000;
-/// A connection without requests is closed after that.
+/// A connection without requests is closed after that. Nobody on the way remembers one over UDP for long.
 const UNUSED: u64 = 300_000;
+const UNUSED_QUIC: u64 = 30_000;
 /// Flows that follow each other this fast get a connection in advance, which is there for them so long.
 /// Servers of Xray wait for a request for 4 seconds.
 const BURST: u64 = 3_000;
@@ -48,6 +53,8 @@ const SIGN_OF_LIFE: u64 = 7_000;
 const LONG_SILENCE: u64 = 120_000;
 const QUICK_SIGN: u64 = 1_500;
 const HURRY: u64 = 400;
+/// How often a connection over QUIC that seems to be gone looks for a better one.
+const LOOK_AGAIN: u64 = 2_000;
 /// After that it is most likely gone.
 const TOO_LONG: u64 = 600_000;
 /// On a slow network the sign may come late if the kernel of the server has shown up. This is the limit.
@@ -55,15 +62,22 @@ const SLOWEST_SIGN: u64 = 30_000;
 /// How much the kernel takes that it cannot send yet. What is urgent waits behind that.
 const UNSENT: u32 = 128 << 10;
 /// How often a flow may look for another connection, how long it waits before that, and how long it tries.
-const MOVES: u8 = 5;
+pub const MOVES: u8 = 5;
 const PAUSE: u64 = 200;
 const PATIENCE: u64 = 5_000;
+
+/// An address of the server that is tried.
+pub enum Try {
+    /// Some of these are connected at once.
+    Tcp(Socket, SocketAddr, bool),
+    Quic(Box<Quic>),
+}
 
 pub enum Phase {
     /// Someone looks for the addresses of the server.
     Naming,
-    /// The first of these sockets that is connected wins. Some are at once.
-    Connecting(Vec<(Socket, SocketAddr, bool)>),
+    /// The first of these that is connected wins.
+    Connecting(Vec<Try>),
     Handshake(Box<Exchange>),
     /// There is no flow for it yet.
     Ready,
@@ -82,21 +96,16 @@ pub enum Role {
     Both,
 }
 
-pub struct H2 {
-    pub frames: h2::Frames,
-    pub decoder: Decoder,
-    pub kept: Kept,
-    /// Fields that go on in the next frame.
-    pub fields: Option<(u8, Vec<u8>)>,
+/// The requests on a connection that may have several at once.
+#[derive(Default)]
+pub struct Streams {
     /// In the order of their numbers.
-    pub streams: Vec<(u32, Token, Role)>,
+    pub list: Vec<(u32, Token, Role)>,
+    /// The next number, and how far it is to the one after it.
     next: u32,
-    /// How much the server takes on the connection, and on a new stream.
-    pub window: i64,
-    pub initial: i64,
+    step: u32,
+    /// How many the server allows.
     pub most: usize,
-    /// What has come in, but the server does not know yet.
-    pub arrived: u32,
     /// How many requests and flows there were.
     requests: u64,
     flows: u64,
@@ -104,61 +113,63 @@ pub struct H2 {
     limits: (u64, u64, u64),
 }
 
+impl Streams {
+    fn new(step: u32, limits: (u64, u64, u64)) -> Self {
+        Self { next: 1, step, most: STREAMS, limits, ..Self::default() }
+    }
+
+    fn open(&mut self, flow: Token, role: Role) -> u32 {
+        let stream = self.next;
+        self.next += self.step;
+        self.requests += 1;
+        self.list.push((stream, flow, role));
+        stream
+    }
+
+    fn at(&self, stream: u32) -> Option<usize> {
+        self.list.binary_search_by_key(&stream, |entry| entry.0).ok()
+    }
+
+    pub fn find(&self, stream: u32) -> Option<(Token, Role)> {
+        self.at(stream).map(|at| (self.list[at].1, self.list[at].2))
+    }
+
+    fn remove(&mut self, stream: u32) -> Option<(Token, Role)> {
+        self.at(stream).map(|at| self.list.remove(at)).map(|(_, flow, role)| (flow, role))
+    }
+}
+
+pub struct H2 {
+    pub frames: h2::Frames,
+    pub decoder: Decoder,
+    pub kept: Kept,
+    /// Fields that go on in the next frame.
+    pub fields: Option<(u8, Vec<u8>)>,
+    /// How much the server takes on the connection, and on a new stream.
+    pub window: i64,
+    pub initial: i64,
+    /// What has come in, but the server does not know yet.
+    pub arrived: u32,
+}
+
 impl H2 {
-    fn new(limits: (u64, u64, u64)) -> Self {
+    fn new() -> Self {
         Self {
             frames: h2::Frames::default(),
             decoder: Decoder::default(),
             kept: Kept::default(),
             fields: None,
-            streams: Vec::new(),
-            next: 1,
             window: h2::INITIAL_WINDOW.into(),
             initial: h2::INITIAL_WINDOW.into(),
-            most: STREAMS,
             arrived: 0,
-            requests: 0,
-            flows: 0,
-            limits,
-        }
-    }
-
-    pub fn may_open(&self) -> bool {
-        self.streams.len() < self.most
-    }
-
-    pub fn open(&mut self, flow: Token, role: Role) -> u32 {
-        let stream = self.next;
-        self.next += 2;
-        self.requests += 1;
-        self.streams.push((stream, flow, role));
-        stream
-    }
-
-    fn at(&self, stream: u32) -> Option<usize> {
-        self.streams.binary_search_by_key(&stream, |entry| entry.0).ok()
-    }
-
-    /// Whose stream this is, and what for.
-    pub fn find(&self, stream: u32) -> Option<(Token, Role)> {
-        self.at(stream).map(|at| (self.streams[at].1, self.streams[at].2))
-    }
-
-    pub fn remove(&mut self, stream: u32) -> Option<(Token, Role)> {
-        self.at(stream).map(|at| self.streams.remove(at)).map(|(_, flow, role)| (flow, role))
-    }
-
-    /// Ends a stream before its time if it belongs to `flow`.
-    pub fn cancel(&mut self, stream: u32, flow: Token, control: &mut Vec<u8>) {
-        if stream != 0 && self.find(stream).is_some_and(|found| found.0 == flow) {
-            self.remove(stream);
-            h2::reset(control, stream);
         }
     }
 }
 
 pub enum Kind {
     H2(Box<H2>),
+    /// This one has a socket of its own.
+    H3(Box<H3>),
     /// These belong to one flow.
     Ws(ws::Frames),
     Raw,
@@ -174,16 +185,19 @@ pub struct Conn {
     /// has answered first.
     addresses: VecDeque<IpAddr>,
     questions: u8,
+    /// Nobody has answered one of them.
+    unknown: bool,
     address: Option<IpAddr>,
     /// When it is time for the next address, for other first words, for another connection instead of this
     /// one, or for a sign of life.
-    then: u64,
+    pub then: u64,
     /// Our first words are as short as possible.
     small: bool,
     /// None if there is no TLS.
     pub keys: Option<Box<Keys>>,
     pub vision: Option<Box<Vision>>,
     pub kind: Kind,
+    pub streams: Streams,
     /// The only flow of a connection without streams.
     pub flow: Token,
     /// What the server says to the request for another protocol, as long as that is not complete, and
@@ -214,7 +228,7 @@ pub struct Conn {
     /// The server has said that this was all.
     pub ended: bool,
     /// Its flows must not go elsewhere.
-    is_final: bool,
+    pub is_final: bool,
     pub broken: Option<anyhow::Error>,
     /// When the server has sent something, also counting the time that the phone has slept.
     pub heard: u64,
@@ -229,7 +243,7 @@ pub struct Conn {
 }
 
 impl Conn {
-    fn new(token: Token, server: Rc<Server>, kind: Kind, flow: Token, now: u64) -> Self {
+    fn new(token: Token, server: Rc<Server>, kind: Kind, streams: Streams, flow: Token, now: u64) -> Self {
         let vision = server.vision.map(|_| Box::new(Vision::new(server.id)));
         Self {
             token,
@@ -238,12 +252,14 @@ impl Conn {
             phase: Phase::Naming,
             addresses: VecDeque::new(),
             questions: 0,
+            unknown: false,
             address: None,
             then: 0,
             small: false,
             keys: None,
             vision,
             kind,
+            streams,
             flow,
             answer: None,
             awaits: false,
@@ -281,13 +297,83 @@ impl Conn {
     pub fn h2(&mut self) -> &mut H2 {
         match &mut self.kind {
             Kind::H2(h2) => h2,
-            _ => unreachable!("this connection has no streams"),
+            _ => unreachable!("this connection does not speak HTTP/2"),
         }
+    }
+
+    pub fn h3(&mut self) -> &mut H3 {
+        match &mut self.kind {
+            Kind::H3(h3) => h3,
+            _ => unreachable!("this connection does not speak HTTP/3"),
+        }
+    }
+
+    /// Whether it may have several requests at once.
+    fn is_shared(&self) -> bool {
+        matches!(self.kind, Kind::H2(_) | Kind::H3(_))
+    }
+
+    /// Whether the server takes one more request now.
+    pub fn may_open(&mut self) -> bool {
+        match &mut self.kind {
+            Kind::H3(h3) => h3.may_open(),
+            _ => self.streams.list.len() < self.streams.most,
+        }
+    }
+
+    /// Returns the number of a new request, which is still to be sent.
+    pub fn open(&mut self, flow: &Flow, role: Role) -> u32 {
+        let stream = self.streams.open(flow.token, role);
+        if let Kind::H3(h3) = &mut self.kind {
+            h3.open(stream, flow.is_urgent());
+        }
+        stream
+    }
+
+    /// The server has said everything about a request.
+    pub fn remove(&mut self, stream: u32) -> Option<(Token, Role)> {
+        if let Kind::H3(h3) = &mut self.kind {
+            h3.remove(stream);
+        }
+        self.streams.remove(stream)
+    }
+
+    /// Sends nothing more with a request.
+    pub fn reset(&mut self, stream: u32) {
+        match &mut self.kind {
+            Kind::H2(_) => h2::reset(&mut self.control, stream),
+            Kind::H3(h3) => h3.reset(stream, CANCELLED),
+            _ => {}
+        }
+    }
+
+    /// Ends a request before its time if it belongs to `flow`.
+    pub fn cancel(&mut self, stream: u32, flow: Token) {
+        if self.streams.find(stream).is_none_or(|found| found.0 != flow) {
+            return;
+        }
+        self.streams.remove(stream);
+        match &mut self.kind {
+            Kind::H2(_) => h2::reset(&mut self.control, stream),
+            Kind::H3(h3) => h3.cancel(stream),
+            _ => {}
+        }
+    }
+
+    /// Whether there is something for the server that goes out at the end of the turn.
+    fn has_news(&self) -> bool {
+        let quic = if let Kind::H3(h3) = &self.kind { h3.quic.as_ref() } else { None };
+        !self.control.is_empty() || quic.is_some_and(|quic| quic.changed)
     }
 
     /// Whether data can be sent.
     pub fn is_open(&self) -> bool {
         matches!(self.phase, Phase::Open) && !self.awaits
+    }
+
+    /// Whether the server has let us in, as far as anyone has asked for that.
+    fn has_begun(&self) -> bool {
+        matches!(self.phase, Phase::Ready | Phase::Open) && self.answer.is_none()
     }
 
     /// Whether what comes is not encrypted, or not any more.
@@ -303,33 +389,55 @@ impl Conn {
     pub fn wait(&mut self, flow: &mut Flow) {
         if !flow.waiting {
             flow.waiting = true;
-            let is_urgent = !matches!(flow.near, Near::App(_));
-            self.waiting[usize::from(!is_urgent)].push_back(flow.token);
+            self.waiting[usize::from(!flow.is_urgent())].push_back(flow.token);
         }
     }
 
     /// Lets epoll tell again what is there.
-    pub fn watch_again(&self, epoll: &Epoll) -> Result<()> {
-        let tries = if let Phase::Connecting(tries) = &self.phase { &tries[..] } else { &[] };
-        for socket in tries.iter().map(|(socket, ..)| socket).chain(&self.socket) {
-            epoll.change(socket, sys::IN | sys::OUT, self.token.pack(CONN))?;
+    pub fn watch_again(&mut self, epoll: &Epoll) -> Result<()> {
+        let data = self.token.pack(CONN);
+        for one in if let Phase::Connecting(tries) = &mut self.phase { &mut tries[..] } else { &mut [] } {
+            match one {
+                Try::Tcp(socket, ..) => epoll.change(socket, sys::IN | sys::OUT, data)?,
+                Try::Quic(quic) => quic.watch(epoll, data, true)?,
+            }
+        }
+        if let Some(socket) = &self.socket {
+            epoll.change(socket, sys::IN | sys::OUT, data)?;
+        }
+        if let Kind::H3(h3) = &mut self.kind
+            && let Some(quic) = &mut h3.quic
+        {
+            quic.watch(epoll, data, true)?;
         }
         Ok(())
     }
 
-    /// A flow needs nothing more from this connection.
-    pub fn forget(&mut self, flow: &Flow) {
+    /// Finds out why epoll tells us about an error.
+    fn look_for_error(&mut self) -> Result<()> {
+        if let Kind::H3(h3) = &mut self.kind {
+            return h3.quic()?.check();
+        }
+        self.socket()?.take_error()?.map_or(Ok(()), |error| Err(error.into()))
+    }
+
+    /// A flow needs nothing more from this connection. If it `moves`, nothing of it may be left.
+    pub fn forget(&mut self, flow: &Flow, moves: bool) {
         for list in self.waiting.iter_mut().filter(|_| flow.waiting) {
             list.retain(|token| *token != flow.token);
         }
-        match &mut self.kind {
-            Kind::H2(h2) => {
-                for stream in [flow.stream, flow.upload] {
-                    h2.cancel(stream, flow.token, &mut self.control);
+        if self.is_shared() {
+            self.cancel(flow.stream, flow.token);
+            self.cancel(flow.upload, flow.token);
+            // Over HTTP/2 all parts of an upload are on their way already.
+            let is_useful = moves || matches!(self.kind, Kind::H3(_));
+            for (conn, stream) in flow.posts.iter().flatten().filter(|_| is_useful) {
+                if *conn == self.token {
+                    self.cancel(*stream, flow.token);
                 }
             }
-            _ if self.flow == flow.token => drop(self.broken.get_or_insert_with(|| anyhow!("its flow has ended"))),
-            _ => {}
+        } else if self.flow == flow.token {
+            self.broken.get_or_insert_with(|| anyhow!("its flow has ended"));
         }
     }
 
@@ -376,20 +484,26 @@ impl Conn {
 
     /// Tells the server that the app has taken something, or stops reading if it does not.
     pub fn credit(&mut self, flow: &mut Flow) {
-        if let Kind::H2(_) = &self.kind {
-            if flow.taken >= h2::STREAM_WINDOW / 2 && !flow.downloaded {
-                h2::allow(&mut self.control, flow.stream, mem::take(&mut flow.taken));
+        match &mut self.kind {
+            Kind::H2(_) => {
+                if flow.taken >= h2::STREAM_WINDOW / 2 && !flow.downloaded {
+                    h2::allow(&mut self.control, flow.stream, mem::take(&mut flow.taken));
+                }
             }
-        } else {
-            flow.taken = 0;
-            self.stopped = !flow.pending.is_empty();
+            Kind::H3(h3) => {
+                flow.taken = 0;
+                h3.hold(flow.stream, !flow.pending.is_empty());
+            }
+            _ => {
+                flow.taken = 0;
+                self.stopped = !flow.pending.is_empty();
+            }
         }
     }
 
     /// Each stream counts, and each flow that waits for one.
     fn users(&self) -> usize {
-        let streams = if let Kind::H2(h2) = &self.kind { h2.streams.len() } else { 0 };
-        streams + self.waiting.iter().map(VecDeque::len).sum::<usize>()
+        self.streams.list.len() + self.waiting.iter().map(VecDeque::len).sum::<usize>()
     }
 
     /// How busy it is, also with what was moved during the last seconds.
@@ -425,6 +539,12 @@ impl Conn {
         }
     }
 
+    /// Whether the server does not confirm what it gets. Over QUIC it does so at once.
+    pub fn is_strange(&self, now: Instant) -> bool {
+        let Kind::H3(h3) = &self.kind else { return false };
+        h3.quic.as_ref().and_then(|quic| quic.doubt()).is_some_and(|at| now >= at)
+    }
+
     /// The reason for its end when its time is over.
     fn why_so_slow(&self) -> anyhow::Error {
         match self.phase {
@@ -440,6 +560,12 @@ impl Conn {
 
     /// Tells the server that this is the end, if it can still understand that.
     fn say_goodbye(&mut self) {
+        if let Kind::H3(h3) = &mut self.kind {
+            if let Some(quic) = &mut h3.quic {
+                quic.say_goodbye(Instant::now());
+            }
+            return;
+        }
         let is_bare = self.vision.as_ref().is_some_and(|vision| vision.is_bare_up);
         if !matches!(self.phase, Phase::Ready | Phase::Open) || !self.out.is_empty() || !self.writable || is_bare {
             return;
@@ -479,19 +605,20 @@ impl Core {
         if let Some(error) = conn.broken.take() {
             return self.lose(*conn, &error);
         }
-        let is_idle = matches!(conn.kind, Kind::H2(_)) && conn.users() == 0;
+        let is_idle = conn.is_shared() && conn.users() == 0;
         if is_idle && conn.is_open() {
             if conn.leaving {
                 return self.lose(*conn, &anyhow!("it was used enough"));
             }
             if conn.timer.deadline == 0 {
-                conn.timer.deadline = self.now + UNUSED;
+                let is_quic = matches!(conn.kind, Kind::H3(_));
+                conn.timer.deadline = self.now + if is_quic { UNUSED_QUIC } else { UNUSED };
                 self.arm(&mut conn.timer, CONN, token);
             }
         } else if conn.is_open() && !conn.checking {
             conn.timer.deadline = 0;
         }
-        if !conn.control.is_empty() && !conn.dirty {
+        if conn.has_news() && !conn.dirty {
             conn.dirty = true;
             self.dirty.push(token);
         }
@@ -588,10 +715,9 @@ impl Core {
         pool.retain(|token| {
             // Someone may work with it right now.
             let Some(conn) = self.conns.get(*token) else { return self.conns.is_known(*token) };
-            let age = now - conn.since;
-            let h2 = conn.h2();
-            let (requests, flows, time) = h2.limits;
-            if h2.requests >= requests || h2.flows >= flows || age >= time || h2.next >= 1 << 30 {
+            let (age, streams) = (now - conn.since, &conn.streams);
+            let (requests, flows, time) = streams.limits;
+            if streams.requests >= requests || streams.flows >= flows || age >= time || streams.next >= 1 << 30 {
                 conn.leaving = true;
                 // If nobody uses it any more, it ends now.
                 self.again.push((CONN, *token));
@@ -604,7 +730,7 @@ impl Core {
             for &token in pool.iter() {
                 let Some(conn) = self.conns.get(token) else { continue };
                 let (rank, users) = ((conn.distance(time), conn.load(now)), conn.users());
-                if users < conn.h2().most.saturating_sub(SPARE).min(http.streams)
+                if users < conn.streams.most.saturating_sub(SPARE).min(http.streams)
                     && best.is_none_or(|(least, _)| rank < least)
                 {
                     best = Some((rank, token));
@@ -626,7 +752,7 @@ impl Core {
             }
             if let Some((_, token)) = best {
                 self.on(token, |core, conn| {
-                    conn.h2().flows += 1;
+                    conn.streams.flows += 1;
                     core.check(conn);
                     Ok(())
                 });
@@ -639,22 +765,41 @@ impl Core {
     /// Asks the server for a sign of life if it was quiet for long.
     pub fn check(&mut self, conn: &mut Conn) {
         let silence = (self.now + self.asleep).saturating_sub(conn.heard);
-        if conn.checking || !matches!(conn.phase, Phase::Open) || silence < SILENCE {
+        // With QUIC nobody else tells us when a server does not know the connection any more.
+        let is_strange = conn.is_strange(Instant::now());
+        let is_fine = if is_strange { conn.held } else { conn.checking || silence < SILENCE };
+        if is_fine || !matches!(conn.phase, Phase::Open) {
             return;
         }
-        (conn.checking, conn.asked) = (true, self.now);
-        let mut patience = SIGN_OF_LIFE;
-        if silence > LONG_SILENCE {
+        if is_strange {
+            note!(Debug, "{} says nothing any more. If it answers to somebody else, this is over", conn.server.tag);
+        }
+        let mut patience = if is_strange { SLOWEST_SIGN } else { SIGN_OF_LIFE };
+        if is_strange || silence > LONG_SILENCE {
             conn.held = true;
-            conn.then = self.now + if silence > TOO_LONG { 1 } else { HURRY };
+            conn.then = self.now + if is_strange || silence > TOO_LONG { 1 } else { HURRY };
             conn.timer.wake = conn.then;
-            if conn.h2().streams.is_empty() {
+            if conn.streams.list.is_empty() {
                 patience = QUICK_SIGN;
             }
         }
-        conn.timer.deadline = self.now + patience;
+        if !mem::replace(&mut conn.checking, true) {
+            conn.asked = self.now;
+            conn.timer.deadline = self.now + patience;
+        }
         self.arm(&mut conn.timer, CONN, conn.token);
-        h2::put(&mut conn.control, h2::PING, 0, 0, &[0; 8]);
+        match &mut conn.kind {
+            Kind::H3(h3) => drop(h3.quic().map(Quic::ping)),
+            _ => h2::put(&mut conn.control, h2::PING, 0, 0, &[0; 8]),
+        }
+    }
+
+    /// The server does not confirm what it gets.
+    pub fn suspect(&mut self, conn: &mut Conn) -> Result<()> {
+        // If nobody uses the connection, nobody misses it.
+        ensure!(conn.users() > 0, "the server does not answer any more");
+        self.check(conn);
+        Ok(())
     }
 
     /// The server has sent something.
@@ -674,7 +819,7 @@ impl Core {
     fn take_over(&mut self, conn: &mut Conn) {
         let others = conn.server.pool.borrow().clone();
         let time = self.now + self.asleep;
-        for token in others {
+        for &token in &others {
             let Some(other) = self.conns.get(token).filter(|other| other.distance(time) >= 2) else { continue };
             for (own, others) in conn.waiting.iter_mut().zip(&mut other.waiting) {
                 others.retain(|token| {
@@ -687,24 +832,86 @@ impl Core {
                 });
             }
         }
+        for token in others {
+            if self.conns.get(token).is_some_and(|other| other.held && matches!(other.kind, Kind::H3(_))) {
+                self.on(token, |core, other| {
+                    // Now it can be compared with this one.
+                    other.then = core.now + 1;
+                    other.timer.wake = other.then;
+                    core.arm(&mut other.timer, CONN, token);
+                    Ok(())
+                });
+            }
+        }
+    }
+
+    /// Finds out whether the server is there, but does not know this connection over QUIC any more.
+    fn compare(&mut self, conn: &mut Conn, others: &[Token]) -> Result<()> {
+        let (now, asked) = (Instant::now(), conn.asked + self.asleep);
+        let (mut is_there, mut time) = (false, LOOK_AGAIN);
+        for token in others {
+            self.on(*token, |_, other| {
+                if other.is_open() && !other.held {
+                    let quic = other.h3().quic()?;
+                    let answer = quic.answer().max(HURRY);
+                    if other.heard > asked {
+                        is_there = true;
+                    } else {
+                        other.h3().quic()?.ping();
+                        time = time.min(answer);
+                    }
+                }
+                Ok(())
+            });
+        }
+        // This may go on for a while, in which another one may fail.
+        conn.then = self.now + time;
+        if is_there {
+            self.give_away(conn);
+            let quic = conn.h3().quic()?;
+            let patience = quic.patience(now);
+            quic.ping();
+            conn.timer.deadline = conn.timer.deadline.min(self.now + patience);
+        }
+        conn.timer.wake = conn.then;
+        self.arm(&mut conn.timer, CONN, conn.token);
+        Ok(())
+    }
+
+    /// Has flows say their first words to somebody else, as the server does not answer here.
+    fn give_away(&mut self, conn: &mut Conn) {
+        let mut tokens: Vec<_> = conn.streams.list.iter().map(|(_, token, _)| *token).collect();
+        while let Some(token) = tokens.pop() {
+            tokens.retain(|one| *one != token);
+            let Some(flow) = self.flows.take(token) else { continue };
+            if !flow.may_move(conn) {
+                self.flows.put(token, flow);
+                continue;
+            }
+            conn.forget(&flow, true);
+            self.go_elsewhere(flow, conn, &anyhow!("the server does not answer"));
+        }
     }
 
     // How connections begin
 
     fn start(&mut self, server: &Rc<Server>, flow: Token) -> Result<Token> {
-        let kind = match &server.transport {
+        let (kind, streams) = match &server.transport {
             Transport::Http(http) => {
                 let mut between =
                     |(from, to): (u64, u64)| if to == u64::MAX { to } else { from + self.dice() % (to - from + 1) };
-                Kind::H2(Box::new(H2::new((between(http.requests), between(http.flows), between(http.age)))))
+                let limits = (between(http.requests), between(http.flows), between(http.age));
+                match &http.carrier {
+                    Some(carrier) => (Kind::H3(Box::new(H3::new(carrier.beat))), Streams::new(1, limits)),
+                    None => (Kind::H2(Box::new(H2::new())), Streams::new(2, limits)),
+                }
             }
-            Transport::WebSocket(_) => Kind::Ws(ws::Frames::default()),
-            Transport::Raw | Transport::Upgrade(_) => Kind::Raw,
+            Transport::WebSocket(_) => (Kind::Ws(ws::Frames::default()), Streams::default()),
+            Transport::Raw | Transport::Upgrade(_) => (Kind::Raw, Streams::default()),
         };
-        let is_spare = flow == Token::default() && !matches!(kind, Kind::H2(_));
         let token = self.conns.reserve();
-        let mut conn = Conn::new(token, server.clone(), kind, flow, self.now);
-        if is_spare {
+        let mut conn = Conn::new(token, server.clone(), kind, streams, flow, self.now);
+        if flow == Token::default() && !conn.is_shared() {
             conn.timer.deadline = self.now + ADVANCE;
         }
         match &server.host {
@@ -713,7 +920,10 @@ impl Core {
                 for (kind, wanted) in [(dns::A, server.v4), (dns::AAAA, server.v6)] {
                     if wanted {
                         match self.look_up(name, kind, Waiter::Conn(token)) {
-                            Some((_, addresses, _)) => conn.add_addresses(&addresses),
+                            Some((code, addresses, _)) => {
+                                conn.unknown |= code == dns::FAILED;
+                                conn.add_addresses(&addresses);
+                            }
                             None => conn.questions += 1,
                         }
                     }
@@ -730,9 +940,10 @@ impl Core {
     }
 
     /// There are addresses of a server, or none.
-    pub fn conn_named(&mut self, token: Token, addresses: &[IpAddr]) {
+    pub fn conn_named(&mut self, token: Token, (code, addresses, _): &Known) {
         self.on(token, |core, conn| {
             conn.questions = conn.questions.saturating_sub(1);
+            conn.unknown |= *code == dns::FAILED;
             conn.add_addresses(addresses);
             if matches!(conn.phase, Phase::Naming | Phase::Connecting(_)) { core.next_try(conn) } else { Ok(()) }
         });
@@ -751,11 +962,7 @@ impl Core {
             let Some(ip) = conn.addresses.pop_front() else { break };
             let address = SocketAddr::new(ip, conn.server.port);
             let is_only = tries.is_empty() && conn.addresses.is_empty() && conn.questions == 0;
-            let made = core::connect_fast(address, &conn.server.options, is_only);
-            match made.and_then(|(socket, is_there)| {
-                self.epoll.add(&socket, sys::IN | sys::OUT, conn.token.pack(CONN))?;
-                Ok((socket, address, is_there))
-            }) {
+            match self.try_address(&conn.server, address, conn.token, is_only) {
                 Ok(new) => {
                     tries.push(new);
                     conn.then = self.now + conn.server.delay;
@@ -765,13 +972,59 @@ impl Core {
         }
         let is_trying = matches!(&conn.phase, Phase::Connecting(tries) if !tries.is_empty());
         if !is_trying && conn.questions == 0 {
-            return Err(problem.unwrap_or_else(|| anyhow!("the server has no address")));
+            let has_failed = if conn.unknown { "no DNS server knows the server" } else { "the server has no address" };
+            return Err(problem.unwrap_or_else(|| anyhow!(has_failed)));
         }
-        if is_trying && !conn.addresses.is_empty() {
-            conn.timer.wake = conn.then;
+        let mut next = if is_trying && !conn.addresses.is_empty() { conn.then } else { 0 };
+        if let Phase::Connecting(tries) = &mut conn.phase {
+            for one in tries {
+                if let Try::Quic(quic) = one
+                    && let Some(at) = quic.deadline()
+                {
+                    let at = self.time_of(at);
+                    next = if next == 0 { at } else { next.min(at) };
+                }
+            }
+        }
+        if next != 0 {
+            conn.timer.wake = next;
             self.arm(&mut conn.timer, CONN, conn.token);
         }
         Ok(())
+    }
+
+    fn try_address(&mut self, server: &Server, address: SocketAddr, token: Token, is_only: bool) -> Result<Try> {
+        let data = token.pack(CONN);
+        if let Some(carrier) = server.transport.http().and_then(|http| http.carrier.as_ref()) {
+            let config = server.tls.as_ref().context("there is no HTTP/3 without TLS")?;
+            let mut quic = Quic::open(address, &server.options, config, carrier, Instant::now())?;
+            quic.watch(&self.epoll, data, false)?;
+            return Ok(Try::Quic(Box::new(quic)));
+        }
+        let (socket, is_there) = core::connect_fast(address, &server.options, is_only)?;
+        self.epoll.add(&socket, sys::IN | sys::OUT, data)?;
+        Ok(Try::Tcp(socket, address, is_there))
+    }
+
+    /// Goes on with the handshake of QUIC. Returns whether it is done.
+    fn meet(&mut self, quic: &mut Quic, token: Token) -> Result<bool> {
+        let now = Instant::now();
+        if self.hear_quic(quic, now)?.is_more {
+            self.again.push((CONN, token));
+        }
+        quic.tick(now);
+        while let Some(event) = quic.next() {
+            match event {
+                Event::Connected => return Ok(true),
+                Event::ConnectionLost { reason } => return Err(quic.explain(reason)),
+                _ => {}
+            }
+        }
+        if quic.flush(now, &mut self.front)? {
+            self.again.push((CONN, token));
+        }
+        quic.watch(&self.epoll, token.pack(CONN), false)?;
+        Ok(false)
     }
 
     /// Looks whether the server has answered at one of its addresses.
@@ -780,21 +1033,40 @@ impl Core {
         let mut problem = None;
         let mut at = 0;
         while at < tries.len() {
-            let (socket, address, is_there) = &tries[at];
-            if let Some(error) = socket.take_error()? {
-                problem = Some(anyhow!(error).context(format!("connecting to {address}")));
-                tries.remove(at);
-                conn.then = self.now;
-            } else if *is_there || socket.peer_addr().is_ok() {
-                let (socket, address, _) = tries.swap_remove(at);
-                note!(Debug, "connected to {address} for {} after {} ms", conn.server.tag, self.now - conn.since);
-                sys::limit_unsent(&socket, UNSENT);
-                (conn.socket, conn.address) = (Some(socket), Some(address.ip()));
-                (conn.readable, conn.writable) = (true, true);
-                (conn.then, conn.timer.wake) = (0, 0);
-                return self.connected(conn);
-            } else {
-                at += 1;
+            let (address, is_there) = match &mut tries[at] {
+                Try::Tcp(socket, address, is_there) => match socket.take_error()? {
+                    Some(error) => (*address, Err(error.into())),
+                    None => (*address, Ok(*is_there || socket.peer_addr().is_ok())),
+                },
+                Try::Quic(quic) => (quic.address, self.meet(quic, conn.token)),
+            };
+            match is_there {
+                Ok(false) => at += 1,
+                Ok(true) => {
+                    note!(Debug, "connected to {address} for {} after {} ms", conn.server.tag, self.now - conn.since);
+                    let won = tries.swap_remove(at);
+                    conn.address = Some(address.ip());
+                    (conn.readable, conn.writable) = (true, true);
+                    (conn.then, conn.timer.wake) = (0, 0);
+                    match won {
+                        Try::Tcp(socket, ..) => {
+                            sys::limit_unsent(&socket, UNSENT);
+                            conn.socket = Some(socket);
+                            return self.connected(conn);
+                        }
+                        Try::Quic(quic) => {
+                            conn.h3().begin(quic)?;
+                            return self.secured(conn);
+                        }
+                    }
+                }
+                Err(error) => {
+                    // The words of the server speak for themselves.
+                    let is_ours = error.is::<std::io::Error>();
+                    problem = Some(if is_ours { error.context(format!("connecting to {address}")) } else { error });
+                    tries.remove(at);
+                    conn.then = self.now;
+                }
             }
         }
         let is_over = tries.is_empty();
@@ -852,9 +1124,11 @@ impl Core {
     fn secured(&mut self, conn: &mut Conn) -> Result<()> {
         (conn.phase, conn.then, conn.timer.wake) = (Phase::Ready, 0, 0);
         conn.heard = self.now + self.asleep;
-        if let Kind::H2(_) = &conn.kind {
+        if conn.is_shared() {
             conn.phase = Phase::Open;
-            h2::preface(&mut conn.control);
+            if let Kind::H2(_) = &conn.kind {
+                h2::preface(&mut conn.control);
+            }
             self.take_over(conn);
             self.resume(conn);
             self.flush_control(conn)
@@ -914,14 +1188,15 @@ impl Core {
         if matches!(conn.phase, Phase::Naming | Phase::Connecting(_)) {
             return Ok(());
         }
-        if mem::take(&mut conn.failed)
-            && let Some(error) = conn.socket()?.take_error()?
-        {
-            return Err(error.into());
+        if mem::take(&mut conn.failed) {
+            conn.look_for_error()?;
         }
         if conn.then != 0 && self.now >= conn.then {
             conn.then = 0;
             self.is_time(conn)?;
+        }
+        if let Kind::H3(_) = &conn.kind {
+            return self.advance_quic(conn);
         }
         if matches!(conn.phase, Phase::Ready) && conn.flow != Token::default() {
             self.begin(conn)?;
@@ -972,6 +1247,9 @@ impl Core {
             Phase::Open if conn.held => {
                 let server = conn.server.clone();
                 let others = server.pool.borrow().clone();
+                if matches!(conn.kind, Kind::H3(_)) {
+                    self.compare(conn, &others)?;
+                }
                 if others.iter().all(|token| self.conns.get(*token).is_none_or(|other| other.held)) {
                     if let Ok(token) = self.start(&server, Token::default()) {
                         server.pool.borrow_mut().push(token);
@@ -1023,10 +1301,14 @@ impl Core {
     /// The connection is gone. Its flows go elsewhere if nothing is lost with it.
     fn lose(&mut self, mut conn: Conn, why: &anyhow::Error) {
         let time = (self.now - conn.since) as f32 / 1000.0;
-        if matches!(conn.phase, Phase::Ready | Phase::Open) {
+        if conn.has_begun() {
             note!(Debug, "a connection to {} ends after {time:.1} s: {why:#}", conn.server.tag);
         } else {
             note!(Warning, "no connection to {} after {time:.1} s: {why:#}", conn.server.tag);
+            // Then it makes no sense to open more of them in advance.
+            conn.server.last.set(0);
+        }
+        if !matches!(conn.phase, Phase::Ready | Phase::Open) {
             if conn.small {
                 conn.server.small.set(0);
             }
@@ -1037,18 +1319,29 @@ impl Core {
         conn.say_goodbye();
         self.conns.release(conn.token);
         conn.server.pool.borrow_mut().retain(|token| *token != conn.token);
+        if conn.users() > 0 && conn.has_begun() {
+            // Nobody else may have noticed yet that the server is not there, or does not know us any more.
+            for token in conn.server.pool.borrow().clone() {
+                self.on(token, |_, other| {
+                    if let (Kind::H3(h3), Phase::Open) = (&mut other.kind, &other.phase) {
+                        h3.quic()?.ping();
+                    }
+                    Ok(())
+                });
+            }
+        }
         // What was sent there is lost.
         let waiting = mem::take(&mut conn.waiting);
-        let streams = if let Kind::H2(h2) = &mut conn.kind {
-            mem::take(&mut h2.streams)
-        } else {
-            vec![(0, conn.flow, Role::Both)]
-        };
+        let streams =
+            if conn.is_shared() { mem::take(&mut conn.streams.list) } else { vec![(0, conn.flow, Role::Both)] };
         let mut seen = Vec::new();
         for (_, token, _) in streams {
             // A flow may have several streams, but ends or moves only once.
-            let Some(mut flow) = self.flows.take(token).filter(|_| !seen.contains(&token)) else { continue };
+            if seen.contains(&token) {
+                continue;
+            }
             seen.push(token);
+            let Some(mut flow) = self.flows.take(token) else { continue };
             if conn.ended && matches!(flow.answer, Answer::Left(0)) && matches!(conn.kind, Kind::Raw | Kind::Ws(_)) {
                 // A server has no other way to say that this is the end.
                 (flow.conn, flow.lane) = (Token::default(), Token::default());
@@ -1079,12 +1372,12 @@ impl Core {
     /// The connection of a flow is gone. If nobody can have noticed anything of it, it starts again.
     pub fn go_elsewhere(&mut self, mut flow: Box<Flow>, conn: &Conn, why: &anyhow::Error) {
         let token = flow.token;
-        // The server may have closed the connection because of what was sent.
-        let may_move = |sent: &Vec<u8>| flow.moves < MOVES && (sent.is_empty() || flow.moves == 0 && !conn.ended);
-        let is_over = conn.is_final || flow.uploaded || flow.downloaded || !flow.sent.as_ref().is_some_and(may_move);
-        if !is_over && let Some(sent) = flow.sent.take() {
+        if flow.may_move(conn)
+            && let Some(sent) = flow.sent.take()
+        {
+            self.withdraw(&flow, conn.token, true);
             let result = self.start_again(&mut flow, sent).and_then(|()| {
-                if matches!(conn.phase, Phase::Ready | Phase::Open) {
+                if conn.has_begun() {
                     flow.moves += 1;
                     self.find_lane(&mut flow)
                 } else {
@@ -1115,7 +1408,7 @@ impl Core {
 }
 
 /// Writes bytes as letters: the usual ones, or those for addresses, which have nothing at the end.
-fn base64(data: &[u8], is_plain: bool) -> String {
+pub fn base64(data: &[u8], is_plain: bool) -> String {
     const LETTERS: &[u8; 62] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let last = if is_plain { ['-', '_'] } else { ['+', '/'] };
     let mut out = String::with_capacity(data.len() / 3 * 4 + 4);
@@ -1148,15 +1441,16 @@ mod tests {
 
     #[test]
     fn streams_have_owners() {
-        let mut h2 = H2::new((9, 9, 9));
         let (one, other) = (Token::fixed(1), Token::fixed(2));
-        assert_eq!((h2.open(one, Role::Answer), h2.open(other, Role::Both), h2.open(one, Role::Upload)), (1, 3, 5));
-        let mut control = Vec::new();
-        // The same number on another connection means something else.
-        h2.cancel(3, one, &mut control);
-        h2.cancel(0, one, &mut control);
-        assert!(control.is_empty());
-        h2.cancel(3, other, &mut control);
-        assert_eq!((control.len(), h2.find(3), h2.find(5)), (13, None, Some((one, Role::Upload))));
+        for step in [1, 2] {
+            let mut streams = Streams::new(step, (9, 9, 9));
+            let numbers = [(one, Role::Answer), (other, Role::Both), (one, Role::Upload)]
+                .map(|(flow, role)| streams.open(flow, role));
+            assert_eq!(numbers, [1, 1 + step, 1 + 2 * step]);
+            assert_eq!(streams.find(1 + step), Some((other, Role::Both)));
+            assert_eq!(streams.remove(1 + step), Some((other, Role::Both)));
+            assert_eq!((streams.find(1 + step), streams.remove(1 + step), streams.find(0)), (None, None, None));
+            assert_eq!(streams.find(1 + 2 * step), Some((one, Role::Upload)));
+        }
     }
 }

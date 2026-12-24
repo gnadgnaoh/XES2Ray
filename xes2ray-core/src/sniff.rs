@@ -101,10 +101,15 @@ impl<'a> Reader<'a> {
     }
 
     /// A number as QUIC writes it.
-    pub fn variable(&mut self) -> Option<usize> {
-        let first = *self.0.first()?;
-        let size = 1 << (first >> 6);
-        self.number(size).map(|number| number & ((1u64 << (8 * size - 2)) - 1) as usize)
+    pub fn variable(&mut self) -> Option<u64> {
+        let size = 1 << (*self.0.first()? >> 6);
+        let number = self.take(size)?.iter().fold(0, |sum, byte| sum << 8 | u64::from(*byte));
+        Some(number & ((1 << (8 * size - 2)) - 1))
+    }
+
+    /// The same, for the length of something.
+    pub fn length(&mut self) -> Option<usize> {
+        usize::try_from(self.variable()?).ok()
     }
 }
 
@@ -146,14 +151,13 @@ struct Version {
     initial: u8,
 }
 
+/// Where the first keys of version 1 come from.
+pub const SALT: [u8; 20] = *b"\x38\x76\x2c\xf7\xf5\x59\x34\xb3\x4d\x17\x9a\xe6\xa4\xc8\x0c\xad\xcc\xbb\x7f\x0a";
+
 impl Version {
     fn find(version: usize) -> Option<Self> {
         match version {
-            1 => Some(Self {
-                salt: *b"\x38\x76\x2c\xf7\xf5\x59\x34\xb3\x4d\x17\x9a\xe6\xa4\xc8\x0c\xad\xcc\xbb\x7f\x0a",
-                names: ["quic key", "quic iv", "quic hp"],
-                initial: 0,
-            }),
+            1 => Some(Self { salt: SALT, names: ["quic key", "quic iv", "quic hp"], initial: 0 }),
             0x6b33_43cf => Some(Self {
                 salt: *b"\x0d\xed\xe3\xde\xf7\x00\xa6\xdb\x81\x93\x81\xbe\x6e\x26\x9d\xcb\xf9\xbd\x2e\xd9",
                 names: ["quicv2 key", "quicv2 iv", "quicv2 hp"],
@@ -252,9 +256,9 @@ impl Quic {
         if first >> 4 & 3 != usize::from(initial) {
             return None;
         }
-        let token = all.variable()?;
+        let token = all.length()?;
         all.take(token)?;
-        let size = all.variable()?;
+        let size = all.length()?;
         let start = data.len() - all.0.len();
         all.take(size)?;
         let useful = self.open(&data[..start + size], start, server, salt, names).is_some();
@@ -292,17 +296,17 @@ impl Quic {
                 kind @ (2 | 3) => {
                     frames.variable()?;
                     frames.variable()?;
-                    let ranges = frames.variable()?;
+                    let ranges = frames.length()?;
                     frames.variable()?;
-                    for _ in 0..2 * ranges + if kind == 3 { 3 } else { 0 } {
+                    for _ in 0..ranges.checked_mul(2)? + if kind == 3 { 3 } else { 0 } {
                         frames.variable()?;
                     }
                 }
                 6 => {
-                    let start = frames.variable()?;
-                    let size = frames.variable()?;
+                    let start = frames.length()?;
+                    let size = frames.length()?;
                     let piece = frames.take(size)?;
-                    if start + size <= LONGEST_HELLO && self.pieces.len() < 64 {
+                    if start.saturating_add(size) <= LONGEST_HELLO && self.pieces.len() < 64 {
                         self.pieces.push((start, piece.to_vec()));
                     }
                 }
@@ -413,8 +417,8 @@ mod tests {
         let mut all = Reader(&packet[5..]);
         all.sized(1)?;
         all.sized(1)?;
-        assert_eq!(all.variable(), Some(0));
-        let size = all.variable()?;
+        assert_eq!(all.length(), Some(0));
+        let size = all.length()?;
         assert_eq!(size, all.0.len());
         let start = packet.len() - size;
         let protection = HeaderProtectionKey::new(&AES_128, &expand::<16>(&secret, names[2])?).ok()?;
