@@ -93,6 +93,18 @@ impl App {
         ask().unwrap_or_else(describe)
     }
 
+    /// Asks a host like a browser that wants to see the website `name`, which nobody else has heard of.
+    pub fn visits(self, name: &str, host: &str) -> String {
+        let ask = || -> io::Result<String> {
+            let mut socket = self.socket(SocketAddr::new(host.parse().unwrap(), 80), Type::STREAM)?;
+            let mut answer = [0; 8];
+            write!(socket, "GET / HTTP/1.1\r\nHost: {name}\r\n\r\n")?;
+            socket.read_exact(&mut answer)?;
+            Ok(String::from_utf8_lossy(&answer).trim().to_owned())
+        };
+        ask().unwrap_or_else(describe)
+    }
+
     /// Tries to reach a host for as long as Android would. Tells why that has ended.
     pub fn waits_for(self, host: &str, port: u16) -> String {
         let to = SocketAddr::new(host.parse().unwrap(), port);

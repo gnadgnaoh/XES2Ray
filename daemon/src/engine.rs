@@ -325,7 +325,7 @@ impl Engine {
         }
         let (resolvers, inlet) = match &mut self.way {
             Way::Root(root) => (vec![root.resolver()?], root.inlet(plan.mode, make)?),
-            Way::Vpn(vpn) => (self.network.resolvers(), vpn.inlet(make)?),
+            Way::Vpn(vpn) => (self.network.dns.clone(), vpn.inlet(make)?),
         };
         let directory = PathBuf::from(if self.turn { "run-1" } else { "run-0" });
         let core = Core::start(&self.cores, make, &plan.config, directory, inlet, resolvers)?;
@@ -519,7 +519,7 @@ impl Engine {
         // Connections may never leave the old network, and without root nobody can close them one by one.
         // When the core ends, apps notice at once.
         let moved = old.id.is_some_and(|id| self.network.id != Some(id));
-        let resolvers = self.network.resolvers();
+        let resolvers = self.network.dns.clone();
         let mut old = self.core.take_if(|core| moved || core.is_cut_off(&resolvers));
         if old.is_some() {
             info!("the core starts again for this network");

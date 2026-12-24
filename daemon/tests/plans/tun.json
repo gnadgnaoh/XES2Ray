@@ -1,7 +1,8 @@
 {
   "a": {
-    "id": "c714010d304ca8e3",
+    "id": "f46b1f4f4da55e36",
     "name": "a",
+    "core": "xes2ray",
     "config": {
       "log": {
         "access": "",
@@ -350,8 +351,9 @@
     "autostart": false
   },
   "b": {
-    "id": "2316627820dbf622",
+    "id": "ce775fc948f4dd02",
     "name": "b",
+    "core": "xes2ray",
     "config": {
       "log": {
         "access": "",
@@ -700,8 +702,9 @@
     "autostart": false
   },
   "named": {
-    "id": "22c323b9bfd93bcd",
+    "id": "78078c60b60b0f59",
     "name": "named",
+    "core": "xes2ray",
     "config": {
       "log": {
         "access": "",
@@ -833,7 +836,8 @@
               "http",
               "tls",
               "quic"
-            ]
+            ],
+            "routeOnly": true
           }
         },
         {
@@ -1056,8 +1060,9 @@
     "autostart": false
   },
   "careful": {
-    "id": "2a91eff04e07db1e",
+    "id": "1d259130ad3814b8",
     "name": "a",
+    "core": "xes2ray",
     "config": {
       "log": {
         "access": "",

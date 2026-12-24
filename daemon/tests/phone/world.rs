@@ -24,6 +24,8 @@ use crate::{A, B, DIRECT, EXPLICIT, HOST, HOST6, MOBILE, PACKAGES, PROTECTED, SH
 pub const SERVER: &str = "10.77.0.1";
 pub const SERVER_NAME: &str = "server.lab.internal";
 pub const ID: &str = "00000000-0000-4000-8000-000000000001";
+/// Where server a speaks HTTP/3, too. Apps cannot reach anybody there with QUIC.
+pub const QUIC_PORT: u16 = 443;
 
 /// A proxy server. Its connections to the internet come from addresses that end with `exit`.
 pub fn server_config(port: u16, exit: u16) -> Value {
@@ -47,6 +49,36 @@ pub fn server_config(port: u16, exit: u16) -> Value {
             { "port": DNS_OVER_TLS, "outboundTag": "provider" },
             { "ip": ["::/0"], "outboundTag": "v6" },
         ] },
+    })
+}
+
+/// Has the server also speak HTTP/3.
+fn speak_quic(config: &mut Value) {
+    let made = output(&format!("{} tls cert -domain=quic.lab -json", xray().display()));
+    let certificate: Value = serde_json::from_str(&made).unwrap();
+    let lines: Vec<_> = certificate["certificate"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    fs::write("/run/quic.pem", lines.join("\n") + "\n").unwrap();
+    let inbounds = config["inbounds"].as_array_mut().unwrap();
+    let mut quic = inbounds[0].clone();
+    quic["port"] = QUIC_PORT.into();
+    quic["streamSettings"] = json!({
+        "network": "xhttp",
+        "xhttpSettings": { "path": "/quic" },
+        "security": "tls",
+        "tlsSettings": { "alpn": ["h3"], "certificates": [certificate] },
+    });
+    inbounds.push(quic);
+}
+
+/// What a client needs to know for that.
+pub fn over_quic() -> Value {
+    let hashes = output(&format!("{} tls hash --cert /run/quic.pem", xray().display()));
+    let hash = hashes.split_whitespace().find(|word| word.len() == 64).unwrap();
+    json!({
+        "network": "xhttp",
+        "xhttpSettings": { "path": "/quic", "host": "quic.lab" },
+        "security": "tls",
+        "tlsSettings": { "serverName": "quic.lab", "alpn": ["h3"], "pinnedPeerCertSha256": hash },
     })
 }
 
@@ -205,7 +237,9 @@ impl Phone {
                     thread::spawn(|| netd::answer_for_provider(client));
                 }
             });
-            let servers = [server_config(8001, 101), server_config(8002, 102)].map(|config| {
+            let mut servers = [server_config(8001, 101), server_config(8002, 102)];
+            speak_quic(&mut servers[0]);
+            let servers = servers.map(|config| {
                 let mut command = Command::new(xray());
                 let mut xray = command.args(["run", "-c", "stdin:"]).stdin(Stdio::piped()).spawn().expect("Xray");
                 xray.stdin.take().unwrap().write_all(config.to_string().as_bytes()).unwrap();

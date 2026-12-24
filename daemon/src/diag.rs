@@ -1,4 +1,4 @@
-//! Closes TCP connections that would otherwise hang, such as those from before a change of network.
+//! Closes connections that would otherwise hang, such as those from before a change of network.
 
 use std::io;
 use std::net::IpAddr;
@@ -15,6 +15,9 @@ const SOCK_DESTROY: u16 = 21;
 /// half-open ones crashed kernels in the past.
 const STATES: u32 = 1 << 1 | 1 << 2 | 1 << 4 | 1 << 5 | 1 << 8 | 1 << 9 | 1 << 11;
 
+/// Sockets of UDP have it when they are connected.
+const ESTABLISHED: u32 = 1 << 1;
+
 const SYN_SENT: u8 = 2;
 
 /// Where `struct inet_diag_sockid` starts and how long it is.
@@ -22,15 +25,24 @@ const REQUEST_ID: usize = 8;
 const ANSWER_ID: usize = 4;
 const ID: usize = 48;
 
-/// Closes the connections that are `chosen`. Whoever uses them hears of it at once.
+/// Closes the connections of TCP that are `chosen`. Whoever uses them hears of it at once.
 pub fn close(chosen: impl Fn(&Connection) -> bool) -> io::Result<()> {
+    close_all(libc::IPPROTO_TCP, STATES, chosen)
+}
+
+/// The same for those of UDP, which is what QUIC uses. Kernels before 4.9 cannot do that.
+pub fn close_udp(chosen: impl Fn(&Connection) -> bool) -> io::Result<()> {
+    close_all(libc::IPPROTO_UDP, ESTABLISHED, chosen)
+}
+
+fn close_all(protocol: i32, states: u32, chosen: impl Fn(&Connection) -> bool) -> io::Result<()> {
     let mut netlink = Netlink::open(libc::NETLINK_SOCK_DIAG)?;
     for family in Family::BOTH {
-        let list = netlink.list(|| Request::new(SOCK_DIAG_BY_FAMILY, 0, &request(family, STATES)))?;
+        let list = netlink.list(|| Request::new(SOCK_DIAG_BY_FAMILY, 0, &request(protocol, family, states)))?;
         for connection in list.iter().filter_map(Connection::of).filter(&chosen) {
             let Connection { id, uid, source, port, answered } = connection;
             debug!("a connection of user {uid} from {source} to port {port} ends, answered: {answered}");
-            let mut body = request(family, u32::MAX);
+            let mut body = request(protocol, family, u32::MAX);
             body[REQUEST_ID..].copy_from_slice(&id);
             match netlink.change(Request::new(SOCK_DESTROY, 0, &body)) {
                 Err(e) if e.raw_os_error() != Some(libc::ENOENT) => return Err(e),
@@ -42,10 +54,10 @@ pub fn close(chosen: impl Fn(&Connection) -> bool) -> io::Result<()> {
 }
 
 /// `struct inet_diag_req_v2`
-fn request(family: Family, states: u32) -> [u8; REQUEST_ID + ID] {
+fn request(protocol: i32, family: Family, states: u32) -> [u8; REQUEST_ID + ID] {
     let mut bytes = [0; REQUEST_ID + ID];
     bytes[0] = family.number();
-    bytes[1] = libc::IPPROTO_TCP as u8;
+    bytes[1] = protocol as u8;
     bytes[4..8].copy_from_slice(&states.to_ne_bytes());
     bytes
 }

@@ -6,7 +6,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 
 use crate::netlink::Netlink;
 use crate::route::{self, Address, Family, Rule};
@@ -93,9 +93,9 @@ pub struct Network {
     pub connected: Vec<Range>,
     /// The phone's own addresses towards the internet.
     pub addresses: Vec<IpAddr>,
-    /// Its DNS servers, if there is private DNS that keeps apps from asking them. With root there is
-    /// another way to them.
-    pub dns: Vec<IpAddr>,
+    /// Where its DNS servers take questions. With root there is another way to them.
+    #[serde(deserialize_with = "resolvers")]
+    pub dns: Vec<SocketAddr>,
     /// The provider for private DNS, if Android finds that it does not answer in the VPN.
     pub silent: Option<String>,
 }
@@ -135,16 +135,16 @@ impl Network {
         })
     }
 
-    /// Where the DNS servers take questions.
-    pub fn resolvers(&self) -> Vec<SocketAddr> {
-        const DNS: u16 = 53;
-        self.dns.iter().map(|&address| (address, DNS).into()).collect()
-    }
-
     /// Destinations that stay outside the proxy because they are nearby.
     pub fn local(&self, family: Family) -> impl Iterator<Item = &Range> {
         PRIVATE.iter().chain(&self.connected).filter(move |range| Family::of(&range.address) == family)
     }
+}
+
+/// Reads the addresses of DNS servers. Some only hold for one interface, whose number follows: `fe80::1%3`.
+fn resolvers<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<SocketAddr>, D::Error> {
+    let place = |address: String| format!("[{address}]:53").parse().or_else(|_| format!("{address}:53").parse());
+    Vec::deserialize(from)?.into_iter().map(|address| place(address).map_err(de::Error::custom)).collect()
 }
 
 /// Destinations that are nearby on every network.

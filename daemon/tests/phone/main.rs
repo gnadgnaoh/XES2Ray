@@ -36,8 +36,8 @@ use socket2::Type;
 use app::{ADDRESS, App, Line, Sniffer, TEXT, closing, fresh_name, meanwhile};
 use daemon::{Daemon, processes};
 use world::{
-    Groups, Phone, QUESTION, SERVER, default_network, families, freeze_server, has_ipv6, inside, is_since, kernel,
-    netd_starts, offers_bbr, output, packages, run, traces,
+    Groups, Phone, QUESTION, QUIC_PORT, SERVER, default_network, families, freeze_server, has_ipv6, inside, is_since,
+    kernel, netd_starts, offers_bbr, output, over_quic, packages, run, traces,
 };
 
 /// Addresses the proxy server connects from, for the two servers a and b.
@@ -228,6 +228,7 @@ fn everything(test: &mut Test) {
     if !with_xray() {
         test.section("a server for Xray", server_for_xray);
     }
+    test.section("a server over QUIC", server_over_quic);
     test.section("another config", another_config);
     test.section("another network", another_network);
     test.section("only on Wi-Fi", only_on_wifi);
@@ -400,6 +401,8 @@ fn private_dns(daemon: &mut Daemon) -> Vec<Check> {
         expect("apps find names", eventually(|| netd::is_strict() && name() == A && netd::is_strict())),
         expect(format!("that takes {:?}", began.elapsed()), began.elapsed() < Duration::from_secs(8)),
         expect("the app does not hear of any trouble", silent(daemon).is_none()),
+        // The provider has told where that is, and the server need not know the name.
+        arrives("a website", BROWSER.visits("only.the.provider.knows.it", HOST), A),
         arrives(
             "where Xray asks for names",
             asks(BROWSER, "127.86.0.1", netd::hidden_port().unwrap(), Type::DGRAM),
@@ -773,6 +776,37 @@ fn server_for_xray(daemon: &mut Daemon) -> Vec<Check> {
         expect("ours goes on", daemon.status()["core"] == "xes2ray" && daemon.status()["standIn"].is_null()),
         all_go(BROWSER, A),
     ]
+}
+
+/// It speaks HTTP/3 at the port where the phone keeps apps from using QUIC.
+fn server_over_quic(daemon: &mut Daemon) -> Vec<Check> {
+    let mut config = config(A);
+    config["outbounds"][0]["settings"]["port"] = QUIC_PORT.into();
+    let sockets = config["outbounds"][0]["streamSettings"]["sockopt"].take();
+    config["outbounds"][0]["streamSettings"] = with(over_quic(), json!({ "sockopt": sockets }));
+    let result = daemon.start(with(plan(A), json!({ "config": config })));
+    let mut old = Line::open(BROWSER, 80, Type::STREAM);
+    let mut checks = vec![
+        expect(format!("it works: {result:?}"), result.is_ok()),
+        all_go(BROWSER, A),
+        arrives("a name", BROWSER.looks_up(&fresh_name(), ADDRESS, if in_vpn() { vpn::DNS } else { "10.0.0.1" }), A),
+        expect(
+            "it is QUIC",
+            // Xray does not connect its sockets.
+            with_xray() || output("ss -unH state established").contains(&format!("{SERVER}:{QUIC_PORT}")),
+        ),
+        many_calls().remove(0),
+    ];
+    move_to(daemon, "wlan0");
+    daemon.wait_for(|daemon| daemon.status()["interface"] == "wlan0");
+    if !with_xray() {
+        checks.push(expect("connections do not stay behind", old.ends()));
+    }
+    checks.push(all_go(BROWSER, A));
+    move_to(daemon, "rmnet0");
+    daemon.wait_for(|daemon| daemon.status()["interface"] == "rmnet0");
+    checks.extend([all_go(BROWSER, A), expect("back again", daemon.start(plan(A)).is_ok()), all_go(BROWSER, A)]);
+    checks
 }
 
 fn bad_config(daemon: &mut Daemon) -> Vec<Check> {

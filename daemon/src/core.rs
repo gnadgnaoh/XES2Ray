@@ -19,12 +19,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::bpf::{self, Question};
+use crate::diag::{self, Connection};
 use crate::firewall::FROM_PROXY;
 use crate::journal;
 use crate::plan::{Make, Plan};
 use crate::process::{self, GROUP, Process, Program, Rights, free_port, listeners};
 use crate::route::Family;
-use crate::{diag, probe, sys};
+use crate::{probe, sys};
 
 /// User of the process. Android keeps no firewall rules for it because it is below 10000, and
 /// does not count it as part of an app.
@@ -177,7 +178,10 @@ impl Core {
             replace_device(&mut complete);
         }
         prepare_outbounds(&mut complete, user.is_some(), congestion_control());
-        prepare_names(&mut complete, &resolvers);
+        // Xray cannot use addresses that only hold for one interface.
+        let usable: Vec<_> =
+            resolvers.iter().copied().filter(|resolver| is_ours || scope(resolver).is_none()).collect();
+        prepare_names(&mut complete, &usable);
         let ipv6 = process::has_ipv6();
         let (mut port, mut login, mut has_device, mut shares_ports) = (0, None, false, true);
         match inlet {
@@ -285,11 +289,16 @@ impl Core {
 
     /// Closes connections that start from one of `addresses`.
     pub fn close_connections(&self, addresses: &[IpAddr]) -> io::Result<()> {
-        if self.user == Some(USER) {
-            diag::close(|connection| connection.uid == USER && addresses.contains(&connection.source))
-        } else {
-            Err(io::Error::other("other programs have the same user"))
+        if self.user != Some(USER) {
+            return Err(io::Error::other("other programs have the same user"));
         }
+        let is_left = |connection: &Connection| connection.uid == USER && addresses.contains(&connection.source);
+        diag::close(is_left)?;
+        // Without this, QUIC finds out by itself, only later.
+        if let Err(e) = diag::close_udp(is_left) {
+            debug!("this kernel cannot close connections over UDP: {e}");
+        }
+        Ok(())
     }
 
     fn api(&self, action: &str, arguments: &[&str], input: &[u8]) -> Result<()> {
@@ -437,7 +446,9 @@ fn prepare_names(config: &mut Value, resolvers: &[SocketAddr]) {
         for &patience in rounds {
             for resolver in resolvers {
                 let mut server = server.clone();
-                server["address"] = resolver.ip().to_string().into();
+                let ip = resolver.ip();
+                server["address"] =
+                    scope(resolver).map_or_else(|| ip.to_string(), |number| format!("{ip}%{number}")).into();
                 server["port"] = resolver.port().into();
                 server["timeoutMs"] = patience.into();
                 // Android has a memory of its own, and another one for each network.
@@ -449,6 +460,12 @@ fn prepare_names(config: &mut Value, resolvers: &[SocketAddr]) {
         // After this one the core gives up.
         servers.last_mut().unwrap()["finalQuery"] = true.into();
     }
+}
+
+/// The number of the only interface for which an address holds.
+fn scope(address: &SocketAddr) -> Option<u32> {
+    let SocketAddr::V6(v6) = address else { return None };
+    Some(v6.scope_id()).filter(|&number| number != 0)
 }
 
 /// Has Xray read packets from `device` instead of making one of its own.
@@ -664,7 +681,7 @@ mod tests {
         prepare_names(&mut config, &[]);
         assert_eq!(config, before);
 
-        let resolvers = ["192.168.1.1:53", "[fd00::1]:53"].map(|address| address.parse().unwrap());
+        let resolvers = ["192.168.1.1:53", "[fe80::1%3]:53"].map(|address| address.parse().unwrap());
         let mut both = config.clone();
         prepare_names(&mut both, &resolvers);
         let ask = |address: &str, port: u16, patience: u64, last: bool, ours: bool| {
@@ -673,7 +690,7 @@ mod tests {
                 "timeoutMs": patience, "finalQuery": last, "disableCache": ours,
             })
         };
-        let (v4, v6, last) = ("192.168.1.1", "fd00::1", json!({ "address": "1.1.1.1" }));
+        let (v4, v6, last) = ("192.168.1.1", "fe80::1%3", json!({ "address": "1.1.1.1" }));
         let short = [v4, v6].map(|address| ask(address, 53, 1500, false, false));
         let long = [ask(v4, 53, 4000, false, false), ask(v6, 53, 4000, true, false)];
         assert_eq!(both["dns"]["servers"], json!([short[0], short[1], long[0], long[1], last]));
