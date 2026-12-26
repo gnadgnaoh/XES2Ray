@@ -69,7 +69,8 @@ fun SettingsPage(model: Model, library: Library, go: (Place) -> Unit) {
             Group(t("Proxy", "Proxy")) {
                 ChoiceEntry(t("Mode", "Chế độ"), R.drawable.ic_vpn, modes(), settings.mode) {
                     // What is off need not bother anybody before it is switched on.
-                    if (it.needsRoot || !library.on) model.proxy.use(it) else withVpn { model.proxy.use(it) }
+                    val isOn = model.proxy.state.value.shows(library.on)
+                    if (it.needsRoot || !isOn) model.proxy.use(it) else withVpn { model.proxy.use(it) }
                 }
                 ChoiceEntry(t("Core", "Lõi"), R.drawable.ic_core, cores(), settings.core) { model.set { copy(core = it) } }
                 ChoiceEntry(t("Networks", "Mạng áp dụng"), R.drawable.ic_wifi, networks(), settings.networks) { model.set { copy(networks = it) } }

@@ -60,6 +60,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowVpnService
 import org.robolectric.util.ReflectionHelpers
 import org.robolectric.util.ReflectionHelpers.ClassParameter
 
@@ -210,6 +211,22 @@ class ScreensTest {
         picture("settings-vpn")
         open("Chế độ")
         picture("settings-mode")
+    }
+
+    @Test
+    fun `before the proxy moves to the VPN Android has to agree`() {
+        show { it.withServers() }
+        compose.runOnUiThread {
+            model.proxy.enter()
+            model.proxy.switch(true)
+        }
+        until { model.proxy.state.value.run { isOn && wanted == null } }
+        // The daemon knows better than the app what is on.
+        compose.runOnUiThread { model.store.change { it.copy(on = false) } }
+        ShadowVpnService.setPrepareResult(Intent("ask"))
+        open("Cài đặt", "Chế độ", "VPN")
+        assertEquals("ask", shadowOf(phone).nextStartedActivity?.action)
+        assertEquals(Mode.Tproxy, model.store.library.value!!.settings.mode)
     }
 
     @Test

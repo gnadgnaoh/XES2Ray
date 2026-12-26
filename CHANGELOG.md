@@ -8,6 +8,7 @@
 - Sửa lỗi kết nối bị treo khi có rất nhiều kết nối cùng lúc qua HTTP/1.1.
 - Sửa `?ed=` của HTTPUpgrade.
 - HTTP/3 nhận ra ngay khi máy chủ đã tắt hoặc khởi động lại.
+- Những gì máy chủ hoặc app kịp nói ngay trước khi ngắt kết nối đột ngột không còn bị mất.
 - Máy chủ DNS ngoài proxy ghi bằng tên (ví dụ `https://dns.google/dns-query`) giờ chạy đúng.
 - Chế độ VPN tự chạy tiếp sau khi cập nhật app hoặc sau khi app bị đóng đột ngột.
 - Trang chính nói đúng khi nhà cung cấp DNS riêng tư không trả lời.

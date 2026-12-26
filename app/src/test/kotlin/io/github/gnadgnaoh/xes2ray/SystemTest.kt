@@ -160,8 +160,22 @@ class SystemTest {
         assertEquals(emptyList<String>(), app.arguments)
         change { it.copy(rooted = true) }
         app.sendBroadcast(Intent(app, StartReceiver::class.java).setAction(Intent.ACTION_BOOT_COMPLETED))
-        until("off, as it does not start by itself") { app.model.store.library.value?.on == false }
-        assertEquals(listOf("boot"), app.arguments)
+        until("it is called") { app.arguments == listOf("boot") }
+        // Off, as it does not start by itself.
+        assertEquals(false, app.model.store.library.value?.on)
+    }
+
+    @Test
+    fun `the daemon knows best if only Android has started again`() {
+        change { Library(listOf(server), "a", rooted = true) }
+        app.model.proxy.enter()
+        until("it talks") { app.model.proxy.state.value.status != null }
+        app.daemon.goOn()
+        until("on") { app.model.store.library.value?.on == true }
+        app.sendBroadcast(Intent(app, StartReceiver::class.java).setAction(Intent.ACTION_BOOT_COMPLETED))
+        until("it is called") { "boot" in app.arguments }
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(true, app.model.store.library.value?.on)
     }
 
     @Test

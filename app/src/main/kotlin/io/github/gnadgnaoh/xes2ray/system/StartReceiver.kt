@@ -33,9 +33,10 @@ class StartReceiver : BroadcastReceiver() {
                     model.proxy.look()
                 }
                 library.rooted -> {
-                    // The daemon itself remembers whether there is something to do.
+                    // Whatever the daemon says itself is right, also if only Android has started again and not the phone.
+                    if (model.proxy.state.value.status == null) model.store.change { it.copy(on = goesOn) }
+                    // It remembers whether there is something to do.
                     callDaemon(model)
-                    model.store.change { it.copy(on = goesOn) }
                 }
             }
             result.finish()

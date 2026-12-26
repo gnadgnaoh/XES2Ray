@@ -180,7 +180,11 @@ def open_app():
     def is_open():
         shell(f"am start -W {APP}/.MainActivity")
         time.sleep(3)
-        return APP in shell("dumpsys window | grep mCurrentFocus")
+        front = shell("dumpsys window | grep mCurrentFocus")
+        if "Not Responding" in front:
+            # Whoever looks for something also gets rid of that.
+            find(APP, 1)
+        return APP in front
     until(is_open, 90)
 
 
