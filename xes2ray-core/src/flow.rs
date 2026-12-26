@@ -12,6 +12,7 @@ use socket2::SockRef;
 use crate::config::{Mode, Server};
 use crate::conn::{Conn, MOVES};
 use crate::core::{CONN, Core, FLOW, Timer};
+use crate::crypt::Crypt;
 use crate::names::{Origin, Waiter};
 use crate::rescue::stumble;
 use crate::route::{Target, Way};
@@ -19,6 +20,7 @@ use crate::slab::Token;
 use crate::sniff::{self, Found, Reader};
 use crate::sys::{self, Epoll, part};
 use crate::upload::AFTER_UPLOAD;
+use crate::vision::Vision;
 use crate::{dns, grpc, handshake, note, vision};
 
 /// Milliseconds that an app has to say something from which we learn a name.
@@ -114,14 +116,17 @@ pub struct Flow {
     pub downloaded: bool,
     pub answer: Answer,
     pub messages: Option<Box<grpc::Messages>>,
+    /// The encryption of VLESS itself.
+    pub crypt: Option<Box<Crypt>>,
     /// What the app does not take yet, how much of the first part it has, and how much it is in total.
     pub pending: VecDeque<Vec<u8>>,
     offset: usize,
     pub held: usize,
     /// The start of a datagram or of an answer.
     pub kept: Vec<u8>,
-    /// What the app has taken, but the server does not know yet.
-    pub taken: u32,
+    /// What the app has taken, but the server does not know yet. It is less than nothing if the app gets
+    /// something for which the server was told so before.
+    pub taken: i64,
     /// How much the server takes on the stream with the upload.
     pub window: i64,
     pub session: [u8; 16],
@@ -177,6 +182,7 @@ impl Flow {
             downloaded: false,
             answer: Answer::Version,
             messages: None,
+            crypt: None,
             pending: VecDeque::new(),
             offset: 0,
             held: 0,
@@ -273,7 +279,7 @@ impl Flow {
             kept[0] = part(&self.pending[0][self.offset..]);
             let all = sys::size(&kept);
             let mut count = unsafe { sys::send(self.socket()?, &kept, 0) }?.unwrap_or(0);
-            self.taken += count as u32;
+            self.taken += count as i64;
             self.held -= count;
             self.writable = count == all;
             while let Some(first) = self.pending.front() {
@@ -301,7 +307,7 @@ impl Flow {
             let count = unsafe { sys::send(self.socket()?, parts, 0) }?;
             self.writable = count.is_some();
             done += count.unwrap_or(0);
-            self.taken += count.unwrap_or(0) as u32;
+            self.taken += count.unwrap_or(0) as i64;
         }
         if done < all {
             let (at, offset) = position(parts, done);
@@ -770,12 +776,39 @@ impl Core {
         let is_grpc = server.transport.http().is_some_and(|http| http.mode == Mode::Grpc);
         flow.messages = is_grpc.then(Box::default);
         flow.answer = Answer::Version;
+        flow.crypt = match &server.crypt {
+            Some(config) => {
+                let vision = server.vision.map(|_| Box::new(Vision::new(server.id)));
+                Some(Box::new(Crypt::new(config, vision, || self.dice())?))
+            }
+            None => None,
+        };
         (flow.conn, flow.lane) = (Token::default(), Token::default());
         (flow.started, flow.waiting, flow.readable) = (false, false, true);
         (flow.stream, flow.upload, flow.window, flow.taken) = (0, 0, 0, 0);
         (flow.number, flow.next) = (0, 0);
         flow.posts.clear();
         Ok(())
+    }
+
+    /// The server has understood nothing of what it got from a flow. It hears everything once more.
+    pub fn say_again(&mut self, conn: &mut Conn, mut flow: Box<Flow>, words: Vec<u8>, why: &anyhow::Error) {
+        let token = flow.token;
+        note!(Debug, "{} begins once more: {why:#}", flow.target);
+        conn.forget(&flow, true);
+        self.withdraw(&flow, conn.token, true);
+        let result = self.start_again(&mut flow, words).and_then(|()| {
+            flow.moves += 1;
+            (flow.uploaded, flow.timer.deadline) = (false, 0);
+            self.find_lane(&mut flow)
+        });
+        match result {
+            Ok(()) => {
+                self.flows.put(token, flow);
+                self.again.push((FLOW, token));
+            }
+            Err(error) => self.end(None, *flow, &error),
+        }
     }
 
     /// Ends a flow in good order.

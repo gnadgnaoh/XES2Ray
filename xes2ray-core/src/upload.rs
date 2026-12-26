@@ -5,13 +5,12 @@
 use std::io::Write as _;
 use std::mem;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 
 use crate::config::{Carrier, Http, Mode};
 use crate::conn::{Conn, Kind, Phase, Role};
 use crate::core::{Core, FLOW};
 use crate::flow::{Flow, Near};
-use crate::h3::H3;
 use crate::hpack;
 use crate::sys::part;
 use crate::{grpc, h2, h3, qpack, tls, ws};
@@ -145,14 +144,24 @@ impl Core {
                 conn.wait(flow);
                 return Ok(());
             }
+            if flow.crypt.as_ref().is_some_and(|crypt| !crypt.is_ready()) {
+                if self.shake_hands(conn, flow, http)? {
+                    continue;
+                }
+                return Ok(());
+            }
             if packets && self.now < flow.next && flow.available() < MUCH {
                 flow.timer.wake = flow.next;
                 self.arm(&mut flow.timer, FLOW, flow.token);
                 return Ok(());
             }
             let carrier = http.and_then(|http| Some((http, http.carrier.as_ref()?)));
+            let is_copied = conn.keys.as_ref().is_some_and(|keys| keys.is_old())
+                || flow.crypt.as_ref().is_some_and(|crypt| !crypt.is_bare_up());
             let sent = if let Some((http, carrier)) = carrier {
                 self.send_over_quic(conn, flow, http, carrier)?
+            } else if is_copied {
+                self.send_copied(conn, flow, http)?
             } else if conn.vision.as_ref().is_some_and(|vision| vision.pads()) {
                 self.send_padded(conn, flow)?
             } else {
@@ -184,22 +193,11 @@ impl Core {
         // Whether it goes into another request.
         let is_new = packets || is_stream && flow.upload == 0;
         let layout = Layout::new(conn, is_new || !flow.head.is_empty());
-        let mut room = layout.room(if conn.has_waiting() { LEAST_ROOM } else { conn.room });
-        let mut is_short = false;
-        if let Some(http) = http {
-            let own = flow.window;
-            let may_open = conn.may_open();
-            let h2 = conn.h2();
-            let front = flow.head.len() + if http.mode == Mode::Grpc { grpc::HEAD } else { 0 };
-            let window = h2.window.min(if is_new { h2.initial } else { own }) - front as i64;
-            if is_new && !may_open || packets && flow.posts.len() >= UPLOADS || window <= 0 {
-                conn.wait(flow);
-                return Ok(false);
-            }
-            room = room.min(http.most.saturating_sub(front));
-            is_short = window < room as i64;
-            room = room.min(window as usize);
-        }
+        let room = layout.room(if conn.has_waiting() { LEAST_ROOM } else { conn.room });
+        let Some((room, is_short)) = space(conn, flow, http, room, flow.head.len()) else {
+            conn.wait(flow);
+            return Ok(false);
+        };
 
         let mut count = None;
         if flow.readable {
@@ -235,24 +233,42 @@ impl Core {
         Ok(!flow.uploaded)
     }
 
-    /// The same over QUIC, which looks after records and windows. It keeps what it has got until the server has
-    /// confirmed that.
-    fn send_over_quic(&mut self, conn: &mut Conn, flow: &mut Flow, http: &Http, carrier: &Carrier) -> Result<bool> {
-        let packets = http.mode == Mode::Packets;
-        let is_new = packets || flow.upload == 0;
-        // As long as there is no room for what it has sent, there is none for more.
-        let streams = &conn.streams;
-        let is_full = |h3: &H3| h3.blocked().any(|number| streams.find(number).is_some_and(|it| it.0 == flow.token));
-        let has_room = !matches!(&conn.kind, Kind::H3(h3) if is_full(h3)) && (!packets || flow.posts.len() < UPLOADS);
-        if !has_room || is_new && !conn.may_open() {
-            conn.wait(flow);
+    /// Sends the first words of the encryption of VLESS when it is time for them. Returns whether there may be more.
+    fn shake_hands(&mut self, conn: &mut Conn, flow: &mut Flow, http: Option<&Http>) -> Result<bool> {
+        let Some(crypt) = &mut flow.crypt else { return Ok(false) };
+        ensure!(!crypt.is_late(self.now), "the server does not answer to the encryption of VLESS");
+        let at = crypt.next_time(self.now);
+        if self.now < at {
+            flow.timer.wake = at;
+            self.arm(&mut flow.timer, FLOW, flow.token);
             return Ok(false);
         }
+        let Some((room, _)) = space(conn, flow, http, PART, 0) else {
+            conn.wait(flow);
+            return Ok(false);
+        };
+        let words = flow.crypt.as_mut().map(|crypt| crypt.next_part(self.now, room)).unwrap_or_default();
+        (flow.started, flow.last) = (true, self.now);
+        self.send_body(conn, flow, http, &words)?;
+        Ok(true)
+    }
 
-        let most = if packets { http.most.min(WIRE) } else { PART };
+    /// The same for everything that has more around it than TLS 1.3 and frames. It is copied on its way.
+    fn send_copied(&mut self, conn: &mut Conn, flow: &mut Flow, http: Option<&Http>) -> Result<bool> {
+        let packets = http.is_some_and(|http| http.mode == Mode::Packets);
+        let room = if conn.has_waiting() { LEAST_ROOM } else { conn.room } * tls::LARGEST;
+        let front = flow.head.len();
+        let space = space(conn, flow, http, room, 0).map(|(room, is_short)| {
+            let room = flow.crypt.as_ref().map_or(room.saturating_sub(front), |crypt| crypt.fit(room, front));
+            (room.min(WIRE), is_short)
+        });
+        let Some((room, is_short)) = space.filter(|(room, _)| *room > 0) else {
+            conn.wait(flow);
+            return Ok(false);
+        };
         let mut count = None;
         if flow.readable {
-            count = unsafe { flow.fetch(&[part(&self.wire[..most.saturating_sub(flow.head.len())])]) }?;
+            count = unsafe { flow.fetch(&[part(&self.wire[..room])]) }?;
         }
         if count.is_none() && (flow.head.is_empty() || self.is_too_early(flow)) {
             return Ok(false);
@@ -261,43 +277,165 @@ impl Core {
         let count = count.unwrap_or(0);
         let wire = mem::take(&mut self.wire);
         self.has_sent(flow, &wire[..count], count);
-        let head = mem::take(&mut flow.head);
-        let all = head.len() + count;
+        let body = self.wrap(flow, &wire[..count]);
+        self.wire = wire;
         // Only streams can tell that this was all.
-        if all > 0 || flow.uploaded && !packets {
-            let (mut stream, mut fields) = (flow.upload, Vec::new());
-            if is_new {
-                let role = upload_role(http.mode);
-                stream = conn.open(flow, role);
-                fields = self.fields(http, carrier, flow, role, packets.then_some(all));
-                if packets {
-                    flow.number += 1;
-                    flow.posts.push_back(Some((conn.token, stream)));
-                } else {
-                    flow.upload = stream;
-                    if role == Role::Both {
-                        flow.stream = stream;
-                    }
+        if !body.is_empty() || flow.uploaded && http.is_some() && !packets {
+            self.send_body(conn, flow, http, &body)?;
+        }
+        if let Some(http) = http.filter(|_| packets && count > 0) {
+            flow.next = if is_short { self.now } else { self.now + pause(http, flow) };
+        }
+        Ok(!flow.uploaded)
+    }
+
+    /// What really goes to the server for `data` of an app: also its header, if that is still to be sent, and
+    /// the encryption of VLESS.
+    fn wrap(&mut self, flow: &mut Flow, data: &[u8]) -> Vec<u8> {
+        let mut front = mem::take(&mut flow.head);
+        match &mut flow.crypt {
+            Some(crypt) if !crypt.is_bare_up() => crypt.write(front, data, || self.dice()),
+            _ => {
+                front.extend_from_slice(data);
+                front
+            }
+        }
+    }
+
+    /// Sends `body` with everything that has to be around it.
+    fn send_body(&mut self, conn: &mut Conn, flow: &mut Flow, http: Option<&Http>, body: &[u8]) -> Result<()> {
+        if let Some((http, carrier)) = http.and_then(|http| Some((http, http.carrier.as_ref()?))) {
+            self.put_over_quic(conn, flow, http, carrier, [body, &[]]);
+            return Ok(());
+        }
+        let mut out = mem::take(&mut conn.control);
+        match http {
+            None if matches!(conn.kind, Kind::Ws(_)) => {
+                let key = (self.dice() as u32).to_ne_bytes();
+                ws::head(&mut out, ws::BINARY, body.len(), key);
+                let start = out.len();
+                out.extend_from_slice(body);
+                ws::mask(&mut out[start..], key, 0);
+            }
+            None => out.extend_from_slice(body),
+            Some(http) => {
+                let mut message = Vec::with_capacity(grpc::HEAD + body.len());
+                if http.mode == Mode::Grpc && !body.is_empty() {
+                    grpc::head(&mut message, body.len());
+                }
+                message.extend_from_slice(body);
+                let stream = self.upload_stream(conn, flow, http, &mut out, body.len());
+                conn.h2().window -= message.len() as i64;
+                flow.window -= message.len() as i64;
+                let is_last = http.mode == Mode::Packets || flow.uploaded;
+                let mut done = 0;
+                while done == 0 || done < message.len() {
+                    let size = (message.len() - done).min(tls::LARGEST);
+                    let flags = if is_last && done + size == message.len() { h2::END_STREAM } else { 0 };
+                    out.extend_from_slice(&h2::head(size, h2::DATA, flags, stream));
+                    out.extend_from_slice(&message[done..done + size]);
+                    done += size.max(1);
                 }
             }
-            let mut out = Vec::with_capacity(fields.len() + all + 16);
-            if is_new {
-                h3::head(&mut out, h3::HEADERS, fields.len());
-                out.extend_from_slice(&fields);
+        }
+        conn.note_amount(body.len(), self.now);
+        conn.say(&out)
+    }
+
+    /// The request that takes the next part of an upload, which has `size` bytes. The fields of a new one are added
+    /// to `out`.
+    fn upload_stream(&mut self, conn: &mut Conn, flow: &mut Flow, http: &Http, out: &mut Vec<u8>, size: usize) -> u32 {
+        let packets = http.mode == Mode::Packets;
+        if !packets && flow.upload != 0 {
+            return flow.upload;
+        }
+        let role = upload_role(http.mode);
+        let stream = conn.open(flow, role);
+        self.request(conn, http, out, flow, (stream, role), packets.then_some(size));
+        if packets {
+            flow.number += 1;
+            flow.posts.push_back(Some((conn.token, stream)));
+        } else {
+            (flow.upload, flow.window) = (stream, conn.h2().initial);
+            if role == Role::Both {
+                flow.stream = stream;
             }
-            if all > 0 {
-                h3::head(&mut out, h3::DATA, all);
-                out.extend_from_slice(&head);
-                out.extend_from_slice(&wire[..count]);
-            }
-            conn.h3().write(stream, out, packets || flow.uploaded);
-            conn.note_amount(all, self.now);
+        }
+        stream
+    }
+
+    /// The same over QUIC, which looks after records and windows. It keeps what it has got until the server has
+    /// confirmed that.
+    fn send_over_quic(&mut self, conn: &mut Conn, flow: &mut Flow, http: &Http, carrier: &Carrier) -> Result<bool> {
+        let packets = http.mode == Mode::Packets;
+        let is_new = packets || flow.upload == 0;
+        if is_full(conn, flow) || packets && flow.posts.len() >= UPLOADS || is_new && !conn.may_open() {
+            conn.wait(flow);
+            return Ok(false);
+        }
+
+        let most = if packets { http.most.min(WIRE) } else { PART };
+        let front = flow.head.len();
+        let most = flow.crypt.as_ref().map_or(most.saturating_sub(front), |crypt| crypt.fit(most, front));
+        let mut count = None;
+        if flow.readable {
+            count = unsafe { flow.fetch(&[part(&self.wire[..most])]) }?;
+        }
+        if count.is_none() && (flow.head.is_empty() || self.is_too_early(flow)) {
+            return Ok(false);
+        }
+        flow.uploaded = count == Some(0);
+        let count = count.unwrap_or(0);
+        let wire = mem::take(&mut self.wire);
+        self.has_sent(flow, &wire[..count], count);
+        let is_copied = flow.crypt.as_ref().is_some_and(|crypt| !crypt.is_bare_up());
+        let (head, data) = if is_copied {
+            (self.wrap(flow, &wire[..count]), &[][..])
+        } else {
+            (mem::take(&mut flow.head), &wire[..count])
+        };
+        // Only streams can tell that this was all.
+        if head.len() + data.len() > 0 || flow.uploaded && !packets {
+            self.put_over_quic(conn, flow, http, carrier, [&head, data]);
         }
         self.wire = wire;
         if packets && count > 0 {
             flow.next = self.now + pause(http, flow);
         }
         Ok(!flow.uploaded)
+    }
+
+    /// Hands over to QUIC what is to be sent, with everything that has to be in front of it.
+    fn put_over_quic(&mut self, conn: &mut Conn, flow: &mut Flow, http: &Http, carrier: &Carrier, parts: [&[u8]; 2]) {
+        let packets = http.mode == Mode::Packets;
+        let is_new = packets || flow.upload == 0;
+        let all = parts[0].len() + parts[1].len();
+        let (mut stream, mut fields) = (flow.upload, Vec::new());
+        if is_new {
+            let role = upload_role(http.mode);
+            stream = conn.open(flow, role);
+            fields = self.fields(http, carrier, flow, role, packets.then_some(all));
+            if packets {
+                flow.number += 1;
+                flow.posts.push_back(Some((conn.token, stream)));
+            } else {
+                flow.upload = stream;
+                if role == Role::Both {
+                    flow.stream = stream;
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(fields.len() + all + 16);
+        if is_new {
+            h3::head(&mut out, h3::HEADERS, fields.len());
+            out.extend_from_slice(&fields);
+        }
+        if all > 0 {
+            h3::head(&mut out, h3::DATA, all);
+            parts.iter().for_each(|part| out.extend_from_slice(part));
+        }
+        conn.h3().write(stream, out, packets || flow.uploaded);
+        conn.note_amount(all, self.now);
     }
 
     /// The same as long as Vision hides the sizes.
@@ -393,21 +531,7 @@ impl Core {
                 grpc::head(&mut message, all);
             }
             front.append(&mut conn.control);
-            stream = flow.upload;
-            if packets || stream == 0 {
-                let role = upload_role(http.mode);
-                stream = conn.open(flow, role);
-                self.request(conn, http, &mut front, flow, (stream, role), packets.then_some(all));
-                if packets {
-                    flow.number += 1;
-                    flow.posts.push_back(Some((conn.token, stream)));
-                } else {
-                    (flow.upload, flow.window) = (stream, conn.h2().initial);
-                    if role == Role::Both {
-                        flow.stream = stream;
-                    }
-                }
-            }
+            stream = self.upload_stream(conn, flow, http, &mut front, all);
             let size = message.len() + all;
             conn.h2().window -= size as i64;
             flow.window -= size as i64;
@@ -554,17 +678,31 @@ impl Core {
         if conn.control.is_empty() || !matches!(conn.phase, Phase::Open) {
             return Ok(());
         }
-        let mut control = mem::take(&mut conn.control);
-        if let Some(keys) = &mut conn.keys {
-            let mut out = Vec::with_capacity(control.len() + 100);
-            for part in control.chunks(tls::LARGEST) {
-                keys.put(tls::DATA, part, &mut out);
-            }
-            control = out;
-        }
-        conn.push(&control);
-        Ok(())
+        let control = mem::take(&mut conn.control);
+        conn.say(&control)
     }
+}
+
+/// How much of `room` the server takes from a flow behind `front`, and whether it could be more. None if the flow has
+/// to wait.
+fn space(conn: &mut Conn, flow: &Flow, http: Option<&Http>, room: usize, front: usize) -> Option<(usize, bool)> {
+    let Some(http) = http else { return Some((room, false)) };
+    let packets = http.mode == Mode::Packets;
+    let is_new = packets || flow.upload == 0;
+    if is_full(conn, flow) || packets && flow.posts.len() >= UPLOADS || is_new && !conn.may_open() {
+        return None;
+    }
+    let front = front + if http.mode == Mode::Grpc { grpc::HEAD } else { 0 };
+    let room = room.min(http.most.saturating_sub(front));
+    let Kind::H2(h2) = &conn.kind else { return Some((room, false)) };
+    let window = h2.window.min(if is_new { h2.initial } else { flow.window }) - front as i64;
+    (window > 0).then(|| (room.min(window as usize), window < room as i64))
+}
+
+/// Whether QUIC has no room yet for what this flow has sent before, and so none for more.
+fn is_full(conn: &Conn, flow: &Flow) -> bool {
+    let is_own = |number| conn.streams.find(number).is_some_and(|it| it.0 == flow.token);
+    matches!(&conn.kind, Kind::H3(h3) if h3.blocked().any(is_own))
 }
 
 /// What a request with an upload is for.

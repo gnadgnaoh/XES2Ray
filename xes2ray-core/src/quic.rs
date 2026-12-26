@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use bytes::{Bytes, BytesMut};
 use quinn_proto::crypto::{self, CryptoError, ExportKeyingMaterialError, HeaderKey, KeyPair, Keys, PacketKey};
 use quinn_proto::transport_parameters::TransportParameters;
@@ -266,6 +266,7 @@ impl Talk {
             match self.handshake.take(&message)? {
                 Progress::More => {}
                 Progress::Again(hello) => self.next.push_back((hello, None)),
+                Progress::Old(_) => bail!("the server does not know TLS 1.3"),
                 Progress::Secrets(suite, client, server) => {
                     ensure!(self.incoming.is_empty(), "something follows the last message without encryption");
                     self.suite = Some(suite);

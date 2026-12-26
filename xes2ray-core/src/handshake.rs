@@ -1,6 +1,6 @@
-//! The handshake of TLS 1.3 (RFC 8446) for a client that looks like Chrome 155, because servers and
-//! everyone on the way should see nothing unusual. It can also ask for REALITY: then the server proves with
-//! a certificate made for this connection that it knows a secret, and shows others the site of someone else.
+//! The handshake of TLS 1.3 (RFC 8446) for a client that looks like a browser, because servers and everyone on
+//! the way should see nothing unusual. It can also ask for REALITY: then the server proves with a certificate
+//! made for this connection that it knows a secret, and shows others the site of someone else.
 
 use std::cell::{Cell, RefCell};
 use std::env;
@@ -11,43 +11,30 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use brotli_decompressor::Decompressor;
-use ml_kem::kem::{Decapsulate, KeyExport};
-use ml_kem::ml_kem_768::DecapsulationKey;
+use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit;
+use ml_dsa::{EncodedVerifyingKey, MlDsa65, Signature, VerifyingKey};
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
-use ring::agreement::{self, ECDH_P256, ECDH_P384, EphemeralPrivateKey};
 use ring::digest::{self, SHA256};
 use ring::hmac::{self, HMAC_SHA256, HMAC_SHA512};
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{ED25519, UnparsedPublicKey};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, ServerName, SignatureVerificationAlgorithm, TrustAnchor, UnixTime};
+use ruzstd::decoding::StreamingDecoder;
 use webpki::{ALL_VERIFICATION_ALGS, EndEntityCert, KeyUsage, anchor_from_trusted_cert};
-use x25519_dalek::{X25519_BASEPOINT_BYTES, x25519};
 
+use crate::browsers::Look;
+use crate::ech::{Key, Lock};
+use crate::hello::{COOKIE, HIDDEN, Hello, PARAMETERS, PROTOCOLS, SHARES, Shares, TICKET, VERSIONS, Wish};
+use crate::hello::{exchange, sized};
+use crate::old::Old;
 use crate::sniff::Reader;
 use crate::sys;
 use crate::tls::{self, Half, Keys, Secret, Suite};
 
-// Groups for the exchange of keys.
-const P256: u16 = 0x0017;
-const P384: u16 = 0x0018;
-const X25519: u16 = 0x001d;
-const HYBRID: u16 = 0x11ec;
-/// How long the parts of ML-KEM-768 in the hybrid are.
-const KEM_TEXT: usize = 1088;
-
-// Extensions.
-const SERVER_NAME: u16 = 0;
-const GROUPS: u16 = 10;
-const SCHEMES: u16 = 13;
-const PROTOCOLS: u16 = 16;
-const TICKET: u16 = 41;
-const VERSIONS: u16 = 43;
-const COOKIE: u16 = 44;
-const SHARES: u16 = 51;
-/// Of QUIC.
-const PARAMETERS: u16 = 57;
-const SETTINGS: u16 = 17613;
+/// Settings of the protocol, with their new number and the one before.
+const SETTINGS: u16 = 0x44cd;
+const OLD_SETTINGS: u16 = 0x4469;
 
 // Messages.
 const ENCRYPTED_EXTENSIONS: u8 = 8;
@@ -64,15 +51,10 @@ const AGAIN: [u8; 32] = *b"\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\
 
 /// Where the session id is in a hello.
 const SESSION: usize = 39;
+/// Where a server shows that it has found the hello inside: the last bytes of its `random`.
+const SIGN: usize = 4 + 2 + 24;
 /// The version of Xray that REALITY tells the server.
 const XRAY: [u8; 3] = [26, 12, 22];
-
-/// Authorities that Chrome trusts and has numbers for.
-const ANCHORS: [(&[u8], &[u8]); 3] = [
-    (&[0x82, 0xdf, 0x13, 0x02], &[0x01, 0x06, 0x0d, 0x0e, 0x0f, 0x12, 0x13, 0x14]),
-    (&[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01], &[0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x12, 0x13]),
-    (&[0xd6, 0x79, 0x09], &[0x01, 0x04, 0x05, 0x06, 0x07, 0x08, 0x0a, 0x0b, 0x0c, 0x0d, 0x0f]),
-];
 
 /// The largest list of certificates.
 const LONGEST: usize = 64 << 10;
@@ -87,11 +69,32 @@ pub enum Trust {
     Names {
         names: Vec<String>,
         pins: Vec<[u8; 32]>,
+        /// Certificates that only this server needs: authorities, or its own one.
+        own: Vec<CertificateDer<'static>>,
+        /// Nobody else counts.
+        only_own: bool,
     },
     Reality {
         key: [u8; 32],
         id: [u8; 8],
+        /// The server also proves something that nobody can imitate later. This is its key.
+        proof: Option<Box<EncodedVerifyingKey<MlDsa65>>>,
     },
+}
+
+/// Hides the name of the server (ECH).
+pub struct Cover(RefCell<Key>);
+
+impl Cover {
+    pub fn new(list: &[u8]) -> Result<Self> {
+        Ok(Self(RefCell::new(Key::find(list)?)))
+    }
+
+    /// Takes the list that the server has told.
+    pub fn learn(&self, list: &[u8]) -> Result<()> {
+        *self.0.borrow_mut() = Key::find(list)?;
+        Ok(())
+    }
 }
 
 /// Everything about handshakes with one server.
@@ -100,6 +103,11 @@ pub struct Config {
     name: Option<String>,
     trust: Trust,
     protocols: Vec<String>,
+    /// Whom this program looks like.
+    look: Look,
+    /// The oldest version that is good enough.
+    least: u16,
+    pub cover: Option<Cover>,
     memory: RefCell<Memory>,
     /// A server has shown something that we do not understand, perhaps because our hello promises that. Since
     /// then it promises less.
@@ -114,12 +122,12 @@ struct Memory {
 }
 
 /// With this the next handshake is shorter.
-struct Ticket {
-    suite: Suite,
-    secret: Secret,
-    ticket: Vec<u8>,
-    added: u32,
-    since: u64,
+pub struct Ticket {
+    pub suite: Suite,
+    pub secret: Secret,
+    pub ticket: Vec<u8>,
+    pub added: u32,
+    pub since: u64,
     until: u64,
 }
 
@@ -130,10 +138,21 @@ pub fn random<const SIZE: usize>() -> Result<[u8; SIZE]> {
 }
 
 impl Config {
-    pub fn new(name: &str, trust: Trust, protocols: Vec<String>) -> Self {
+    pub fn new(name: &str, trust: Trust, protocols: Vec<String>, look: Look) -> Self {
         let name = Some(name.trim_end_matches('.').to_owned())
             .filter(|name| name.parse::<IpAddr>().is_err() && !name.is_empty());
-        Self { name, trust, protocols, memory: RefCell::default(), modest: Cell::default() }
+        let (memory, modest) = (RefCell::default(), Cell::default());
+        Self { name, trust, protocols, look, least: 0x0303, cover: None, memory, modest }
+    }
+
+    pub fn with(mut self, least: u16, cover: Option<Cover>) -> Self {
+        (self.least, self.cover) = (least, cover);
+        self
+    }
+
+    /// The name that the server gets to hear.
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
     }
 
     pub fn is_reality(&self) -> bool {
@@ -173,9 +192,14 @@ impl Config {
         *self.memory.borrow_mut() = Memory::default();
     }
 
-    /// Whether these certificates show that this is the right server.
-    fn check(&self, chain: &[CertificateDer]) -> Result<()> {
-        let Trust::Names { names, pins } = &self.trust else { bail!("the server shows something unexpected") };
+    /// Whether these certificates show that this is the right server, or if it is not, the one with the name
+    /// `other`.
+    pub fn check(&self, chain: &[CertificateDer], other: Option<&str>) -> Result<()> {
+        let Trust::Names { names, pins, own, only_own } = &self.trust else {
+            bail!("the server shows something unexpected");
+        };
+        let other = other.map(|name| vec![name.to_owned()]);
+        let (is_other, names) = (other.is_some(), other.as_ref().unwrap_or(names));
         let mut seen = digest::Context::new(&SHA256);
         for certificate in chain {
             seen.update(&(certificate.len() as u32).to_be_bytes());
@@ -183,7 +207,7 @@ impl Config {
         }
         let seen: [u8; 32] = seen.finish().as_ref().try_into()?;
         let now = sys::time();
-        if self.memory.borrow().trusted.is_some_and(|(known, until)| known == seen && now < until) {
+        if !is_other && self.memory.borrow().trusted.is_some_and(|(known, until)| known == seen && now < until) {
             return Ok(());
         }
         let leaf = chain.first().context("the server shows no certificate")?;
@@ -191,37 +215,76 @@ impl Config {
             let hash = digest::digest(&SHA256, certificate);
             pins.iter().any(|pin| pin == hash.as_ref())
         };
-        if !is_pinned(leaf) {
+        if is_other || !is_pinned(leaf) {
             let authority = chain[1..].iter().find(|certificate| is_pinned(certificate));
-            let anchors = match authority {
+            let mut anchors = match authority {
                 Some(authority) => vec![anchor_from_trusted_cert(authority).map_err(explain)?.to_owned()],
-                None if pins.is_empty() => roots(chain)?,
+                None if *only_own => Vec::new(),
+                None if pins.is_empty() || is_other => roots(chain)?,
                 None => bail!("the server shows another certificate than the expected one"),
             };
+            let own = if authority.is_none() { &own[..] } else { &[] };
+            for certificate in own {
+                anchors.push(anchor_from_trusted_cert(certificate).map_err(explain)?.to_owned());
+            }
             let certificate = EndEntityCert::try_from(leaf).map_err(explain)?;
-            certificate
-                .verify_for_usage(
-                    ALL_VERIFICATION_ALGS,
-                    &anchors,
-                    &chain[1..],
-                    UnixTime::now(),
-                    KeyUsage::server_auth(),
-                    None,
-                    None,
-                )
-                .map_err(explain)?;
+            let result = certificate.verify_for_usage(
+                ALL_VERIFICATION_ALGS,
+                &anchors,
+                &chain[1..],
+                UnixTime::now(),
+                KeyUsage::server_auth(),
+                None,
+                None,
+            );
+            match result {
+                // It vouches for itself. Everything but this was looked at before.
+                Err(webpki::Error::CaUsedAsEndEntity | webpki::Error::UnknownIssuer) if own.contains(leaf) => {}
+                result => drop(result.map_err(explain)?),
+            }
             let fits = |name: &String| {
                 ServerName::try_from(name.as_str())
                     .is_ok_and(|name| certificate.verify_is_valid_for_subject_name(&name).is_ok())
             };
             ensure!(names.iter().any(fits), "the certificate of the server is not for {}", names.join(", "));
         }
-        self.memory.borrow_mut().trusted = Some((seen, now + TRUSTED));
+        if !is_other {
+            self.memory.borrow_mut().trusted = Some((seen, now + TRUSTED));
+        }
         Ok(())
     }
 }
 
-fn explain(error: webpki::Error) -> anyhow::Error {
+/// The certificates in a file.
+pub fn authorities(text: &[u8]) -> Result<Vec<CertificateDer<'static>>> {
+    let all =
+        CertificateDer::pem_slice_iter(text).collect::<Result<Vec<_>, _>>().map_err(|error| anyhow!("{error}"))?;
+    for certificate in &all {
+        anchor_from_trusted_cert(certificate).map_err(explain)?;
+    }
+    Ok(all)
+}
+
+/// Unpacks certificates.
+fn unpack(way: usize, size: usize, packed: &[u8]) -> Result<Vec<u8>> {
+    ensure!(size <= LONGEST, "the certificates are too long");
+    let mut plain = Vec::with_capacity(size);
+    let mut read = |from: &mut dyn Read| from.take(size as u64 + 1).read_to_end(&mut plain).map(|_| ());
+    let result = match way {
+        1 => decompress_to_vec_zlib_with_limit(packed, size).map(|all| plain = all).map_err(|error| anyhow!("{error}")),
+        2 => read(&mut Decompressor::new(packed, 4096)).map_err(Into::into),
+        3 => match StreamingDecoder::new(packed) {
+            Ok(mut decoder) => read(&mut decoder).map_err(Into::into),
+            Err(error) => Err(anyhow!("{error}")),
+        },
+        _ => bail!("the certificates are packed in an unknown way"),
+    };
+    result.context("unpacking the certificates")?;
+    ensure!(plain.len() == size, "the certificates are packed in a wrong way");
+    Ok(plain)
+}
+
+pub fn explain(error: webpki::Error) -> anyhow::Error {
     let text = match &error {
         webpki::Error::UnknownIssuer => "nobody that this phone trusts has signed it",
         webpki::Error::CertExpired { .. } => "it is not valid any more, or the clock of this phone is wrong",
@@ -264,213 +327,6 @@ fn roots(chain: &[CertificateDer]) -> Result<Vec<TrustAnchor<'static>>> {
     Ok(found)
 }
 
-/// The secrets for the exchange of keys. Each group has its own.
-struct Shares {
-    plain: [u8; 32],
-    hybrid: Option<([u8; 32], Box<DecapsulationKey>)>,
-    curve: Option<(u16, EphemeralPrivateKey)>,
-}
-
-fn exchange(secret: [u8; 32], theirs: &[u8]) -> Result<[u8; 32]> {
-    let shared = x25519(secret, theirs.try_into().ok().context("the key of the server has a wrong size")?);
-    ensure!(shared != [0; 32], "the key of the server is of no use");
-    Ok(shared)
-}
-
-impl Shares {
-    fn new(small: bool) -> Result<Self> {
-        let hybrid =
-            if small { None } else { Some((random()?, Box::new(DecapsulationKey::from_seed(random::<64>()?.into())))) };
-        Ok(Self { plain: random()?, hybrid, curve: None })
-    }
-
-    /// What the server gets to know: groups with keys.
-    fn public(&self) -> Result<Vec<(u16, Vec<u8>)>> {
-        if let Some((group, key)) = &self.curve {
-            return Ok(vec![(*group, key.compute_public_key().ok().context("a key is wrong")?.as_ref().to_vec())]);
-        }
-        let mut shares = Vec::new();
-        if let Some((secret, key)) = &self.hybrid {
-            shares.push((
-                HYBRID,
-                [&key.encapsulation_key().to_bytes()[..], &x25519(*secret, X25519_BASEPOINT_BYTES)].concat(),
-            ));
-        }
-        shares.push((X25519, x25519(self.plain, X25519_BASEPOINT_BYTES).to_vec()));
-        Ok(shares)
-    }
-
-    /// Takes another group that the server has asked for.
-    fn change(&mut self, group: u16) -> Result<()> {
-        let algorithm = match group {
-            P256 => &ECDH_P256,
-            P384 => &ECDH_P384,
-            _ => bail!("the server wants keys of another kind: {group:#06x}"),
-        };
-        let key = EphemeralPrivateKey::generate(algorithm, &SystemRandom::new()).ok().context("no random numbers")?;
-        self.curve = Some((group, key));
-        Ok(())
-    }
-
-    fn agree(&mut self, group: u16, theirs: &[u8]) -> Result<Vec<u8>> {
-        match (group, self.curve.take()) {
-            (X25519, None) => exchange(self.plain, theirs).map(|shared| shared.to_vec()),
-            (HYBRID, None) => {
-                let (secret, key) = self.hybrid.take().context("the server takes a key that it did not get")?;
-                let (text, public) =
-                    theirs.split_at_checked(KEM_TEXT).context("the key of the server has a wrong size")?;
-                let shared = key.decapsulate_slice(text).ok().context("the key of the server has a wrong size")?;
-                Ok([&shared[..], &exchange(secret, public)?].concat())
-            }
-            (_, Some((wanted, key))) if wanted == group => {
-                let algorithm = if group == P256 { &ECDH_P256 } else { &ECDH_P384 };
-                let theirs = agreement::UnparsedPublicKey::new(algorithm, theirs);
-                agreement::agree_ephemeral(key, &theirs, <[u8]>::to_vec).ok().context("the key of the server is wrong")
-            }
-            _ => bail!("the server takes a key that it did not get"),
-        }
-    }
-}
-
-fn list(items: impl IntoIterator<Item = u16>) -> Vec<u8> {
-    items.into_iter().flat_map(u16::to_be_bytes).collect()
-}
-
-/// Something with its length in front.
-fn sized(content: &[u8]) -> Vec<u8> {
-    [&(content.len() as u16).to_be_bytes(), content].concat()
-}
-
-/// The first message of a handshake.
-struct Hello {
-    random: [u8; 32],
-    session: Vec<u8>,
-    ciphers: Vec<u8>,
-    extensions: Vec<(u16, Vec<u8>)>,
-    ticket: Option<Ticket>,
-}
-
-impl Hello {
-    /// What Chrome sends, in an order that differs each time. `parameters` are for QUIC. A small one fits into
-    /// one packet, for networks that lose larger ones.
-    fn new(config: &Config, shares: &Shares, small: bool, parameters: Option<Vec<u8>>) -> Result<Self> {
-        let dice = random::<32>()?;
-        // Values without a meaning keep servers from being surprised by new ones.
-        let strange = |at: usize| u16::from(dice[at] & 0xf0 | 0x0a) * 0x0101;
-        let (first, mut last) = (strange(0), strange(1));
-        if first == last {
-            last ^= 0x1010;
-        }
-        let group = strange(2);
-        let usual = [0x1301, 0x1302, 0x1303];
-        // Those of older versions. Whoever chooses one of them is too old for this program.
-        let older = [0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035];
-        let is_quic = parameters.is_some();
-        let older = if is_quic { &[][..] } else { &older };
-
-        let mut extensions = vec![(first, Vec::new())];
-        if let Some(name) = &config.name {
-            extensions.push((SERVER_NAME, sized(&[&[0], &sized(name.as_bytes())[..]].concat())));
-        }
-        let groups = [Some(group), shares.hybrid.as_ref().map(|_| HYBRID), Some(X25519), Some(P256), Some(P384)];
-        extensions.push((GROUPS, sized(&list(groups.into_iter().flatten()))));
-        let is_modest = config.modest.get();
-        let newest = if is_modest { &[][..] } else { &[0x0904, 0x0905, 0x0906] };
-        let schemes = [0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601];
-        extensions.push((SCHEMES, sized(&list([&[strange(3)], newest, &schemes].concat()))));
-        let protocols: Vec<_> =
-            config.protocols.iter().map(|name| [&[name.len() as u8], name.as_bytes()].concat()).collect();
-        if !protocols.is_empty() {
-            extensions.push((PROTOCOLS, sized(&protocols.concat())));
-        }
-        extensions.push((5, vec![1, 0, 0, 0, 0]));
-        extensions.push((18, Vec::new()));
-        extensions.push((27, vec![2, 0, 2]));
-        extensions.push((45, vec![1, 1]));
-        let versions = if is_quic { list([strange(4), 0x0304]) } else { list([strange(4), 0x0304, 0x0303]) };
-        extensions.push((VERSIONS, [&[versions.len() as u8], &versions[..]].concat()));
-        let mut keys = [&list([group, 1])[..], &[0]].concat();
-        for (group, key) in shares.public()? {
-            keys.extend_from_slice(&group.to_be_bytes());
-            keys.extend_from_slice(&sized(&key));
-        }
-        extensions.push((SHARES, sized(&keys)));
-        for name in ["h2", "h3"] {
-            if config.protocols.iter().any(|known| known == name) {
-                extensions.push((SETTINGS, sized(&[&[2], name.as_bytes()].concat())));
-            }
-        }
-        if !is_quic {
-            extensions.push((23, Vec::new()));
-            extensions.push((0xff01, vec![0]));
-            extensions.push((11, vec![1, 0]));
-            extensions.push((35, Vec::new()));
-        }
-        if !small && !is_modest {
-            let ids = ANCHORS.iter().flat_map(|(start, ends)| {
-                ends.iter().map(move |end| [&[start.len() as u8 + 1], *start, &[*end]].concat())
-            });
-            extensions.push((0xca34, sized(&ids.collect::<Vec<_>>().concat())));
-        }
-        // Looks as if the name was encrypted.
-        let public = x25519(random()?, X25519_BASEPOINT_BYTES);
-        let payload = &random::<240>()?[..144 + 32 * usize::from(dice[5] & 3)];
-        extensions.push((0xfe0d, [&[0, 0, 1, 0, 1, dice[6]], &sized(&public)[..], &sized(payload)].concat()));
-        // The first one and the last one keep their places.
-        for at in (2..extensions.len()).rev() {
-            let other = 1 + usize::from(u16::from_be_bytes([dice[7 + at % 12 * 2], dice[8 + at % 12 * 2]])) % at;
-            extensions.swap(at, other);
-        }
-        if let Some(parameters) = parameters {
-            extensions.insert(1, (PARAMETERS, parameters));
-        }
-        extensions.push((last, vec![0]));
-        let ticket = if config.is_reality() || is_quic { None } else { config.ticket() };
-        let session = if is_quic { Vec::new() } else { random::<32>()?.to_vec() };
-        let ciphers = list([strange(7)].into_iter().chain(usual).chain(older.iter().copied()));
-        Ok(Self { random: random()?, session, ciphers, extensions, ticket })
-    }
-
-    /// The whole message. A ticket comes with a proof that we know its secret, for which `before` is what was
-    /// said before this message.
-    fn write(&self, before: Option<&digest::Context>) -> Vec<u8> {
-        let mut out = vec![1, 0, 0, 0, 3, 3];
-        out.extend_from_slice(&self.random);
-        out.push(self.session.len() as u8);
-        out.extend_from_slice(&self.session);
-        out.extend_from_slice(&sized(&self.ciphers));
-        out.extend_from_slice(&[1, 0]);
-        let start = out.len();
-        out.extend_from_slice(&[0, 0]);
-        for (kind, content) in &self.extensions {
-            out.extend_from_slice(&kind.to_be_bytes());
-            out.extend_from_slice(&sized(content));
-        }
-        let mut proof = 0;
-        if let Some(Ticket { suite, ticket, added, since, .. }) = &self.ticket {
-            let age = (sys::time().saturating_sub(*since) as u32).wrapping_add(*added);
-            let ticket = sized(&[&sized(ticket)[..], &age.to_be_bytes()].concat());
-            proof = 2 + 1 + suite.size();
-            out.extend_from_slice(&TICKET.to_be_bytes());
-            out.extend_from_slice(&((ticket.len() + proof) as u16).to_be_bytes());
-            out.extend_from_slice(&ticket);
-        }
-        let size = out.len() + proof;
-        out[1..4].copy_from_slice(&((size - 4) as u32).to_be_bytes()[1..]);
-        out[start..start + 2].copy_from_slice(&((size - start - 2) as u16).to_be_bytes());
-        if let Some(Ticket { suite, secret, .. }) = &self.ticket {
-            let early = suite.extract(&suite.zero(), secret.bytes());
-            let key = suite.proof(&suite.derive(&early, "res binder", suite.hash(&[]).as_ref()));
-            let mut seen = before.cloned().unwrap_or_else(|| digest::Context::new(suite.digest));
-            seen.update(&out);
-            let made = hmac::sign(&key, seen.finish().as_ref());
-            out.extend_from_slice(&[0, suite.size() as u8 + 1, suite.size() as u8]);
-            out.extend_from_slice(made.as_ref());
-        }
-        out
-    }
-}
-
 /// Asks a REALITY server for the real thing: hides in the session id that we know its key. Returns the secret
 /// that only the two of us have.
 fn hide(hello: &mut [u8], own: [u8; 32], key: &[u8; 32], id: &[u8; 8]) -> Result<[u8; 32]> {
@@ -486,6 +342,24 @@ fn hide(hello: &mut [u8], own: [u8; 32], key: &[u8; 32], id: &[u8; 8]) -> Result
     cipher.seal_in_place_append_tag(nonce, Aad::from(&*hello), &mut session).ok().context("sealing")?;
     hello[SESSION..SESSION + 32].copy_from_slice(&session);
     Ok(secret)
+}
+
+/// What the first extension of a certificate holds.
+fn first_extension(certificate: &[u8]) -> Option<&[u8]> {
+    fn next<'a>(all: &mut Reader<'a>) -> Option<(u8, &'a [u8])> {
+        let kind = all.number(1)? as u8;
+        let size = match all.number(1)? {
+            size @ 0..=0x7f => size,
+            size @ 0x81..=0x83 => all.number(size - 0x80)?,
+            _ => return None,
+        };
+        Some((kind, all.take(size)?))
+    }
+    let (_, certificate) = next(&mut Reader(certificate))?;
+    let mut parts = Reader(next(&mut Reader(certificate))?.1);
+    let extensions = std::iter::from_fn(|| next(&mut parts)).find(|(kind, _)| *kind == 0xa3)?.1;
+    let mut first = Reader(next(&mut Reader(next(&mut Reader(extensions))?.1))?.1);
+    std::iter::from_fn(|| next(&mut first)).find(|(kind, _)| *kind == 4).map(|(_, content)| content)
 }
 
 /// The key in a certificate if it is one of Ed25519.
@@ -513,6 +387,8 @@ pub enum Progress {
     Again(Vec<u8>),
     /// From now on everything is encrypted with keys from these secrets: ours, and the server's.
     Secrets(Suite, Secret, Secret),
+    /// The server knows only TLS 1.2, which goes on in another way.
+    Old(Box<Old>),
     /// It is done. These messages are for the server, still with the old keys, and then there are new ones.
     Done {
         messages: Vec<u8>,
@@ -537,13 +413,18 @@ pub struct Handshake {
     secret: Option<Secret>,
     client: Option<Secret>,
     server: Option<Secret>,
-    /// The one of REALITY.
+    /// The one of REALITY, and what else it has to prove: both hellos.
     hidden: Option<[u8; 32]>,
+    proven: Vec<u8>,
+    /// Whether the server has found the hello that is inside the other one, if there is one.
+    found: Option<bool>,
+    /// What it says instead: newer keys.
+    newer: Option<Vec<u8>>,
     certificate: Vec<u8>,
     /// The server wants a certificate of us.
     asked: bool,
-    /// It takes settings during the handshake.
-    settings: bool,
+    /// It takes settings during the handshake, under this number.
+    settings: Option<u16>,
     pub protocol: Option<String>,
     /// What the server says about QUIC.
     pub parameters: Option<Vec<u8>>,
@@ -556,14 +437,25 @@ fn extensions<'a>(mut all: Reader<'a>) -> impl Iterator<Item = (u16, &'a [u8])> 
 impl Handshake {
     /// Begins, and returns the first message.
     pub fn new(config: &Rc<Config>, small: bool, parameters: Option<Vec<u8>>) -> Result<(Self, Vec<u8>)> {
-        // A server with REALITY takes nobody without the hybrid.
-        let small = small && !config.is_reality();
-        let shares = Shares::new(small)?;
-        let hello = Hello::new(config, &shares, small, parameters)?;
-        let mut first = hello.write(None);
+        let is_quic = parameters.is_some();
+        // Whoever hides the name shows another one.
+        let key = config.cover.as_ref().map(|cover| cover.0.borrow().clone());
+        let wish = Wish {
+            name: key.as_ref().map(|key| &key.name[..]).or(config.name()),
+            protocols: &config.protocols,
+            // A server with REALITY takes nobody without the hybrid.
+            is_small: small && !config.is_reality(),
+            is_modest: config.modest.get(),
+        };
+        let (mut hello, shares) = Hello::new(&config.look, wish, parameters)?;
+        if let Some(key) = key {
+            hello.lock = Some(Box::new(Lock::new(key, config.name())?));
+        } else if !config.is_reality() && !is_quic && config.look.resumes() {
+            hello.ticket = config.ticket();
+        }
+        let mut first = hello.write(None)?;
         let mut hidden = None;
-        let mut hello = hello;
-        if let Trust::Reality { key, id } = &config.trust {
+        if let Trust::Reality { key, id, .. } = &config.trust {
             hidden = Some(hide(&mut first, shares.plain, key, id)?);
             hello.session = first[SESSION..SESSION + 32].to_vec();
         }
@@ -580,9 +472,12 @@ impl Handshake {
             client: None,
             server: None,
             hidden,
+            proven: Vec::new(),
+            found: None,
+            newer: None,
             certificate: Vec::new(),
             asked: false,
-            settings: false,
+            settings: None,
             protocol: None,
             parameters: None,
         };
@@ -617,20 +512,10 @@ impl Handshake {
             (Wait::Extensions, ENCRYPTED_EXTENSIONS) => {
                 for (kind, content) in extensions(Reader(Reader(body).sized(2).context("the extensions are cut")?)) {
                     match kind {
-                        PROTOCOLS => {
-                            let name = Reader(content)
-                                .sized(2)
-                                .and_then(|names| Reader(names).sized(1))
-                                .context("no protocol")?;
-                            let name = String::from_utf8_lossy(name).into_owned();
-                            ensure!(
-                                self.config.protocols.contains(&name),
-                                "the server chooses {name}, which nobody has offered"
-                            );
-                            self.protocol = Some(name);
-                        }
-                        SETTINGS => self.settings = true,
+                        PROTOCOLS => self.take_protocol(content)?,
+                        SETTINGS | OLD_SETTINGS => self.settings = Some(kind),
                         PARAMETERS => self.parameters = Some(content.to_vec()),
+                        HIDDEN if self.found == Some(false) => self.newer = Some(content.to_vec()),
                         _ => {}
                     }
                 }
@@ -645,14 +530,7 @@ impl Handshake {
                 let mut all = Reader(body);
                 let mut read = || Some((all.number(2)?, all.number(3)?, all.sized(3)?));
                 let (way, size, packed) = read().context("the certificates are cut")?;
-                ensure!(way == 2 && size <= LONGEST, "the certificates are packed in a wrong way");
-                let mut plain = Vec::with_capacity(size);
-                Decompressor::new(packed, 4096)
-                    .take(size as u64 + 1)
-                    .read_to_end(&mut plain)
-                    .context("unpacking the certificates")?;
-                ensure!(plain.len() == size, "the certificates are packed in a wrong way");
-                self.take_certificates(&plain)?;
+                self.take_certificates(&unpack(way, size, packed)?)?;
             }
             (Wait::Proof, CERTIFICATE_VERIFY) => {
                 let mut all = Reader(body);
@@ -668,22 +546,83 @@ impl Handshake {
         Ok(Progress::More)
     }
 
+    fn take_protocol(&mut self, content: &[u8]) -> Result<()> {
+        let name = Reader(content).sized(2).and_then(|names| Reader(names).sized(1)).context("no protocol")?;
+        let name = String::from_utf8_lossy(name).into_owned();
+        ensure!(self.config.protocols.contains(&name), "the server chooses {name}, which nobody has offered");
+        self.protocol = Some(name);
+        Ok(())
+    }
+
+    /// The server knows only TLS 1.2.
+    fn take_old_hello(&mut self, message: &[u8], version: usize, random: &[u8], suite: usize) -> Result<Progress> {
+        ensure!(!self.config.is_reality(), "the site behind REALITY does not know TLS 1.3");
+        ensure!(self.hello.lock.is_none(), "the server does not know TLS 1.3, which hiding its name (ECH) needs");
+        let may_be = |version: u16| self.config.look.knows(version) && self.config.least <= version;
+        ensure!(may_be(0x0303) && !self.hello.session.is_empty(), "the server does not know TLS 1.3");
+        ensure!(version == 0x0303, "the server knows only versions of TLS that are not safe any more");
+        // Whoever knows more says so here if someone on the way has changed our hello.
+        ensure!(!may_be(0x0304) || !random.ends_with(b"DOWNGRD\x01"), "someone on the way prevents TLS 1.3");
+        let suite = Suite::old(suite as u16).context("the server encrypts in a way that is not safe any more")?;
+        let body = &message[4 + 2 + 32..];
+        let all = Reader(body).sized(1).map(|session| Reader(&body[1 + session.len() + 3..]));
+        let mut is_bound = false;
+        for (kind, content) in extensions(Reader(all.and_then(|mut all| all.sized(2)).unwrap_or_default())) {
+            match kind {
+                PROTOCOLS => self.take_protocol(content)?,
+                23 => is_bound = true,
+                _ => {}
+            }
+        }
+        let mut both = [0; 64];
+        both[..32].copy_from_slice(&self.hello.random);
+        both[32..].copy_from_slice(random);
+        self.wait = Wait::Nothing;
+        Ok(Progress::Old(Box::new(Old::new(self.config.clone(), suite, both, [&self.first, message], is_bound))))
+    }
+
+    /// Whether the server has found the hello inside the other one. It shows that with eight bytes at `place`,
+    /// for which `seen` is everything before this message.
+    fn has_found(&self, suite: &Suite, seen: &digest::Context, message: &[u8], place: usize, label: &str) -> bool {
+        let Some((lock, said)) = self.hello.lock.as_ref().zip(message.get(place..place + 8)) else { return false };
+        let mut seen = seen.clone();
+        for part in [&message[..place], &[0; 8], &message[place + 8..]] {
+            seen.update(part);
+        }
+        let mut proof = [0; 8];
+        let secret = suite.extract(&suite.zero(), &lock.random);
+        suite.expand(&secret, label, seen.finish().as_ref(), &mut proof);
+        proof == said
+    }
+
+    /// Notes whether the server has found it. If not, only the hello outside counts.
+    fn decide(&mut self, has_found: bool) {
+        self.found = Some(has_found);
+        if !has_found {
+            self.hello.lock = None;
+        }
+    }
+
     fn take_hello(&mut self, message: &[u8]) -> Result<Progress> {
         let mut all = Reader(&message[4..]);
         let mut read = || Some((all.number(2)?, all.take(32)?, all.sized(1)?, all.number(2)?, all.number(1)?));
-        let (_, random, session, suite, packed) = read().context("the hello of the server is cut")?;
-        let (mut version, mut share, mut cookie, mut chosen) = (0x0303, None, None, None);
+        let (old, random, session, suite, packed) = read().context("the hello of the server is cut")?;
+        let (mut version, mut share, mut cookie, mut chosen, mut sign) = (old, None, None, None, None);
         for (kind, content) in extensions(Reader(all.sized(2).unwrap_or_default())) {
             match kind {
                 VERSIONS => version = Reader(content).number(2).unwrap_or(0),
                 SHARES => share = Some(content),
                 COOKIE => cookie = Some(content),
                 TICKET => chosen = Reader(content).number(2),
+                HIDDEN if content.len() == 8 => sign = Some(content.as_ptr() as usize - message.as_ptr() as usize),
                 _ => {}
             }
         }
-        ensure!(version == 0x0304, "the server does not know TLS 1.3, so it needs Xray");
-        ensure!(session == self.hello.session && packed == 0, "the hello of the server does not fit to ours");
+        ensure!(packed == 0, "the hello of the server does not fit to ours");
+        if version != 0x0304 {
+            return self.take_old_hello(message, version, random, suite);
+        }
+        ensure!(session == self.hello.session, "the hello of the server does not fit to ours");
         let suite = Suite::find(suite as u16).context("the server encrypts in an unknown way")?;
         let mut share = Reader(share.context("the server sends no key")?);
         let group = share.number(2).context("the server sends no key")? as u16;
@@ -692,26 +631,32 @@ impl Handshake {
             ensure!(!self.is_second, "the server wants a third hello");
             self.is_second = true;
             self.suite = Some(suite);
-            let hash = suite.hash(&self.first);
-            let mut seen = digest::Context::new(suite.digest);
-            seen.update(&[HASH, 0, 0, suite.size() as u8]);
-            seen.update(hash.as_ref());
+            let begin = |first: &[u8]| {
+                let mut seen = digest::Context::new(suite.digest);
+                seen.update(&[HASH, 0, 0, suite.size() as u8]);
+                seen.update(suite.hash(first).as_ref());
+                seen
+            };
+            let mut seen = begin(&self.first);
+            if let Some(lock) = &self.hello.lock {
+                let inner = begin(&lock.inner);
+                let label = "hrr ech accept confirmation";
+                self.decide(sign.is_some_and(|place| self.has_found(&suite, &inner, message, place, label)));
+                if self.hello.lock.is_some() {
+                    seen = inner;
+                }
+            }
             seen.update(message);
             self.shares.change(group)?;
             let (group, key) = self.shares.public()?.pop().context("there is no key")?;
-            let key = sized(&[&group.to_be_bytes(), &sized(&key)[..]].concat());
-            self.hello
-                .extensions
-                .iter_mut()
-                .filter(|(kind, _)| *kind == SHARES)
-                .for_each(|(_, content)| content.clone_from(&key));
+            self.hello.set(SHARES, &sized(&[&group.to_be_bytes(), &sized(&key)[..]].concat()));
             if let Some(cookie) = cookie {
-                self.hello.extensions.insert(1, (COOKIE, cookie.to_vec()));
+                self.hello.set(COOKIE, cookie);
             }
             // A ticket counts only for the same hash.
             self.hello.ticket = self.hello.ticket.take().filter(|ticket| ticket.suite.digest == suite.digest);
-            let hello = self.hello.write(Some(&seen));
-            seen.update(&hello);
+            let hello = self.hello.write(Some(&seen))?;
+            seen.update(self.hello.lock.as_ref().map_or(&hello, |lock| &lock.inner));
             self.seen = Some(seen);
             return Ok(Progress::Again(hello));
         }
@@ -725,10 +670,28 @@ impl Handshake {
             (Some(0), Some(ticket)) if ticket.suite.digest == suite.digest => Some(ticket),
             _ => bail!("the server takes a ticket that it did not get"),
         };
-        if self.seen.is_none() {
-            let mut seen = digest::Context::new(suite.digest);
-            seen.update(&self.first);
-            self.seen = Some(seen);
+        let label = "ech accept confirmation";
+        match (&self.seen, &self.hello.lock) {
+            (None, lock) => {
+                let begin = |first: &[u8]| {
+                    let mut seen = digest::Context::new(suite.digest);
+                    seen.update(first);
+                    seen
+                };
+                let inner = lock.as_ref().map(|lock| begin(&lock.inner));
+                let has_found = inner.as_ref().map(|inner| self.has_found(&suite, inner, message, SIGN, label));
+                self.seen = inner.filter(|_| has_found == Some(true)).or_else(|| Some(begin(&self.first)));
+                if let Some(has_found) = has_found {
+                    self.decide(has_found);
+                }
+            }
+            (Some(seen), Some(_)) => {
+                ensure!(self.has_found(&suite, seen, message, SIGN, label), "the server has changed its mind");
+            }
+            _ => {}
+        }
+        if self.wants_proof() {
+            self.proven = [&self.first, message].concat();
         }
         self.first = Vec::new();
         self.see(message);
@@ -744,6 +707,11 @@ impl Handshake {
         (self.secret, self.client, self.server) = (Some(secret), Some(client.clone()), Some(server.clone()));
         self.wait = Wait::Extensions;
         Ok(Progress::Secrets(suite, client, server))
+    }
+
+    /// Whether the server of REALITY has to prove more than others.
+    fn wants_proof(&self) -> bool {
+        matches!(&self.config.trust, Trust::Reality { proof: Some(_), .. })
     }
 
     fn take_certificates(&mut self, body: &[u8]) -> Result<()> {
@@ -764,16 +732,28 @@ impl Handshake {
         }
         let leaf = chain.first().context("the server shows no certificate")?;
         match self.hidden {
-            None => self.config.check(&chain)?,
+            None => {
+                let outer = self.config.cover.as_ref().filter(|_| self.found == Some(false));
+                let outer = outer.map(|cover| cover.0.borrow().name.clone());
+                self.config.check(&chain, outer.as_deref())?;
+            }
             Some(secret) => {
+                let key = hmac::Key::new(HMAC_SHA512, &secret);
                 let is_right = || {
                     let (_, proof) = leaf.split_at_checked(leaf.len().checked_sub(64)?)?;
-                    hmac::verify(&hmac::Key::new(HMAC_SHA512, &secret), ed25519_key(leaf)?, proof).ok()
+                    hmac::verify(&key, ed25519_key(leaf)?, proof).ok()
                 };
                 ensure!(
                     is_right().is_some(),
                     "REALITY does not fit: the server shows the certificate of another site. The password, the short id or the clock is wrong, or someone is in between"
                 );
+                if let Trust::Reality { proof: Some(own), .. } = &self.config.trust {
+                    let signed = [ed25519_key(leaf).unwrap_or_default(), &self.proven].concat();
+                    let signed = hmac::sign(&key, &signed);
+                    let proof = first_extension(leaf).and_then(|proof| Signature::<MlDsa65>::try_from(proof).ok());
+                    let is_right = |proof| VerifyingKey::decode(own).verify_with_context(signed.as_ref(), &[], &proof);
+                    ensure!(proof.is_some_and(is_right), "the server has another key for ML-DSA (mldsa65Verify)");
+                }
             }
         }
         self.certificate = leaf.to_vec();
@@ -813,6 +793,14 @@ impl Handshake {
         };
         let proof = hmac::verify(&suite.proof(server), self.so_far()?.as_ref(), &message[4..]);
         ensure!(proof.is_ok(), "the handshake was changed on its way");
+        if self.found == Some(false) {
+            let newer = self.newer.take().zip(self.config.cover.as_ref());
+            let has_learned = newer.is_some_and(|(list, cover)| cover.learn(&list).is_ok());
+            bail!(
+                "the server has another key for hiding its name (ECH){}",
+                if has_learned { ". The next connection takes that one" } else { ", and does not tell which" }
+            );
+        }
         let (key, nothing) = (suite.proof(client), suite.hash(&[]));
         let last = suite.extract(&suite.derive(secret, "derived", nothing.as_ref()), suite.zero().bytes());
         self.see(message);
@@ -821,9 +809,9 @@ impl Handshake {
         let server = suite.derive(&last, "s ap traffic", seen.as_ref());
 
         let mut messages = Vec::new();
-        if self.settings {
+        if let Some(kind) = self.settings {
             // Ours are empty, like those of Chrome.
-            let [high, low] = SETTINGS.to_be_bytes();
+            let [high, low] = kind.to_be_bytes();
             messages.extend_from_slice(&[ENCRYPTED_EXTENSIONS, 0, 0, 6, 0, 4, high, low, 0, 0]);
         }
         if self.asked {
@@ -849,6 +837,7 @@ pub struct Exchange {
     messages: Vec<u8>,
     /// For what comes from the server, and for what goes there.
     keys: Option<(Suite, Half, Half)>,
+    old: Option<Box<Old>>,
     changed: bool,
     made: Option<Keys>,
 }
@@ -861,7 +850,7 @@ pub struct Done {
 }
 
 /// Puts a message into a record without encryption.
-fn record(out: &mut Vec<u8>, minor: u8, message: &[u8]) {
+pub fn record(out: &mut Vec<u8>, minor: u8, message: &[u8]) {
     for part in message.chunks(tls::LARGEST) {
         out.extend_from_slice(&[tls::HANDSHAKE, 3, minor]);
         out.extend_from_slice(&sized(part));
@@ -873,7 +862,8 @@ impl Exchange {
     pub fn new(config: &Rc<Config>, small: bool, out: &mut Vec<u8>) -> Result<Self> {
         let (handshake, hello) = Handshake::new(config, small, None)?;
         record(out, 1, &hello);
-        Ok(Self { handshake, incoming: Vec::new(), messages: Vec::new(), keys: None, changed: false, made: None })
+        let (incoming, messages) = (Vec::new(), Vec::new());
+        Ok(Self { handshake, incoming, messages, keys: None, old: None, changed: false, made: None })
     }
 
     /// Something old that others on the way look for.
@@ -893,6 +883,21 @@ impl Exchange {
             }
             let record = &mut self.incoming[at..at + size];
             at += size;
+            if let Some(old) = &mut self.old {
+                if record[0] == tls::CHANGE {
+                    ensure!(self.messages.is_empty(), "the server encrypts too early");
+                    old.change()?;
+                    continue;
+                }
+                let (kind, size) = old.open(record)?;
+                match kind {
+                    tls::ALERT => return Err(tls::alert(&record[tls::HEAD..tls::HEAD + size])),
+                    tls::HANDSHAKE => self.messages.extend_from_slice(&record[tls::HEAD..tls::HEAD + size]),
+                    _ => bail!("this is not a handshake"),
+                }
+                self.go_on(out)?;
+                continue;
+            }
             let (kind, content) = match (&mut self.keys, record[0]) {
                 (_, tls::CHANGE) => continue,
                 (Some((_, open, _)), tls::DATA) => {
@@ -907,10 +912,14 @@ impl Exchange {
                 tls::HANDSHAKE => self.messages.extend_from_slice(content),
                 _ => bail!("this is not TLS"),
             }
-            while let Some(size) = tls::message(&self.messages)? {
-                let rest = self.messages.split_off(size);
-                let message = std::mem::replace(&mut self.messages, rest);
+            while self.old.is_none()
+                && let Some(message) = self.next()?
+            {
                 match self.handshake.take(&message)? {
+                    Progress::Old(old) => {
+                        self.old = Some(old);
+                        self.go_on(out)?;
+                    }
                     Progress::More => {}
                     Progress::Again(hello) => {
                         self.change(out);
@@ -936,6 +945,25 @@ impl Exchange {
         Ok(self.made.is_some())
     }
 
+    /// The next complete message.
+    fn next(&mut self) -> Result<Option<Vec<u8>>> {
+        let Some(size) = tls::message(&self.messages)? else { return Ok(None) };
+        let rest = self.messages.split_off(size);
+        Ok(Some(std::mem::replace(&mut self.messages, rest)))
+    }
+
+    /// The same with TLS 1.2.
+    fn go_on(&mut self, out: &mut Vec<u8>) -> Result<()> {
+        while let Some(message) = self.next()? {
+            if let Some(old) = &mut self.old
+                && let Some(keys) = old.take(&message, out)?
+            {
+                self.made = Some(keys);
+            }
+        }
+        Ok(())
+    }
+
     pub fn finish(self) -> Result<Done> {
         Ok(Done {
             keys: self.made.context("the handshake is not complete")?,
@@ -948,6 +976,9 @@ impl Exchange {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::browsers::SCHEMES;
+    use crate::hello::SERVER_NAME;
+    use crate::hello::public;
 
     fn hex(text: &str) -> Vec<u8> {
         let digits: Vec<u8> =
@@ -955,12 +986,17 @@ mod tests {
         digits.chunks(2).map(|pair| pair[0] << 4 | pair[1]).collect()
     }
 
+    fn chrome() -> Look {
+        Look::find("", false).unwrap()
+    }
+
     fn config(trust: Trust, protocols: &[&str]) -> Rc<Config> {
-        Rc::new(Config::new("www.example.com", trust, protocols.iter().map(|name| (*name).to_owned()).collect()))
+        let protocols = protocols.iter().map(|name| (*name).to_owned()).collect();
+        Rc::new(Config::new("www.example.com", trust, protocols, chrome()))
     }
 
     fn names() -> Trust {
-        Trust::Names { names: vec!["www.example.com".into()], pins: Vec::new() }
+        Trust::Names { names: vec!["www.example.com".into()], pins: Vec::new(), own: Vec::new(), only_own: false }
     }
 
     fn parts(hello: &[u8]) -> (Vec<u8>, Vec<(u16, Vec<u8>)>) {
@@ -1016,7 +1052,7 @@ mod tests {
     fn hellos_for_websockets_offer_less() {
         let (_, hello) = Handshake::new(&config(names(), &["http/1.1"]), false, None).unwrap();
         assert!(parts(&hello).1.iter().all(|(kind, _)| *kind != SETTINGS));
-        let address = Rc::new(Config::new("192.0.2.1", names(), Vec::new()));
+        let address = Rc::new(Config::new("192.0.2.1", names(), Vec::new(), chrome()));
         let (_, hello) = Handshake::new(&address, false, None).unwrap();
         assert!(parts(&hello).1.iter().all(|(kind, _)| *kind != SERVER_NAME && *kind != PROTOCOLS));
     }
@@ -1025,11 +1061,11 @@ mod tests {
     #[test]
     fn a_server_recognises_us() {
         let server = random::<32>().unwrap();
-        let trust = Trust::Reality { key: x25519(server, X25519_BASEPOINT_BYTES), id: *b"\x01\x23\0\0\0\0\0\0" };
+        let trust = Trust::Reality { key: public(server), id: *b"\x01\x23\0\0\0\0\0\0", proof: None };
         let (made, mut hello) = Handshake::new(&config(trust, &["h2"]), true, None).unwrap();
         let list = parts(&hello).1;
         let shares = &list.iter().find(|(kind, _)| *kind == SHARES).unwrap().1;
-        let shared = x25519(server, shares[shares.len() - 32..].try_into().unwrap());
+        let shared = exchange(server, &shares[shares.len() - 32..]).unwrap();
         let prk = hmac::sign(&hmac::Key::new(HMAC_SHA256, &hello[6..26]), &shared);
         let key = hmac::sign(&hmac::Key::new(HMAC_SHA256, prk.as_ref()), b"REALITY\x01");
         assert_eq!(made.hidden.unwrap(), key.as_ref());
@@ -1074,22 +1110,5 @@ mod tests {
         let key = suite.proof(&suite.derive(&early, "res binder", suite.hash(&[]).as_ref()));
         let made = hmac::sign(&key, &hex("63224b2e4573f2d3454ca84b9d009a04f6be9e05711a8396473aefa01e924a14"));
         assert_eq!(made.as_ref(), hex("3add4fb2d8fdf822a0ca3cf7678ef5e88dae990141c5924d57bb6fa31b9e5f9d"));
-    }
-
-    #[test]
-    fn keys_of_curves_agree() {
-        let mut ours = Shares::new(true).unwrap();
-        assert!(ours.change(X25519).is_err());
-        ours.change(P256).unwrap();
-        let (group, public) = ours.public().unwrap().pop().unwrap();
-        assert_eq!((group, public.len()), (P256, 65));
-        let theirs = EphemeralPrivateKey::generate(&ECDH_P256, &SystemRandom::new()).unwrap();
-        let their_public = theirs.compute_public_key().unwrap();
-        let shared =
-            agreement::agree_ephemeral(theirs, &agreement::UnparsedPublicKey::new(&ECDH_P256, public), <[u8]>::to_vec)
-                .unwrap();
-        assert_eq!(ours.agree(P256, their_public.as_ref()).unwrap(), shared);
-        assert!(Shares::new(true).unwrap().agree(HYBRID, &[0; 1120]).is_err());
-        assert!(Shares::new(false).unwrap().agree(X25519, &[0; 32]).is_err());
     }
 }

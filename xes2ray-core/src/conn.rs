@@ -13,6 +13,7 @@ use socket2::Socket;
 
 use crate::config::{Host, Http, Server, Transport};
 use crate::core::{self, CONN, Core, FLOW, Timer};
+use crate::crypt::Refused;
 use crate::flow::{Answer, Flow};
 use crate::h3::H3;
 use crate::handshake::{self, Exchange};
@@ -244,7 +245,8 @@ pub struct Conn {
 
 impl Conn {
     fn new(token: Token, server: Rc<Server>, kind: Kind, streams: Streams, flow: Token, now: u64) -> Self {
-        let vision = server.vision.map(|_| Box::new(Vision::new(server.id)));
+        // With an encryption of its own each flow has that.
+        let vision = server.vision.filter(|_| server.crypt.is_none()).map(|_| Box::new(Vision::new(server.id)));
         Self {
             token,
             server,
@@ -437,6 +439,8 @@ impl Conn {
                 }
             }
         } else if self.flow == flow.token {
+            // It may be somewhere else already when this connection ends.
+            self.flow = Token::default();
             self.broken.get_or_insert_with(|| anyhow!("its flow has ended"));
         }
     }
@@ -466,6 +470,23 @@ impl Conn {
         }
     }
 
+    /// The same for something that is not encrypted yet, if it has to be.
+    pub fn say(&mut self, plain: &[u8]) -> Result<()> {
+        let Some(keys) = &mut self.keys else {
+            self.push(plain);
+            return Ok(());
+        };
+        let mut out = Vec::with_capacity(plain.len() + (plain.len() / tls::LARGEST + 1) * (tls::HEAD + tls::TAG + 8));
+        for part in plain.chunks(tls::LARGEST) {
+            keys.put(tls::DATA, part, &mut out);
+        }
+        if keys.is_used_up() {
+            keys.renew(&mut out)?;
+        }
+        self.push(&out);
+        Ok(())
+    }
+
     /// Sends what was kept.
     fn flush(&mut self) -> Result<()> {
         while !self.out.is_empty() && self.writable {
@@ -486,8 +507,8 @@ impl Conn {
     pub fn credit(&mut self, flow: &mut Flow) {
         match &mut self.kind {
             Kind::H2(_) => {
-                if flow.taken >= h2::STREAM_WINDOW / 2 && !flow.downloaded {
-                    h2::allow(&mut self.control, flow.stream, mem::take(&mut flow.taken));
+                if flow.taken >= i64::from(h2::STREAM_WINDOW / 2) && !flow.downloaded {
+                    h2::allow(&mut self.control, flow.stream, mem::take(&mut flow.taken) as u32);
                 }
             }
             Kind::H3(h3) => {
@@ -636,6 +657,10 @@ impl Core {
         stumble();
         match work(self, conn, &mut flow) {
             Ok(()) => self.flows.put(token, flow),
+            Err(error) if error.is::<Refused>() => match flow.crypt.as_mut().and_then(|crypt| crypt.words.take()) {
+                Some(words) => self.say_again(conn, flow, words, &error),
+                None => self.end(Some(conn), *flow, &error),
+            },
             Err(error) => self.end(Some(conn), *flow, &error),
         }
     }
@@ -1110,6 +1135,7 @@ impl Core {
             let other = done.protocol.filter(|protocol| protocol != "h2");
             ensure!(other.is_none(), "the server speaks only {}", other.unwrap_or_default());
         }
+        ensure!(conn.vision.is_none() || !done.keys.is_old(), "Vision needs TLS 1.3, which the server does not know");
         note!(Debug, "TLS with {} is ready after {} ms", conn.server.tag, self.now - conn.since);
         conn.keys = Some(Box::new(done.keys));
         conn.ahead = out;
@@ -1149,14 +1175,22 @@ impl Core {
             if is_web && upgrade.early > 0 {
                 let (mut early, flow) = (Vec::new(), conn.flow);
                 self.serve(conn, flow, |core, _, flow| {
-                    if flow.head.len() < upgrade.early {
+                    let room = match &flow.crypt {
+                        Some(crypt) if crypt.is_ready() => crypt.fit(upgrade.early, 0),
+                        Some(_) => 0,
+                        None => upgrade.early,
+                    };
+                    if flow.head.len() < room {
                         let start = flow.head.len();
                         early = mem::take(&mut flow.head);
-                        early.resize(upgrade.early, 0);
+                        early.resize(room, 0);
                         let count = if flow.readable { unsafe { flow.fetch(&[part(&early[start..])]) }? } else { None };
                         early.truncate(start + count.unwrap_or(0));
                         flow.uploaded = count == Some(0);
                         core.has_sent(flow, &early[start..], early.len() - start);
+                        if let Some(crypt) = &mut flow.crypt {
+                            early = crypt.write(early[..start].to_vec(), &early[start..], || core.dice());
+                        }
                     }
                     Ok(())
                 });

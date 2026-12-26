@@ -18,12 +18,13 @@ use ring::digest::{self, SHA1_FOR_LEGACY_USE_ONLY};
 use serde_json::Value;
 use socket2::{Socket, TcpKeepalive};
 
-use crate::handshake::{self, Trust};
 use crate::hpack::Constant;
 use crate::log::Level;
 use crate::quic::LEAST_ROOM;
 use crate::route::{self, Names, Nets, Rule, Rules, Way};
+use crate::security::{protocols, reality, tls};
 use crate::slab::Token;
+use crate::{crypt, handshake};
 use crate::{h2, qpack, sys};
 
 /// Where the settings of QUIC are.
@@ -256,6 +257,8 @@ pub struct Server {
     pub port: u16,
     pub id: [u8; 16],
     pub vision: Option<Vision>,
+    /// The encryption of VLESS itself.
+    pub crypt: Option<Rc<crypt::Config>>,
     pub transport: Transport,
     pub tls: Option<Rc<handshake::Config>>,
     pub options: Options,
@@ -327,7 +330,7 @@ pub struct NameRule {
 }
 
 /// Refuses settings that are not `known`, unless they are switched off.
-fn only(value: &Value, place: &str, known: &[&str]) -> Result<()> {
+pub fn only(value: &Value, place: &str, known: &[&str]) -> Result<()> {
     for (name, value) in value.as_object().into_iter().flatten() {
         let is_off = match value {
             Value::Null | Value::Bool(false) => true,
@@ -349,16 +352,16 @@ fn usual(value: &Value, place: &str, name: &str, known: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn list(value: &Value) -> impl Iterator<Item = &Value> {
+pub fn list(value: &Value) -> impl Iterator<Item = &Value> {
     value.as_array().into_iter().flatten()
 }
 
 /// Several texts, or a single one.
-fn texts(value: &Value) -> impl Iterator<Item = &str> {
+pub fn texts(value: &Value) -> impl Iterator<Item = &str> {
     value.as_str().into_iter().chain(list(value).filter_map(Value::as_str))
 }
 
-fn text<'a>(value: &'a Value, or: &'a str) -> &'a str {
+pub fn text<'a>(value: &'a Value, or: &'a str) -> &'a str {
     value.as_str().filter(|text| !text.is_empty()).unwrap_or(or)
 }
 
@@ -394,7 +397,7 @@ fn user(text: &str) -> Result<[u8; 16]> {
     hex(text)?.try_into().ok().context("this is no UUID")
 }
 
-fn hex(text: &str) -> Result<Vec<u8>> {
+pub fn hex(text: &str) -> Result<Vec<u8>> {
     let digits = text
         .chars()
         .filter(|letter| *letter != '-' && *letter != ':')
@@ -619,7 +622,10 @@ fn server(outbound: &Value) -> Result<Server> {
     only(outbound, "outbound", &["tag", "protocol", "settings", "streamSettings"])?;
     let (settings, stream) = (&outbound["settings"], &outbound["streamSettings"]);
     only(settings, "settings", &["address", "port", "id", "encryption", "flow", "level", "email"])?;
-    usual(settings, "settings", "encryption", &["none"])?;
+    let crypt = match text(&settings["encryption"], "none") {
+        "none" => None,
+        text => Some(Rc::new(crypt::Config::read(text).context("settings.encryption")?)),
+    };
     let known = [
         "network",
         "method",
@@ -691,8 +697,11 @@ fn server(outbound: &Value) -> Result<Server> {
     let flow = text(&settings["flow"], "");
     let vision = match (flow, &transport) {
         ("", _) => None,
-        ("xtls-rprx-vision", Transport::Raw) if is_secure => Some(Vision { takes_quic: false }),
-        ("xtls-rprx-vision-udp443", Transport::Raw) if is_secure => Some(Vision { takes_quic: true }),
+        ("xtls-rprx-vision" | "xtls-rprx-vision-udp443", transport)
+            if crypt.is_some() || is_secure && matches!(transport, Transport::Raw) =>
+        {
+            Some(Vision { takes_quic: flow.ends_with("-udp443") })
+        }
         _ => bail!("settings.flow {flow} over {network} needs Xray"),
     };
     let tls = is_secure.then(|| if is_real { reality(own, name) } else { tls(own, name, &transport) }).transpose()?;
@@ -712,6 +721,7 @@ fn server(outbound: &Value) -> Result<Server> {
         port,
         id: user(settings["id"].as_str().context("there is no id")?).context("settings.id")?,
         vision,
+        crypt,
         transport,
         tls: tls.map(Rc::new),
         options: options(sockets, "sockopt")?,
@@ -726,79 +736,8 @@ fn server(outbound: &Value) -> Result<Server> {
     })
 }
 
-/// The hello looks like the one of Chrome. Whoever wants to look like something else needs Xray.
-fn looks_like_chrome(settings: &Value, place: &str) -> Result<()> {
-    usual(settings, place, "fingerprint", &["chrome", "random", "unsafe"])
-}
-
-/// What the user wants to speak with the server. Nothing leaves it to us.
-fn protocols(settings: &Value) -> Vec<&str> {
-    let names = texts(&settings["alpn"]).flat_map(|names| names.split(','));
-    names.map(str::trim).filter(|name| !name.is_empty()).collect()
-}
-
-fn tls(settings: &Value, name: &str, transport: &Transport) -> Result<handshake::Config> {
-    let known = [
-        "serverName",
-        "alpn",
-        "fingerprint",
-        "pinnedPeerCertSha256",
-        "verifyPeerCertByName",
-        "enableSessionResumption",
-        "minVersion",
-        "maxVersion",
-    ];
-    only(settings, "tlsSettings", &known)?;
-    looks_like_chrome(settings, "tlsSettings")?;
-    usual(settings, "tlsSettings", "maxVersion", &["1.3"])?;
-    let wanted = protocols(settings);
-    let protocols = match transport {
-        Transport::Http(http) if http.carrier.is_some() => wanted,
-        Transport::Raw if !wanted.is_empty() => wanted,
-        Transport::WebSocket(_) | Transport::Upgrade(_) => vec!["http/1.1"],
-        Transport::Http(http) if http.mode != Mode::Grpc && wanted.len() == 1 && wanted != ["h2"] => {
-            bail!("xhttp over {} needs Xray", wanted[0]);
-        }
-        _ => vec!["h2", "http/1.1"],
-    };
-    let several = |name: &str| {
-        texts(&settings[name])
-            .flat_map(|text| text.split([',', '~']))
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .collect()
-    };
-    let pins: Vec<&str> = several("pinnedPeerCertSha256");
-    let pins =
-        pins.into_iter().map(|pin| hex(pin)?.try_into().ok().context("a wrong SHA-256")).collect::<Result<_>>()?;
-    let mut names: Vec<&str> = several("verifyPeerCertByName");
-    if names.is_empty() {
-        names.push(name);
-    }
-    let names = names.into_iter().map(str::to_owned).collect();
-    Ok(handshake::Config::new(name, Trust::Names { names, pins }, protocols.into_iter().map(str::to_owned).collect()))
-}
-
-fn reality(settings: &Value, name: &str) -> Result<handshake::Config> {
-    only(
-        settings,
-        "realitySettings",
-        &["serverName", "fingerprint", "password", "publicKey", "shortId", "spiderX", "show", "masterKeyLog"],
-    )?;
-    looks_like_chrome(settings, "realitySettings")?;
-    let key = base64(text(&settings["password"], text(&settings["publicKey"], ""))).and_then(|key| key.try_into().ok());
-    let mut id = hex(text(&settings["shortId"], ""))?;
-    ensure!(id.len() <= 8, "realitySettings.shortId is too long");
-    id.resize(8, 0);
-    let trust = Trust::Reality {
-        key: key.context("realitySettings.password is no key")?,
-        id: id.try_into().ok().context("realitySettings.shortId is wrong")?,
-    };
-    Ok(handshake::Config::new(name, trust, vec!["h2".into(), "http/1.1".into()]))
-}
-
 /// Reads base64 as it is used in links.
-fn base64(text: &str) -> Option<Vec<u8>> {
+pub fn base64(text: &str) -> Option<Vec<u8>> {
     let (mut out, mut bits, mut count) = (Vec::new(), 0u32, 0);
     for letter in text.trim_end_matches('=').bytes() {
         let value = match letter {
@@ -1301,9 +1240,7 @@ mod tests {
             json!({ "network": "raw", "finalmask": { "tcp": [{ "type": "fragment" }] } }),
             json!({ "network": "raw", "sockopt": { "dialerProxy": "other" } }),
             json!({ "network": "raw", "sockopt": { "customSockopt": [{ "opt": "1", "network": "tcp4" }] } }),
-            tls(json!({ "fingerprint": "firefox" })),
-            tls(json!({ "echConfigList": "abc" })),
-            tls(json!({ "maxVersion": "1.2" })),
+            tls(json!({ "echConfigList": "https://1.1.1.1/dns-query" })),
         ] {
             let error = server(&with(stream.clone())).err().map(|error| format!("{error:#}")).unwrap_or_default();
             assert!(error.contains("needs Xray"), "{stream}: {error}");

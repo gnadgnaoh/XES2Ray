@@ -3,24 +3,31 @@
 //! can do.
 
 mod api;
+mod blake3;
+mod browsers;
 mod config;
 mod conn;
 mod core;
+mod crypt;
 mod dns;
 mod download;
+mod ech;
 mod flow;
 mod grpc;
 mod h2;
 mod h3;
 mod handshake;
+mod hello;
 mod hpack;
 mod log;
 mod names;
+mod old;
 mod pipe;
 mod qpack;
 mod quic;
 mod rescue;
 mod route;
+mod security;
 mod session;
 mod slab;
 mod sniff;

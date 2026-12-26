@@ -9,6 +9,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use crate::conn::{Conn, Kind, Role};
 use crate::core::{CONN, Core, FLOW};
+use crate::crypt::Found;
 use crate::flow::{Answer, Flow, Near};
 use crate::h2::{self, Frame};
 use crate::hpack::Outcome;
@@ -324,7 +325,16 @@ impl Core {
             unsafe { messages.read(parts, found) }?;
             mem::swap(parts, found);
         }
-        let mut first = skip(&mut flow.answer, parts)?;
+        // It lives until the app has it.
+        let mut plain = Vec::new();
+        let mut first = 0;
+        if flow.crypt.as_ref().is_some_and(|crypt| !crypt.is_bare_down()) {
+            found.clear();
+            self.decrypt(flow, parts, found, &mut plain)?;
+            mem::swap(parts, found);
+        } else {
+            first = skip(&mut flow.answer, parts)?;
+        }
         if let Some(vision) = conn.vision.as_mut().filter(|vision| vision.looks()) {
             found.clear();
             unsafe { vision.read(&parts[first..], found) }?;
@@ -339,15 +349,15 @@ impl Core {
         }
         flow.last = self.now;
         // The rest counts when the app has it.
-        flow.taken += (all - size) as u32;
+        flow.taken += all as i64 - size as i64;
         match flow.near {
             Near::App(_) => self.give(flow, rest)?,
             Near::Session(session) => {
-                flow.taken += size as u32;
+                flow.taken += size as i64;
                 self.datagrams(flow, session, rest)?;
             }
             Near::Names(server) => {
-                flow.taken += size as u32;
+                flow.taken += size as i64;
                 for part in rest {
                     flow.kept.extend_from_slice(unsafe { sys::slice(part) });
                 }
@@ -363,6 +373,45 @@ impl Core {
             flow.timer.deadline = self.now + AFTER_UPLOAD;
         }
         conn.credit(flow);
+        Ok(())
+    }
+
+    /// Takes off the encryption of VLESS, and everything under it. `plain` holds what `found` is about.
+    fn decrypt(
+        &mut self,
+        flow: &mut Flow,
+        parts: &[libc::iovec],
+        found: &mut Vec<libc::iovec>,
+        plain: &mut Vec<Vec<u8>>,
+    ) -> Result<()> {
+        let Some(crypt) = &mut flow.crypt else { return Ok(()) };
+        for piece in parts {
+            let mut data = unsafe { sys::slice(piece) };
+            while !data.is_empty() {
+                let mut one = [part(data)];
+                let made = if crypt.vision.as_ref().is_some_and(|vision| vision.is_bare_down) {
+                    crypt.unveil(mem::take(&mut data))
+                } else {
+                    match crypt.read(&mut data)? {
+                        Some(Found::Data(made)) => Some(made),
+                        Some(Found::Ready) => {
+                            self.again.push((FLOW, flow.token));
+                            continue;
+                        }
+                        None => break,
+                    }
+                };
+                if let Some(made) = made {
+                    one = [part(&made)];
+                    plain.push(made);
+                }
+                let first = skip(&mut flow.answer, &mut one)?;
+                match crypt.vision.as_mut().filter(|vision| vision.looks()) {
+                    Some(vision) => unsafe { vision.read(&one[first..], found) }?,
+                    None => found.extend_from_slice(&one[first..]),
+                }
+            }
+        }
         Ok(())
     }
 

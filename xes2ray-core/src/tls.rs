@@ -1,5 +1,6 @@
 //! TLS 1.3 (RFC 8446): records, and the keys that open and seal them in the place where they are, so that
-//! nothing has to be copied and a connection that is quiet holds no buffers.
+//! nothing has to be copied and a connection that is quiet holds no buffers. Those of TLS 1.2 (RFC 5246) look
+//! a little different.
 
 use std::rc::Rc;
 
@@ -102,6 +103,29 @@ impl Suite {
         Some(Self { id, cipher, digest, hmac })
     }
 
+    /// One of TLS 1.2. The others that browsers still offer are not safe enough.
+    pub fn old(id: u16) -> Option<Self> {
+        let new = match id {
+            0xc02b | 0xc02f => 0x1301,
+            0xc02c | 0xc030 => 0x1302,
+            0xcca9 | 0xcca8 => 0x1303,
+            _ => return None,
+        };
+        Self::find(new).map(|suite| Self { id, ..suite })
+    }
+
+    /// How TLS 1.2 makes secrets: one hash after the other, until it is enough.
+    pub fn stretch(&self, secret: &[u8], label: &str, seed: &[&[u8]], out: &mut [u8]) {
+        let key = hmac::Key::new(self.hmac, secret);
+        let seed = [label.as_bytes(), &seed.concat()].concat();
+        let mut round = hmac::sign(&key, &seed);
+        for part in out.chunks_mut(self.size()) {
+            let made = hmac::sign(&key, &[round.as_ref(), &seed].concat());
+            part.copy_from_slice(&made.as_ref()[..part.len()]);
+            round = hmac::sign(&key, round.as_ref());
+        }
+    }
+
     /// How long a hash is.
     pub fn size(&self) -> usize {
         self.digest.output_len()
@@ -145,11 +169,23 @@ impl Suite {
     }
 }
 
+/// How records look.
+#[derive(Clone, Copy, PartialEq)]
+enum Form {
+    /// Those of TLS 1.3 hide what they are for.
+    New,
+    /// Those of TLS 1.2 do not,
+    Old,
+    /// and with AES each says a part of its nonce.
+    Long,
+}
+
 /// The key of one direction.
 pub struct Half {
     key: LessSafeKey,
     iv: [u8; 12],
     number: u64,
+    form: Form,
 }
 
 impl Half {
@@ -159,7 +195,28 @@ impl Half {
         suite.expand(secret, "key", &[], key);
         suite.expand(secret, "iv", &[], &mut iv);
         let key = UnboundKey::new(suite.cipher, key).ok().context("a key of a wrong size")?;
-        Ok(Self { key: LessSafeKey::new(key), iv, number: 0 })
+        Ok(Self { key: LessSafeKey::new(key), iv, number: 0, form: Form::New })
+    }
+
+    /// One for TLS 1.2. For AES the start of the nonce is shorter.
+    pub fn old(suite: &Suite, key: &[u8], start: &[u8]) -> Result<Self> {
+        let mut iv = [0; 12];
+        iv[..start.len()].copy_from_slice(start);
+        let key = UnboundKey::new(suite.cipher, key).ok().context("a key of a wrong size")?;
+        let form = if start.len() < iv.len() { Form::Long } else { Form::Old };
+        Ok(Self { key: LessSafeKey::new(key), iv, number: 0, form })
+    }
+
+    /// Room for a nonce that a record needs behind its header.
+    fn lead(&self) -> usize {
+        if self.form == Form::Long { 8 } else { 0 }
+    }
+
+    /// What TLS 1.2 protects besides the content.
+    fn around(&self, kind: u8, size: usize) -> [u8; 13] {
+        let mut out = [0, 0, 0, 0, 0, 0, 0, 0, kind, 3, 3, (size >> 8) as u8, size as u8];
+        out[..8].copy_from_slice(&self.number.to_be_bytes());
+        out
     }
 
     fn nonce(&mut self) -> Nonce {
@@ -173,6 +230,9 @@ impl Half {
 
     /// Opens a whole record where it is. Returns its type, and how much it carries behind the header.
     pub fn open(&mut self, record: &mut [u8]) -> Result<(u8, usize)> {
+        if self.form != Form::New {
+            return self.open_old(record);
+        }
         let (head, body) = record.split_at_mut(HEAD);
         ensure!(head[0] == DATA, "a record that is not encrypted");
         let nonce = self.nonce();
@@ -183,8 +243,27 @@ impl Half {
         Ok((plain[end], end))
     }
 
-    /// Seals a record where it is: room for the header, the content, room for the type and the tag.
-    pub fn seal(&mut self, kind: u8, record: &mut [u8]) {
+    fn open_old(&mut self, record: &mut [u8]) -> Result<(u8, usize)> {
+        let (kind, lead) = (record[0], self.lead());
+        let size = record.len().checked_sub(HEAD + lead + TAG).context("a record is cut")?;
+        ensure!(size <= LARGEST, "a record is too large");
+        let around = self.around(kind, size);
+        let mut nonce = self.nonce();
+        if lead > 0 {
+            let said = [&self.iv[..4], &record[HEAD..HEAD + lead]].concat();
+            nonce = Nonce::try_assume_unique_for_key(&said).ok().context("a nonce of a wrong size")?;
+        }
+        let opened = self.key.open_within(nonce, Aad::from(around), &mut record[HEAD..], lead..);
+        opened.ok().context("a record was changed on its way")?;
+        Ok((kind, size))
+    }
+
+    /// Seals a record where it is: room for the header (and what TLS 1.2 needs behind it), the content, room for
+    /// the type and the tag. Returns how long it is. TLS 1.2 leaves one byte of the room.
+    pub fn seal(&mut self, kind: u8, record: &mut [u8]) -> usize {
+        if self.form != Form::New {
+            return self.seal_old(kind, record);
+        }
         let size = record.len() - HEAD;
         let (head, body) = record.split_at_mut(HEAD);
         let (body, tag) = body.split_at_mut(size - TAG);
@@ -194,16 +273,32 @@ impl Half {
         // This fails only for more than 64 GB.
         let made = self.key.seal_in_place_separate_tag(nonce, Aad::from(&*head), body).expect("sealing a record");
         tag.copy_from_slice(made.as_ref());
+        record.len()
+    }
+
+    fn seal_old(&mut self, kind: u8, record: &mut [u8]) -> usize {
+        let (begin, all) = (HEAD + self.lead(), record.len() - 1);
+        let size = all - HEAD;
+        record[..HEAD].copy_from_slice(&[kind, 3, 3, (size >> 8) as u8, size as u8]);
+        record[HEAD..begin].copy_from_slice(&self.number.to_be_bytes()[..begin - HEAD]);
+        let around = self.around(kind, all - TAG - begin);
+        let nonce = self.nonce();
+        let (body, tag) = record[begin..all].split_at_mut(all - TAG - begin);
+        let made = self.key.seal_in_place_separate_tag(nonce, Aad::from(around), body).expect("sealing a record");
+        tag.copy_from_slice(made.as_ref());
+        all
     }
 
     /// Adds a record with `content` to what is sent.
     pub fn put(&mut self, kind: u8, content: &[u8], out: &mut Vec<u8>) {
         let start = out.len();
-        out.reserve(HEAD + content.len() + 1 + TAG);
-        out.extend_from_slice(&[0; HEAD]);
+        let begin = start + HEAD + self.lead();
+        out.reserve(begin - start + content.len() + 1 + TAG);
+        out.resize(begin, 0);
         out.extend_from_slice(content);
         out.resize(out.len() + 1 + TAG, 0);
-        self.seal(kind, &mut out[start..]);
+        let size = self.seal(kind, &mut out[start..]);
+        out.truncate(start + size);
     }
 }
 
@@ -234,6 +329,17 @@ impl Keys {
         })
     }
 
+    /// Those of TLS 1.2, which stay the same.
+    pub fn old(suite: Suite, open: Half, seal: Half) -> Self {
+        let none = Secret::new(&[]);
+        Self { suite, open, seal, server: none.clone(), client: none, tickets: None, kept: Vec::new() }
+    }
+
+    /// Whether this is TLS 1.2.
+    pub fn is_old(&self) -> bool {
+        self.seal.form != Form::New
+    }
+
     pub fn open(&mut self, record: &mut [u8]) -> Result<(u8, usize)> {
         let (kind, size) = self.open.open(record)?;
         if kind == DATA && !self.kept.is_empty() {
@@ -253,17 +359,17 @@ impl Keys {
         is_end
     }
 
-    pub fn seal(&mut self, kind: u8, record: &mut [u8]) {
-        self.seal.seal(kind, record);
+    pub fn seal(&mut self, kind: u8, record: &mut [u8]) -> usize {
+        self.seal.seal(kind, record)
     }
 
     pub fn put(&mut self, kind: u8, content: &[u8], out: &mut Vec<u8>) {
         self.seal.put(kind, content, out);
     }
 
-    /// The same key must not be used for much more than this (RFC 8446, 5.5).
+    /// The same key must not be used for much more than this (RFC 8446, 5.5). TLS 1.2 has no other one.
     pub fn is_used_up(&self) -> bool {
-        self.seal.number > 1 << 24
+        self.seal.number > 1 << 24 && !self.is_old()
     }
 
     /// Takes a new key for what we send.
@@ -281,6 +387,9 @@ impl Keys {
             let rest = self.kept.split_off(size);
             let message = std::mem::replace(&mut self.kept, rest);
             match message[..] {
+                // The server would like to begin again, which nobody has to.
+                [0, ..] if self.is_old() => {}
+                _ if self.is_old() => bail!("an unexpected message {}", message[0]),
                 [4, ..] => {
                     if let Some((config, secret)) = &self.tickets {
                         config.remember(&self.suite, secret, &message[4..]);
@@ -371,6 +480,44 @@ mod tests {
         client.put(ALERT, &[1, 0], &mut end);
         assert_eq!((end.len(), &end[..5]), (24, &[23, 3, 3, 0, 19][..]));
         assert!(server.is_end(&end) && !server.is_end(&end));
+    }
+
+    /// What one side seals, the other one can open.
+    #[test]
+    fn old_records_survive() {
+        for (id, iv) in [(0xc02f, 4), (0xc030, 4), (0xcca8, 12)] {
+            let suite = Suite::old(id).unwrap();
+            let half = || Half::old(&suite, &[7; 32][..suite.cipher.key_len()], &[9; 12][..iv]).unwrap();
+            let mut client = Keys::old(suite, half(), half());
+            for text in [&b"hello"[..], b"", &[1; LARGEST]] {
+                let mut record = vec![5];
+                client.put(DATA, text, &mut record);
+                assert_eq!(record.len() - 1, HEAD + client.seal.lead() + text.len() + TAG);
+                assert_eq!(size(&record[1..]).unwrap(), record.len() - 1);
+                let mut wrong = record[1..].to_vec();
+                *wrong.last_mut().unwrap() ^= 1;
+                assert!(half().open(&mut wrong).is_err());
+                assert_eq!(client.open(&mut record[1..]).unwrap(), (DATA, text.len()));
+                assert_eq!(record[1 + HEAD..][..text.len()], *text);
+            }
+            assert!(!client.is_used_up() && client.handshake(&[0, 0, 0, 0], &mut Vec::new()).is_ok());
+            assert!(client.handshake(&[24, 0, 0, 1, 0], &mut Vec::new()).is_err());
+        }
+        assert!(Suite::old(0xc013).is_none() && Suite::old(0x1301).is_none());
+    }
+
+    /// A well-known example, which was published on the list of the IETF for TLS.
+    #[test]
+    fn secrets_are_stretched() {
+        let mut out = [0; 100];
+        let secret = hex("9bbe436ba940f017b17652849a71db35");
+        let seed = hex("a0ba9f936cda311827a6f796ffd5198c");
+        Suite::old(0xc02f).unwrap().stretch(&secret, "test label", &[&seed], &mut out);
+        assert_eq!(
+            out.to_vec(),
+            hex("e3f229ba727be17b8d122620557cd453c2aab21d07c3d495329b52d4e61edb5a6b301791e90d35c9c9a46b4e14baf9af0fa022f7
+                 077def17abfd3797c0564bab4fbc91666e9def9b97fce34f796789baa48082d122ee42c5a72e5a5110fff70187347b66")
+        );
     }
 
     #[test]
