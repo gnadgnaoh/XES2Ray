@@ -75,6 +75,14 @@ pub enum Answer {
     Left(usize),
 }
 
+/// A part of an upload that has to be said again.
+pub struct Repeat {
+    /// Where it was before.
+    pub post: (Token, u32),
+    pub words: Vec<u8>,
+    pub tries: u8,
+}
+
 pub struct Flow {
     pub token: Token,
     pub near: Near,
@@ -134,6 +142,8 @@ pub struct Flow {
     /// each with its connection and its stream, or nothing if it is confirmed.
     pub number: u32,
     pub posts: VecDeque<Option<(Token, u32)>>,
+    /// Those whose connection is gone.
+    pub repeat: Vec<Repeat>,
     pub next: u64,
     pub since: u64,
     pub last: u64,
@@ -192,6 +202,7 @@ impl Flow {
             session: [0; 16],
             number: 0,
             posts: VecDeque::new(),
+            repeat: Vec::new(),
             next: 0,
             since: now,
             last: now,
@@ -217,12 +228,19 @@ impl Flow {
         while self.posts.front().is_some_and(Option::is_none) {
             self.posts.pop_front();
         }
+        if self.sent.is_none() {
+            // It cannot start again, but its next part may have to look for a connection.
+            self.moves = 0;
+        }
     }
 
     /// Whether it may begin once more on another connection, as nobody can have noticed anything of it.
     pub fn may_move(&self, conn: &Conn) -> bool {
         // The server may have closed the connection because of what was sent.
-        let is_good = |sent: &Vec<u8>| self.moves < MOVES && (sent.is_empty() || self.moves == 0 && !conn.ended);
+        // If it has two connections, both may be of no use.
+        let has_two = self.server.as_ref().is_some_and(|server| server.down.is_some() || server.old_web.get());
+        let most = if has_two { 2 } else { 1 };
+        let is_good = |sent: &Vec<u8>| self.moves < MOVES && (sent.is_empty() || self.moves < most && !conn.ended);
         !(conn.is_final || self.uploaded || self.downloaded) && self.sent.as_ref().is_some_and(is_good)
     }
 
@@ -463,8 +481,18 @@ impl Core {
                 }
             }
         }
-        let is_waiting =
-            |flow: &&mut Flow| flow.stage == Stage::Open && !flow.uploaded && (flow.readable || !flow.head.is_empty());
+        let other = self.flows.get(token).filter(|flow| flow.stream == 0 && flow.conn != flow.lane);
+        if let Some(conn) = other.map(|flow| flow.conn) {
+            // The answer comes from another connection, where nobody has asked for it yet.
+            self.on(conn, |core, conn| {
+                core.serve(conn, token, Self::upload);
+                Ok(())
+            });
+        }
+        let is_waiting = |flow: &&mut Flow| {
+            let has_more = !flow.uploaded && (flow.readable || !flow.head.is_empty());
+            flow.stage == Stage::Open && (has_more || !flow.repeat.is_empty())
+        };
         let Some(flow) = self.flows.get(token).filter(is_waiting) else { return };
         let lane = flow.lane;
         if self.conns.get(lane).is_some() {
@@ -788,6 +816,7 @@ impl Core {
         (flow.stream, flow.upload, flow.window, flow.taken) = (0, 0, 0, 0);
         (flow.number, flow.next) = (0, 0);
         flow.posts.clear();
+        flow.repeat.clear();
         Ok(())
     }
 

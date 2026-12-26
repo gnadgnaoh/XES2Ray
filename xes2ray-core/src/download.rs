@@ -79,6 +79,7 @@ impl Core {
             // What was kept is not the start of a record then.
             self.content(conn, &inbox[..start])?;
             self.deliver(conn);
+            self.close_web(conn);
             conn.ended = true;
             bail!("the server has closed the connection");
         }
@@ -223,6 +224,9 @@ impl Core {
             tls::ALERT => {
                 self.deliver(conn);
                 conn.ended = content.last() == Some(&0);
+                if conn.ended {
+                    self.close_web(conn);
+                }
                 Err(tls::alert(content))
             }
             _ => bail!("a record of an unknown type"),
@@ -260,6 +264,7 @@ impl Core {
                 Ok(())
             }
             Kind::H3(_) => bail!("this belongs to no request"),
+            Kind::H1(_) => self.hear_web(conn, data),
             Kind::H2(h2) => {
                 let mut frames = mem::take(&mut h2.frames);
                 let mut result = Ok(());

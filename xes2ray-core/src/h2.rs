@@ -41,6 +41,17 @@ pub fn put(out: &mut Vec<u8>, kind: u8, flags: u8, stream: u32, body: &[u8]) {
 }
 
 /// Allows the server to send `count` more on a stream, or on the whole connection.
+/// Fields of a request, however many there are.
+pub fn put_fields(out: &mut Vec<u8>, stream: u32, block: &[u8], is_last: bool) {
+    let mut kind = HEADERS;
+    let mut parts = block.chunks(LARGEST).peekable();
+    while let Some(part) = parts.next() {
+        let last = if is_last && kind == HEADERS { END_STREAM } else { 0 };
+        put(out, kind, last | if parts.peek().is_none() { END_HEADERS } else { 0 }, stream, part);
+        kind = CONTINUATION;
+    }
+}
+
 pub fn allow(out: &mut Vec<u8>, stream: u32, count: u32) {
     put(out, WINDOW, 0, stream, &count.to_be_bytes());
 }

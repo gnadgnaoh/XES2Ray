@@ -15,9 +15,10 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use quinn_proto::congestion::{BbrConfig, NewRenoConfig};
 use quinn_proto::{TransportConfig, VarInt};
 use ring::digest::{self, SHA1_FOR_LEGACY_USE_ONLY};
-use serde_json::Value;
+use serde_json::{Value, json};
 use socket2::{Socket, TcpKeepalive};
 
+use crate::ask::{self, Habits, Spot};
 use crate::hpack::Constant;
 use crate::log::Level;
 use crate::quic::LEAST_ROOM;
@@ -204,6 +205,9 @@ pub struct Http {
     pub authority: Constant,
     pub constant: Constant,
     pub carrier: Option<Carrier>,
+    /// How requests are made, and whether that is the usual way, for which there is a faster one.
+    pub habits: Habits,
+    pub is_usual: bool,
     /// Whether an upload pretends to be gRPC.
     pub grpc: bool,
     pub padding: (u64, u64),
@@ -237,6 +241,18 @@ pub enum Transport {
     Http(Box<Http>),
 }
 
+impl Http {
+    /// Whether the answer comes in a request of its own.
+    pub fn is_split(&self) -> bool {
+        matches!(self.mode, Mode::Packets | Mode::Halves)
+    }
+
+    /// Whether what an upload says is among the fields of its request.
+    pub fn is_hidden(&self) -> bool {
+        self.mode == Mode::Packets && self.habits.data.is_some()
+    }
+}
+
 impl Transport {
     pub fn http(&self) -> Option<&Http> {
         if let Self::Http(http) = self { Some(http) } else { None }
@@ -260,6 +276,10 @@ pub struct Server {
     /// The encryption of VLESS itself.
     pub crypt: Option<Rc<crypt::Config>>,
     pub transport: Transport,
+    /// Where answers come from, if that is another server.
+    pub down: Option<Rc<Server>>,
+    /// The server speaks only HTTP/1.1.
+    pub old_web: Cell<bool>,
     pub tls: Option<Rc<handshake::Config>>,
     pub options: Options,
     pub v4: bool,
@@ -576,6 +596,8 @@ fn options(value: &Value, place: &str) -> Result<Options> {
         "tcpWindowClamp",
         "tcpMaxSeg",
         "interface",
+        // Whether these are also for the server with the answers.
+        "penetrate",
     ];
     only(value, place, &known)?;
     let amount = |name: &str| value[name].as_u64().map(|number| number as u32).filter(|number| *number > 0);
@@ -659,6 +681,7 @@ fn server(outbound: &Value) -> Result<Server> {
     let is_secure = security != "none";
     let name = text(&own["serverName"], address);
     let network = text(&stream["network"], text(&stream["method"], "raw"));
+    let mut down = None;
     let transport = match network {
         "raw" | "tcp" => {
             for settings in [&stream["rawSettings"], &stream["tcpSettings"]] {
@@ -681,7 +704,7 @@ fn server(outbound: &Value) -> Result<Server> {
             let place = format!("{address}:{port}");
             Transport::Http(Box::new(grpc(&stream["grpcSettings"], if is_real { &place } else { name })?))
         }
-        "xhttp" | "splithttp" if is_secure => {
+        "xhttp" | "splithttp" => {
             // Only then Xray takes HTTP/3, too.
             let is_quic = !is_real && protocols(own) == ["h3"];
             let params = is_quic.then(|| &stream["finalmask"]["quicParams"]);
@@ -690,7 +713,11 @@ fn server(outbound: &Value) -> Result<Server> {
             } else {
                 &stream["splithttpSettings"]
             };
-            Transport::Http(Box::new(http(own, name, is_real, params)?))
+            let own = whole(own);
+            if own["downloadSettings"].is_object() {
+                down = Some(Rc::new(other_server(outbound, &own["downloadSettings"], &stream["sockopt"])?));
+            }
+            Transport::Http(Box::new(http(&own, name, is_real, params)?))
         }
         _ => bail!("streamSettings.network {network} with the security {security} needs Xray"),
     };
@@ -705,6 +732,10 @@ fn server(outbound: &Value) -> Result<Server> {
         _ => bail!("settings.flow {flow} over {network} needs Xray"),
     };
     let tls = is_secure.then(|| if is_real { reality(own, name) } else { tls(own, name, &transport) }).transpose()?;
+
+    // It may be different, which shows when the first connection is there.
+    let is_old = !is_secure || protocols(own) == ["http/1.1"] && text(&own["fingerprint"], "") == "unsafe";
+    let old_web = is_old && transport.http().is_some_and(|http| http.mode != Mode::Grpc);
 
     let sockets = &stream["sockopt"];
     let families = text(&sockets["domainStrategy"], "AsIs").to_lowercase();
@@ -723,6 +754,8 @@ fn server(outbound: &Value) -> Result<Server> {
         vision,
         crypt,
         transport,
+        down,
+        old_web: Cell::new(old_web),
         tls: tls.map(Rc::new),
         options: options(sockets, "sockopt")?,
         v4: !families.ends_with("ipv6"),
@@ -734,6 +767,27 @@ fn server(outbound: &Value) -> Result<Server> {
         small: Cell::default(),
         last: Cell::default(),
     })
+}
+
+/// The server from which answers come if it is another one.
+fn other_server(outbound: &Value, settings: &Value, sockets: &Value) -> Result<Server> {
+    let mut stream = settings.clone();
+    let place = stream.as_object_mut().context("downloadSettings is wrong")?;
+    let (address, port) = (place.remove("address"), place.remove("port"));
+    if sockets["penetrate"] == true {
+        place.insert("sockopt".into(), sockets.clone());
+    }
+    let id = &outbound["settings"]["id"];
+    let made = json!({
+        "protocol": "vless", "tag": outbound["tag"], "streamSettings": stream,
+        "settings": { "address": address, "port": port, "id": id, "encryption": "none" },
+    });
+    let mut made = server(&made).context("downloadSettings")?;
+    match &mut made.transport {
+        Transport::Http(http) if http.mode != Mode::Grpc && made.down.is_none() => http.mode = Mode::Packets,
+        _ => bail!("downloadSettings.network must be xhttp"),
+    }
+    Ok(made)
 }
 
 /// Reads base64 as it is used in links.
@@ -767,6 +821,20 @@ fn fields<'a>(own: &'a Value, usual: &[(&'a str, &'a str)]) -> Vec<(String, Stri
         }
     }
     fields
+}
+
+/// The same as browsers write them in HTTP/1.1.
+fn old_names(fields: &[(String, String)]) -> Vec<(String, String)> {
+    let old = |name: &str| match name {
+        "dnt" => "DNT".into(),
+        name if name.starts_with("sec-ch-") || name.contains(char::is_uppercase) => name.to_owned(),
+        name => {
+            let parts =
+                name.split('-').map(|part| part[..part.len().min(1)].to_uppercase() + part.get(1..).unwrap_or(""));
+            parts.collect::<Vec<_>>().join("-")
+        }
+    };
+    fields.iter().filter(|(name, _)| name != "priority").map(|(name, value)| (old(name), value.clone())).collect()
 }
 
 /// The name of the host in the config, or among the fields.
@@ -869,6 +937,8 @@ fn grpc(settings: &Value, name: &str) -> Result<Http> {
     ];
     Ok(Http {
         mode: Mode::Grpc,
+        habits: Habits::default(),
+        is_usual: true,
         authority: Constant::new(&[(":authority", &origin)], fields.len()),
         constant: Constant::new(&fields, 0),
         carrier: None,
@@ -943,9 +1013,8 @@ fn quic(params: &Value) -> Result<(TransportConfig, Duration, u64)> {
     Ok((made, idle, amount("keepAlivePeriod", 10)?.clamp(2, 60) * 1000))
 }
 
-/// Requests of XHTTP. `params` are for QUIC, if they go over that.
-fn http(settings: &Value, name: &str, is_real: bool, params: Option<&Value>) -> Result<Http> {
-    // These come from elsewhere, and take the place of all the others.
+/// The settings of XHTTP. Those in `extra` come from elsewhere, and take the place of nearly all the others.
+fn whole(settings: &Value) -> Value {
     let mut own = settings.clone();
     if settings["extra"].is_object() {
         own = settings["extra"].clone();
@@ -953,7 +1022,56 @@ fn http(settings: &Value, name: &str, is_real: bool, params: Option<&Value>) -> 
             own[name] = settings[name].clone();
         }
     }
-    let settings = &own;
+    own
+}
+
+/// Where the requests of XHTTP have what, and whether that is as usual.
+fn habits(settings: &Value, mode: Mode, fields: Vec<(String, String)>) -> Result<(Habits, bool)> {
+    let own = |name: &str, or: &str| text(&settings[name], or).to_owned();
+    let place = |kind: &str, key: &str, usual: [&str; 2]| {
+        let kind = own(kind, "path");
+        let usual = if kind == "header" { usual[0] } else { usual[1] };
+        Spot::read(&kind, own(key, usual))
+    };
+    let session =
+        place("sessionIDPlacement", "sessionIDKey", ["X-Session", "x_session"]).context("sessionIDPlacement")?;
+    let number = place("seqPlacement", "seqKey", ["X-Seq", "x_seq"]).context("seqPlacement")?;
+    let is_hidden = settings["xPaddingObfsMode"] == true;
+    let (key, field) = (own("xPaddingKey", "x_padding"), own("xPaddingHeader", "X-Padding"));
+    let padding = match own("xPaddingPlacement", "queryInHeader").as_str() {
+        _ if !is_hidden => Spot::Inside("Referer".into(), "x_padding".into()),
+        "queryInHeader" => Spot::Inside(field, key),
+        "header" => Spot::Header(field),
+        kind @ ("cookie" | "query") => Spot::read(kind, key)?,
+        kind => bail!("xPaddingPlacement {kind} is unknown"),
+    };
+    let is_wordy = is_hidden && settings["xPaddingMethod"] == "tokenish";
+    let data = match own("uplinkDataPlacement", "auto").as_str() {
+        "auto" | "body" => None,
+        kind @ ("header" | "cookie") => {
+            ensure!(mode == Mode::Packets, "uplinkDataPlacement {kind} is only for the mode packet-up");
+            let (key, usual) = if kind == "header" { ("X-Data", (3000, 4000)) } else { ("x_data", (2048, 3072)) };
+            let (from, to) = range(&settings["uplinkChunkSize"], usual)?;
+            let sizes = if to == 0 { usual } else { (from.max(64), to.max(from).max(64)) };
+            Some((Spot::read(kind, own("uplinkDataKey", key))?, sizes))
+        }
+        kind => bail!("uplinkDataPlacement {kind} is unknown"),
+    };
+    let method = own("uplinkHTTPMethod", "POST").to_uppercase();
+    ensure!(method.bytes().all(|byte| byte.is_ascii_uppercase()), "uplinkHTTPMethod {method} is wrong");
+    ensure!(method != "GET" || mode == Mode::Packets, "uplinkHTTPMethod GET is only for the mode packet-up");
+    let length = range(&settings["sessionIDLength"], (0, 0))?;
+    let letters = match text(&settings["sessionIDTable"], "") {
+        "" => Vec::new(),
+        table => ask::letters(table, length)?,
+    };
+    let is_usual = session == Spot::Path && number == Spot::Path && !is_hidden && data.is_none() && method == "POST";
+    let is_usual = is_usual && letters.is_empty();
+    Ok((Habits { method, fields, padding, is_wordy, session, number, data, letters, length }, is_usual))
+}
+
+/// Requests of XHTTP. `params` are for QUIC, if they go over that.
+fn http(settings: &Value, name: &str, is_real: bool, params: Option<&Value>) -> Result<Http> {
     let known = [
         "host",
         "path",
@@ -964,22 +1082,41 @@ fn http(settings: &Value, name: &str, is_real: bool, params: Option<&Value>) -> 
         "scMaxEachPostBytes",
         "scMinPostsIntervalMs",
         "xmux",
+        "xPaddingObfsMode",
+        "xPaddingPlacement",
+        "xPaddingKey",
+        "xPaddingHeader",
+        "xPaddingMethod",
+        "sessionIDPlacement",
+        "sessionIDKey",
+        "sessionIDTable",
+        "sessionIDLength",
+        "seqPlacement",
+        "seqKey",
+        "uplinkDataPlacement",
+        "uplinkDataKey",
+        "uplinkChunkSize",
+        "uplinkHTTPMethod",
+        "downloadSettings",
+        // These are for the library that Xray uses.
+        "h2Params",
         // Only of interest for a server.
         "noSSEHeader",
         "scMaxBufferedPosts",
         "scStreamUpServerSecs",
         "serverMaxHeaderBytes",
-        "uplinkHTTPMethod",
     ];
     only(settings, "xhttpSettings", &known)?;
-    usual(settings, "xhttpSettings", "uplinkHTTPMethod", &["POST"])?;
+    let has_other = settings["downloadSettings"].is_object();
     let mode = match text(&settings["mode"], "auto") {
+        "auto" if is_real && has_other => Mode::Halves,
         "auto" if is_real => Mode::Both,
         "auto" | "packet-up" => Mode::Packets,
         "stream-up" => Mode::Halves,
         "stream-one" => Mode::Both,
-        mode => bail!("xhttpSettings.mode {mode} needs Xray"),
+        mode => bail!("xhttpSettings.mode {mode} is unknown"),
     };
+    ensure!(!has_other || mode != Mode::Both, "downloadSettings are not for the mode stream-one");
     let shared = &settings["xmux"];
     // The last one tells how often a server that is quiet is asked whether it is still there.
     let known = [
@@ -1003,7 +1140,8 @@ fn http(settings: &Value, name: &str, is_real: bool, params: Option<&Value>) -> 
 
     let (path, query) = path_of(settings)?;
     let mut path = escape(&path, "/;,");
-    if !path.ends_with('/') {
+    let is_in_path = |name: &str| text(&settings[name], "path") == "path";
+    if !path.ends_with('/') && (is_in_path("sessionIDPlacement") || is_in_path("seqPlacement")) {
         path.push('/');
     }
     ensure!(path.len() + query.len() < LONGEST, "xhttpSettings.path is too long");
@@ -1020,15 +1158,14 @@ fn http(settings: &Value, name: &str, is_real: bool, params: Option<&Value>) -> 
         ("priority", "u=1, i"),
     ];
     let fields = fields(&settings["headers"], &usual);
-    ensure!(
-        fields.iter().map(|(name, value)| name.len() + value.len() + 8).sum::<usize>() < 1200,
-        "xhttpSettings.headers needs Xray"
-    );
+    let size: usize = fields.iter().map(|(name, value)| name.len() + value.len() + 8).sum();
+    ensure!(size < 12_000, "xhttpSettings.headers are too long");
+    let (habits, is_usual) = habits(settings, mode, old_names(&fields))?;
     let lower: Vec<_> = fields.iter().map(|(name, value)| (name.to_lowercase(), value)).collect();
     let fields: Vec<_> = lower.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
     let origin = host_of(settings, name).to_owned();
     let padding = range(&settings["xPaddingBytes"], (100, 1000))?;
-    ensure!(padding.0 <= padding.1 && padding.1 <= 1000, "xhttpSettings.xPaddingBytes needs Xray");
+    ensure!(padding.0 <= padding.1 && padding.1 <= 4000, "xhttpSettings.xPaddingBytes is wrong or too much");
     let most = range(&settings["scMaxEachPostBytes"], (1_000_000, 1_000_000))?;
     let carrier = params.map(quic).transpose()?.map(|(transport, idle, beat)| Carrier {
         transport: Arc::new(transport),
@@ -1037,8 +1174,13 @@ fn http(settings: &Value, name: &str, is_real: bool, params: Option<&Value>) -> 
         authority: qpack::fields(&[(":authority", &origin)]),
         constant: qpack::fields(&fields),
     });
+    // Servers take only so much in front of the body.
+    let room = number(&settings["serverMaxHeaderBytes"], 8192)?.clamp(4096, 14_000) as usize;
+    let largest = if habits.data.is_some() { room / 2 } else { 64 << 20 };
     Ok(Http {
         mode,
+        habits,
+        is_usual: is_usual && size < 1200 && padding.1 <= 1000,
         authority: Constant::new(&[(":authority", &origin)], fields.len()),
         constant: Constant::new(&fields, 0),
         carrier,
@@ -1048,7 +1190,7 @@ fn http(settings: &Value, name: &str, is_real: bool, params: Option<&Value>) -> 
         grpc: settings["noGRPCHeader"] != true,
         padding,
         // Something of an upload must fit behind the header of VLESS.
-        most: most.1.clamp(4096, 64 << 20) as usize,
+        most: most.1.clamp(2048, largest as u64) as usize,
         pause: range(&settings["scMinPostsIntervalMs"], (30, 30))?.0.min(10_000),
         connections: usize::try_from(connections).unwrap_or(usize::MAX),
         streams: usize::try_from(streams).unwrap_or(usize::MAX),
@@ -1180,6 +1322,13 @@ fn name_server(value: &Value, tag: &str) -> Result<NameServer> {
     })
 }
 
+/// A server for the tests of other modules.
+#[cfg(test)]
+pub fn test_server(stream: Value) -> Server {
+    let settings = json!({ "address": "x.test", "port": 80, "id": "a", "encryption": "none" });
+    server(&json!({ "protocol": "vless", "settings": settings, "streamSettings": stream })).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1235,7 +1384,6 @@ mod tests {
         for stream in [
             json!({ "network": "kcp" }),
             json!({ "network": "ws", "security": "reality" }),
-            json!({ "network": "xhttp" }),
             json!({ "network": "raw", "rawSettings": { "header": { "type": "http" } } }),
             json!({ "network": "raw", "finalmask": { "tcp": [{ "type": "fragment" }] } }),
             json!({ "network": "raw", "sockopt": { "dialerProxy": "other" } }),
@@ -1248,6 +1396,32 @@ mod tests {
         // What is switched off does not matter.
         let stream = json!({ "network": "raw", "sockopt": { "dialerProxy": "", "acceptProxyProtocol": false } });
         assert!(server(&with(stream)).is_ok());
+    }
+
+    #[test]
+    fn answers_can_come_from_somebody_else() {
+        let other = json!({
+            "address": "down.test", "port": "8443", "network": "xhttp", "security": "tls",
+            "xhttpSettings": { "path": "/d", "mode": "stream-one" },
+        });
+        let with_mode = |mode: &str, other: &Value| {
+            let extra = json!({ "downloadSettings": other });
+            let own = json!({ "path": "/u", "mode": mode, "extra": extra });
+            server(&with(
+                json!({ "network": "xhttp", "sockopt": { "penetrate": true, "mark": 7 }, "xhttpSettings": own }),
+            ))
+        };
+        let made = with_mode("auto", &other).unwrap();
+        assert!(made.old_web.get());
+        let down = made.down.unwrap();
+        assert!((down.port, down.options.mark, down.old_web.get()) == (8443, 7, false));
+        assert!(down.transport.http().is_some_and(|http| http.path == "/d/" && http.is_split()));
+        assert!(with_mode("stream-one", &other).is_err());
+        for (name, value) in [("network", json!("ws")), ("address", Value::Null), ("port", json!(0))] {
+            let mut other = other.clone();
+            other[name] = value;
+            assert!(with_mode("auto", &other).is_err(), "{name}");
+        }
     }
 
     #[test]

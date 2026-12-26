@@ -11,10 +11,11 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use quinn_proto::Event;
 use socket2::Socket;
 
-use crate::config::{Host, Http, Server, Transport};
+use crate::config::{Host, Http, Mode, Server, Transport};
 use crate::core::{self, CONN, Core, FLOW, Timer};
 use crate::crypt::Refused;
 use crate::flow::{Answer, Flow};
+use crate::h1::Web;
 use crate::h3::H3;
 use crate::handshake::{self, Exchange};
 use crate::hpack::{Decoder, Kept};
@@ -42,6 +43,8 @@ const SMALL: u64 = 3_600_000;
 /// A connection without requests is closed after that. Nobody on the way remembers one over UDP for long.
 const UNUSED: u64 = 300_000;
 const UNUSED_QUIC: u64 = 30_000;
+/// Over HTTP/1.1 there are many of them, and nobody can ask whether they are still good.
+const UNUSED_WEB: u64 = 60_000;
 /// Flows that follow each other this fast get a connection in advance, which is there for them so long.
 /// Servers of Xray wait for a request for 4 seconds.
 const BURST: u64 = 3_000;
@@ -64,7 +67,7 @@ const SLOWEST_SIGN: u64 = 30_000;
 const UNSENT: u32 = 128 << 10;
 /// How often a flow may look for another connection, how long it waits before that, and how long it tries.
 pub const MOVES: u8 = 5;
-const PAUSE: u64 = 200;
+pub const PAUSE: u64 = 200;
 const PATIENCE: u64 = 5_000;
 
 /// An address of the server that is tried.
@@ -168,6 +171,8 @@ impl H2 {
 }
 
 pub enum Kind {
+    /// It has one request at a time.
+    H1(Box<Web>),
     H2(Box<H2>),
     /// This one has a socket of its own.
     H3(Box<H3>),
@@ -310,17 +315,31 @@ impl Conn {
         }
     }
 
-    /// Whether it may have several requests at once.
+    /// Whether it has requests, which may be from several flows.
     fn is_shared(&self) -> bool {
-        matches!(self.kind, Kind::H2(_) | Kind::H3(_))
+        matches!(self.kind, Kind::H1(_) | Kind::H2(_) | Kind::H3(_))
     }
 
     /// Whether the server takes one more request now.
     pub fn may_open(&mut self) -> bool {
         match &mut self.kind {
+            Kind::H1(_) => self.streams.list.is_empty() && !self.leaving,
             Kind::H3(h3) => h3.may_open(),
             _ => self.streams.list.len() < self.streams.most,
         }
+    }
+
+    /// How many requests it gets at most.
+    fn limit(&self, http: &Http) -> usize {
+        match self.kind {
+            Kind::H1(_) => 1,
+            _ => self.streams.most.saturating_sub(SPARE).min(http.streams),
+        }
+    }
+
+    /// Whether anybody can use it at once.
+    fn is_free(&self) -> bool {
+        self.is_open() && !self.leaving && self.users() == 0
     }
 
     /// Returns the number of a new request, which is still to be sent.
@@ -343,6 +362,8 @@ impl Conn {
     /// Sends nothing more with a request.
     pub fn reset(&mut self, stream: u32) {
         match &mut self.kind {
+            // The server still waits for the rest.
+            Kind::H1(_) => self.leaving = true,
             Kind::H2(_) => h2::reset(&mut self.control, stream),
             Kind::H3(h3) => h3.reset(stream, CANCELLED),
             _ => {}
@@ -356,6 +377,7 @@ impl Conn {
         }
         self.streams.remove(stream);
         match &mut self.kind {
+            Kind::H1(_) => drop(self.broken.get_or_insert_with(|| anyhow!("nobody needs its answer any more"))),
             Kind::H2(_) => h2::reset(&mut self.control, stream),
             Kind::H3(h3) => h3.cancel(stream),
             _ => {}
@@ -389,9 +411,12 @@ impl Conn {
 
     /// Goes on with this flow when the server takes more.
     pub fn wait(&mut self, flow: &mut Flow) {
-        if !flow.waiting {
-            flow.waiting = true;
-            self.waiting[usize::from(!flow.is_urgent())].push_back(flow.token);
+        let list = &mut self.waiting[usize::from(!flow.is_urgent())];
+        // It may wait at two connections if its answer comes from another one.
+        let is_known =
+            if flow.lane == self.token { mem::replace(&mut flow.waiting, true) } else { list.contains(&flow.token) };
+        if !is_known {
+            list.push_back(flow.token);
         }
     }
 
@@ -425,12 +450,15 @@ impl Conn {
 
     /// A flow needs nothing more from this connection. If it `moves`, nothing of it may be left.
     pub fn forget(&mut self, flow: &Flow, moves: bool) {
-        for list in self.waiting.iter_mut().filter(|_| flow.waiting) {
+        for list in self.waiting.iter_mut().filter(|_| flow.waiting || flow.stream == 0) {
             list.retain(|token| *token != flow.token);
         }
         if self.is_shared() {
-            self.cancel(flow.stream, flow.token);
-            self.cancel(flow.upload, flow.token);
+            for (conn, stream) in [(flow.conn, flow.stream), (flow.lane, flow.upload)] {
+                if conn == self.token {
+                    self.cancel(stream, flow.token);
+                }
+            }
             // Over HTTP/2 all parts of an upload are on their way already.
             let is_useful = moves || matches!(self.kind, Kind::H3(_));
             for (conn, stream) in flow.posts.iter().flatten().filter(|_| is_useful) {
@@ -515,6 +543,8 @@ impl Conn {
                 flow.taken = 0;
                 h3.hold(flow.stream, !flow.pending.is_empty());
             }
+            // It may belong to somebody else by now.
+            Kind::H1(_) if self.streams.find(flow.stream).is_none_or(|found| found.0 != flow.token) => {}
             _ => {
                 flow.taken = 0;
                 self.stopped = !flow.pending.is_empty();
@@ -523,7 +553,7 @@ impl Conn {
     }
 
     /// Each stream counts, and each flow that waits for one.
-    fn users(&self) -> usize {
+    pub fn users(&self) -> usize {
         self.streams.list.len() + self.waiting.iter().map(VecDeque::len).sum::<usize>()
     }
 
@@ -632,8 +662,12 @@ impl Core {
                 return self.lose(*conn, &anyhow!("it was used enough"));
             }
             if conn.timer.deadline == 0 {
-                let is_quic = matches!(conn.kind, Kind::H3(_));
-                conn.timer.deadline = self.now + if is_quic { UNUSED_QUIC } else { UNUSED };
+                let time = match conn.kind {
+                    Kind::H1(_) => UNUSED_WEB,
+                    Kind::H3(_) => UNUSED_QUIC,
+                    _ => UNUSED,
+                };
+                conn.timer.deadline = self.now + time;
                 self.arm(&mut conn.timer, CONN, token);
             }
         } else if conn.is_open() && !conn.checking {
@@ -669,26 +703,60 @@ impl Core {
 
     /// Finds a connection for what a flow sends, or starts one. If there is none, it tries again later.
     pub fn find_lane(&mut self, flow: &mut Flow) -> Result<()> {
-        let server = flow.server.clone().context("there is no server")?;
-        // Once something was sent, the answer comes where that went.
-        let is_new = flow.conn == Token::default() || !flow.started;
         flow.waiting = false;
+        self.find_conns(flow).or_else(|error| self.pause(flow).then_some(()).ok_or(error))
+    }
+
+    /// The same for a flow that has a connection, which is of no use for it.
+    pub fn look_elsewhere(&mut self, flow: &mut Flow) -> Result<()> {
+        self.find_lane(flow)?;
+        self.again.push((FLOW, flow.token));
+        Ok(())
+    }
+
+    fn find_conns(&mut self, flow: &mut Flow) -> Result<()> {
+        let server = flow.server.clone().context("there is no server")?;
+        // Over HTTP/1.1 no connection can have both.
+        let is_split = server.down.is_some()
+            || server.old_web.get() && server.transport.http().is_some_and(|http| http.is_split());
+        if is_split && flow.stream == 0 && (flow.conn == flow.lane || !self.conns.is_known(flow.conn)) {
+            self.find_answer(flow)?;
+        }
+        flow.lane = self.find_conn(&server, flow.token)?;
+        // Once something was sent, the answer comes where that went.
+        if !is_split && (flow.conn == Token::default() || !flow.started) {
+            flow.conn = flow.lane;
+        }
+        Ok(())
+    }
+
+    /// Finds a connection for the answer alone, where the flow waits for its turn.
+    pub fn find_answer(&mut self, flow: &mut Flow) -> Result<()> {
+        let server = flow.server.clone().context("there is no server")?;
+        flow.conn = self.find_conn(server.down.as_ref().unwrap_or(&server), flow.token)?;
+        let (token, rank) = (flow.token, usize::from(!flow.is_urgent()));
+        self.on(flow.conn, |_, conn| {
+            conn.waiting[rank].push_back(token);
+            Ok(())
+        });
+        // It may be ready already.
+        self.again.push((FLOW, token));
+        Ok(())
+    }
+
+    fn find_conn(&mut self, server: &Rc<Server>, flow: Token) -> Result<Token> {
         let mut pool = server.pool.take();
         let found = match server.transport.http() {
-            Some(http) => self.pick(&server, http, &mut pool),
-            None => self.own_conn(&server, flow.token, &mut pool),
+            Some(http) => self.pick(server, http, &mut pool),
+            None => self.own_conn(server, flow, &mut pool),
         };
         server.pool.replace(pool);
-        match found {
-            Ok(lane) => {
-                flow.lane = lane;
-                if is_new {
-                    flow.conn = lane;
-                }
-                Ok(())
-            }
-            Err(error) => self.pause(flow).then_some(()).ok_or(error),
-        }
+        found
+    }
+
+    /// Whether there is a connection to this server that has nothing to do.
+    pub fn has_free(&mut self, server: &Server) -> bool {
+        server.pool.borrow().iter().any(|token| self.conns.get(*token).is_some_and(|conn| conn.is_free()))
     }
 
     /// Has a flow look for a connection again in a moment. It may be that there is no network right now.
@@ -751,20 +819,22 @@ impl Core {
         });
         let mut problem = None;
         for is_last in [false, true] {
-            let mut best: Option<((u8, u64), Token)> = None;
+            let mut best: Option<((u8, u64), Token, bool)> = None;
             for &token in pool.iter() {
                 let Some(conn) = self.conns.get(token) else { continue };
-                let (rank, users) = ((conn.distance(time), conn.load(now)), conn.users());
-                if users < conn.streams.most.saturating_sub(SPARE).min(http.streams)
-                    && best.is_none_or(|(least, _)| rank < least)
-                {
-                    best = Some((rank, token));
+                let is_web = matches!(conn.kind, Kind::H1(_));
+                // Those that are not needed any more can end if always the same ones are used.
+                let load = if is_web { time.saturating_sub(conn.heard) } else { conn.load(now) };
+                let rank = (conn.distance(time), load);
+                if conn.users() < conn.limit(http) && best.is_none_or(|(least, ..)| rank < least) {
+                    best = Some((rank, token, is_web));
                 }
             }
             let one_more = match best {
                 None => true,
+                Some((_, _, true)) => false,
                 // If the number is not limited, there is only as much as needed.
-                Some(((distance, load), _)) => {
+                Some(((distance, load), ..)) => {
                     http.connections != usize::MAX && pool.len() < http.connections && load > u64::from(distance == 0)
                 }
             };
@@ -775,9 +845,12 @@ impl Core {
                 }
                 continue;
             }
-            if let Some((_, token)) = best {
+            if let Some((_, token, _)) = best {
                 self.on(token, |core, conn| {
                     conn.streams.flows += 1;
+                    if !conn.is_open() {
+                        conn.timer.deadline = conn.timer.deadline.max(core.now + SETUP);
+                    }
                     core.check(conn);
                     Ok(())
                 });
@@ -789,9 +862,17 @@ impl Core {
 
     /// Asks the server for a sign of life if it was quiet for long.
     pub fn check(&mut self, conn: &mut Conn) {
-        let silence = (self.now + self.asleep).saturating_sub(conn.heard);
+        if let Kind::H1(_) = conn.kind {
+            // There is no way to ask.
+            return;
+        }
         // With QUIC nobody else tells us when a server does not know the connection any more.
         let is_strange = conn.is_strange(Instant::now());
+        self.ask_for_sign(conn, is_strange);
+    }
+
+    fn ask_for_sign(&mut self, conn: &mut Conn, is_strange: bool) {
+        let silence = (self.now + self.asleep).saturating_sub(conn.heard);
         let is_fine = if is_strange { conn.held } else { conn.checking || silence < SILENCE };
         if is_fine || !matches!(conn.phase, Phase::Open) {
             return;
@@ -847,13 +928,20 @@ impl Core {
         for &token in &others {
             let Some(other) = self.conns.get(token).filter(|other| other.distance(time) >= 2) else { continue };
             for (own, others) in conn.waiting.iter_mut().zip(&mut other.waiting) {
-                others.retain(|token| {
-                    let Some(flow) = self.flows.get(*token) else { return false };
-                    if !flow.started {
-                        (flow.conn, flow.lane) = (conn.token, conn.token);
-                        own.push_back(*token);
+                others.retain(|one| {
+                    let Some(flow) = self.flows.get(*one) else { return false };
+                    let is_for_answer = flow.conn == token && flow.stream == 0;
+                    let moves = !flow.started || is_for_answer;
+                    if is_for_answer {
+                        flow.conn = conn.token;
                     }
-                    flow.started
+                    if moves && flow.lane == token {
+                        flow.lane = conn.token;
+                    }
+                    if moves {
+                        own.push_back(*one);
+                    }
+                    !moves
                 });
             }
         }
@@ -928,6 +1016,7 @@ impl Core {
                 let limits = (between(http.requests), between(http.flows), between(http.age));
                 match &http.carrier {
                     Some(carrier) => (Kind::H3(Box::new(H3::new(carrier.beat))), Streams::new(1, limits)),
+                    None if server.old_web.get() => (Kind::H1(Box::default()), Streams::new(1, limits)),
                     None => (Kind::H2(Box::new(H2::new())), Streams::new(2, limits)),
                 }
             }
@@ -1129,12 +1218,7 @@ impl Core {
         }
         let Phase::Handshake(exchange) = mem::replace(&mut conn.phase, Phase::Ready) else { return Ok(()) };
         let done = exchange.finish()?;
-        let is_real = conn.server.tls.as_ref().is_some_and(|config| config.is_reality());
-        if matches!(conn.kind, Kind::H2(_)) && !is_real {
-            // Some servers do not say what they speak.
-            let other = done.protocol.filter(|protocol| protocol != "h2");
-            ensure!(other.is_none(), "the server speaks only {}", other.unwrap_or_default());
-        }
+        self.agree(conn, done.protocol.as_deref())?;
         ensure!(conn.vision.is_none() || !done.keys.is_old(), "Vision needs TLS 1.3, which the server does not know");
         note!(Debug, "TLS with {} is ready after {} ms", conn.server.tag, self.now - conn.since);
         conn.keys = Some(Box::new(done.keys));
@@ -1146,16 +1230,54 @@ impl Core {
         if filled > 0 { self.open(conn, &mut rest, filled) } else { Ok(()) }
     }
 
+    /// The server has chosen a version of HTTP.
+    fn agree(&mut self, conn: &mut Conn, protocol: Option<&str>) -> Result<()> {
+        let server = conn.server.clone();
+        let Some(http) = server.transport.http().filter(|http| http.carrier.is_none()) else { return Ok(()) };
+        let is_grpc = http.mode == Mode::Grpc;
+        let is_old = match protocol {
+            // Those with REALITY take it for granted.
+            _ if server.tls.as_ref().is_some_and(|config| config.is_reality()) => false,
+            Some("h2") => false,
+            Some("http/1.1") if !is_grpc => true,
+            Some(other) => bail!("the server speaks only {other}"),
+            // Some servers do not say what they speak.
+            None => !is_grpc,
+        };
+        server.old_web.set(is_old);
+        if is_old == matches!(conn.kind, Kind::H1(_)) {
+            return Ok(());
+        }
+        let limits = conn.streams.limits;
+        if !is_old {
+            (conn.kind, conn.streams) = (Kind::H2(Box::new(H2::new())), Streams::new(2, limits));
+            return Ok(());
+        }
+        (conn.kind, conn.streams) = (Kind::H1(Box::default()), Streams::new(1, limits));
+        // Now each of those that wait here needs one or two connections for itself.
+        for token in mem::take(&mut conn.waiting).into_iter().flatten() {
+            if let Some(flow) = self.flows.get(token).filter(|flow| !flow.started) {
+                (flow.conn, flow.lane, flow.waiting) = (Token::default(), Token::default(), false);
+                self.again.push((FLOW, token));
+            }
+        }
+        Ok(())
+    }
+
     /// From now on nobody else can read what we send.
     fn secured(&mut self, conn: &mut Conn) -> Result<()> {
         (conn.phase, conn.then, conn.timer.wake) = (Phase::Ready, 0, 0);
         conn.heard = self.now + self.asleep;
         if conn.is_shared() {
             conn.phase = Phase::Open;
-            if let Kind::H2(_) = &conn.kind {
-                h2::preface(&mut conn.control);
+            match &conn.kind {
+                Kind::H1(_) => self.offer(conn),
+                Kind::H2(_) => {
+                    h2::preface(&mut conn.control);
+                    self.take_over(conn);
+                }
+                _ => self.take_over(conn),
             }
-            self.take_over(conn);
             self.resume(conn);
             self.flush_control(conn)
         } else if conn.flow != Token::default() {
@@ -1353,23 +1475,27 @@ impl Core {
         conn.say_goodbye();
         self.conns.release(conn.token);
         conn.server.pool.borrow_mut().retain(|token| *token != conn.token);
-        if conn.users() > 0 && conn.has_begun() {
+        if conn.users() > 0 && conn.has_begun() && matches!(conn.kind, Kind::H3(_)) {
             // Nobody else may have noticed yet that the server is not there, or does not know us any more.
-            for token in conn.server.pool.borrow().clone() {
-                self.on(token, |_, other| {
-                    if let (Kind::H3(h3), Phase::Open) = (&mut other.kind, &other.phase) {
-                        h3.quic()?.ping();
+            let asked = conn.asked + self.asleep;
+            for token in self.conns.tokens() {
+                self.on(token, |core, other| {
+                    let is_same = (other.address, other.server.port) == (conn.address, conn.server.port);
+                    if is_same && matches!(other.kind, Kind::H3(_)) && other.heard <= asked {
+                        core.ask_for_sign(other, true);
                     }
                     Ok(())
                 });
             }
         }
-        // What was sent there is lost.
+        // What was sent there is lost, except for what we can say again.
+        let mut web = if let Kind::H1(web) = &mut conn.kind { mem::take(web) } else { Box::default() };
+        conn.ended &= !web.was_too_late();
         let waiting = mem::take(&mut conn.waiting);
         let streams =
             if conn.is_shared() { mem::take(&mut conn.streams.list) } else { vec![(0, conn.flow, Role::Both)] };
         let mut seen = Vec::new();
-        for (_, token, _) in streams {
+        for (stream, token, role) in streams {
             // A flow may have several streams, but ends or moves only once.
             if seen.contains(&token) {
                 continue;
@@ -1385,18 +1511,39 @@ impl Core {
                 }
                 continue;
             }
+            if !conn.is_final {
+                match self.save(&mut flow, &mut web, (conn.token, stream), role) {
+                    Ok(true) => {
+                        self.flows.put(token, flow);
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        self.end(None, *flow, &error);
+                        continue;
+                    }
+                }
+            }
             self.go_elsewhere(flow, &conn, why);
         }
         for token in waiting.into_iter().flatten() {
             let Some(mut flow) = self.flows.take(token) else { continue };
-            if flow.lane != conn.token {
+            let is_for_answer = flow.conn == conn.token && flow.stream == 0;
+            if flow.lane != conn.token && !is_for_answer {
                 // It is somewhere else already.
                 self.flows.put(token, flow);
-            } else if flow.started && flow.conn != conn.token && !conn.is_final {
+            } else if flow.started && !is_for_answer && !conn.is_final && flow.moves < MOVES {
                 // Only the next part of its upload would have gone here.
                 (flow.lane, flow.waiting) = (Token::default(), false);
+                if conn.has_begun() {
+                    self.again.push((FLOW, token));
+                } else {
+                    flow.moves += 1;
+                    flow.next = self.now + PAUSE * u64::from(flow.moves);
+                    flow.timer.wake = flow.next;
+                    self.arm(&mut flow.timer, FLOW, token);
+                }
                 self.flows.put(token, flow);
-                self.again.push((FLOW, token));
             } else {
                 self.go_elsewhere(flow, &conn, why);
             }
@@ -1431,7 +1578,11 @@ impl Core {
     /// Ends all connections to a server.
     pub fn leave(&mut self, server: &Rc<Server>) {
         for token in self.conns.tokens() {
-            if self.conns.get(token).is_some_and(|conn| Rc::ptr_eq(&conn.server, server)) {
+            let is_one = |conn: &mut Conn| {
+                Rc::ptr_eq(&conn.server, server)
+                    || server.down.as_ref().is_some_and(|down| Rc::ptr_eq(&conn.server, down))
+            };
+            if self.conns.get(token).is_some_and(is_one) {
                 self.on(token, |_, conn| {
                     conn.is_final = true;
                     bail!("another server has taken its place")

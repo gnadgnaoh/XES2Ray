@@ -7,10 +7,12 @@ use std::mem;
 
 use anyhow::{Result, bail, ensure};
 
+use crate::ask;
 use crate::config::{Carrier, Http, Mode};
 use crate::conn::{Conn, Kind, Phase, Role};
 use crate::core::{Core, FLOW};
 use crate::flow::{Flow, Near};
+use crate::h1::LANES;
 use crate::hpack;
 use crate::sys::part;
 use crate::{grpc, h2, h3, qpack, tls, ws};
@@ -47,6 +49,13 @@ pub const AFTER_UPLOAD: u64 = 5_000;
 const FIRST_WORDS: usize = 4096;
 
 static PADDING: [u8; 1000] = [b'X'; 1000];
+
+/// What a request uploads. The data itself is only here if it may have to go among the fields.
+#[derive(Clone, Copy)]
+struct Upload<'a> {
+    size: usize,
+    body: &'a [u8],
+}
 
 /// How data lies in the buffer from which it is sent.
 #[derive(Clone, Copy)]
@@ -96,51 +105,48 @@ impl Layout {
 impl Core {
     /// Sends what the app has written, as far as the server takes it.
     pub fn upload(&mut self, conn: &mut Conn, flow: &mut Flow) -> Result<()> {
-        if flow.lane != conn.token || flow.uploaded {
-            return Ok(());
-        }
         let server = conn.server.clone();
         let http = server.transport.http();
+        if let Some(http) = http
+            && flow.conn == conn.token
+            && flow.stream == 0
+            && http.is_split()
+            && !self.ask_for_answer(conn, flow, http)?
+        {
+            return Ok(());
+        }
+        if flow.lane != conn.token || flow.uploaded && flow.repeat.is_empty() {
+            return Ok(());
+        }
         let packets = http.is_some_and(|http| http.mode == Mode::Packets);
         if http.is_some() && conn.is_open() {
             self.check(conn);
-            if conn.leaving && (packets || !flow.started) {
-                self.find_lane(flow)?;
-                self.again.push((FLOW, flow.token));
-                return Ok(());
+            if conn.leaving && (packets || flow.upload == 0) {
+                return self.look_elsewhere(flow);
             }
         }
         if !conn.is_open() || conn.held && !flow.started {
             conn.wait(flow);
             return Ok(());
         }
-        if let Some(http) = http
-            && flow.stream == 0
-            && matches!(http.mode, Mode::Packets | Mode::Halves)
-        {
-            if !conn.may_open() {
-                conn.wait(flow);
-                return Ok(());
-            }
-            flow.started = true;
-            flow.stream = conn.open(flow, Role::Answer);
-            if let Some(carrier) = &http.carrier {
-                let fields = self.fields(http, carrier, flow, Role::Answer, None);
-                let mut out = Vec::with_capacity(fields.len() + 8);
-                h3::head(&mut out, h3::HEADERS, fields.len());
-                out.extend_from_slice(&fields);
-                conn.h3().write(flow.stream, out, true);
-            } else {
-                let mut control = mem::take(&mut conn.control);
-                self.request(conn, http, &mut control, flow, (flow.stream, Role::Answer), None);
-                conn.control = control;
-            }
+        if !flow.repeat.is_empty() {
+            return self.repeat(conn, flow);
         }
+        let is_web = matches!(conn.kind, Kind::H1(_));
         for _ in 0..TURNS {
             if flow.uploaded || !flow.readable && flow.head.is_empty() {
                 return Ok(());
             }
             if !conn.out.is_empty() {
+                conn.wait(flow);
+                return Ok(());
+            }
+            if is_web && (packets || flow.upload == 0) && !conn.may_open() {
+                // Another connection may take this one, unless it will not be faster.
+                let has_place = flow.posts.len() < LANES;
+                if !packets || has_place && (flow.available() >= MUCH || self.has_free(&server)) {
+                    return self.look_elsewhere(flow);
+                }
                 conn.wait(flow);
                 return Ok(());
             }
@@ -156,7 +162,9 @@ impl Core {
                 return Ok(());
             }
             let carrier = http.and_then(|http| Some((http, http.carrier.as_ref()?)));
-            let is_copied = conn.keys.as_ref().is_some_and(|keys| keys.is_old())
+            let is_copied = is_web
+                || http.is_some_and(|http| !http.is_usual)
+                || conn.keys.as_ref().is_some_and(|keys| keys.is_old())
                 || flow.crypt.as_ref().is_some_and(|crypt| !crypt.is_bare_up());
             let sent = if let Some((http, carrier)) = carrier {
                 self.send_over_quic(conn, flow, http, carrier)?
@@ -173,6 +181,44 @@ impl Core {
         }
         self.again.push((FLOW, flow.token));
         Ok(())
+    }
+
+    /// Asks for the answer of a flow, which comes in a request of its own. Returns whether that is done.
+    fn ask_for_answer(&mut self, conn: &mut Conn, flow: &mut Flow, http: &Http) -> Result<bool> {
+        if conn.is_open() {
+            self.check(conn);
+            if conn.leaving || matches!(conn.kind, Kind::H1(_)) && !conn.may_open() {
+                if flow.lane == conn.token {
+                    self.look_elsewhere(flow)?
+                } else {
+                    self.find_answer(flow)?
+                }
+                return Ok(false);
+            }
+        }
+        if !conn.is_open() || conn.held || !conn.may_open() {
+            conn.wait(flow);
+            return Ok(false);
+        }
+        if flow.lane != conn.token {
+            conn.waiting.iter_mut().for_each(|list| list.retain(|token| *token != flow.token));
+        }
+        flow.started = true;
+        flow.stream = conn.open(flow, Role::Answer);
+        if let Kind::H1(_) = conn.kind {
+            self.ask_web(conn, flow, http)?;
+        } else if let Some(carrier) = &http.carrier {
+            let fields = self.fields(http, carrier, flow, Role::Answer, None);
+            let mut out = Vec::with_capacity(fields.len() + 8);
+            h3::head(&mut out, h3::HEADERS, fields.len());
+            out.extend_from_slice(&fields);
+            conn.h3().write(flow.stream, out, true);
+        } else {
+            let mut control = mem::take(&mut conn.control);
+            self.request(conn, http, &mut control, flow, (flow.stream, Role::Answer), None);
+            conn.control = control;
+        }
+        Ok(true)
     }
 
     /// Whether to wait a moment for the app. What it says will probably follow at once, and can go together
@@ -308,6 +354,9 @@ impl Core {
             self.put_over_quic(conn, flow, http, carrier, [body, &[]]);
             return Ok(());
         }
+        if let (Some(http), Kind::H1(_)) = (http, &conn.kind) {
+            return self.send_web(conn, flow, http, body);
+        }
         let mut out = mem::take(&mut conn.control);
         match http {
             None if matches!(conn.kind, Kind::Ws(_)) => {
@@ -324,11 +373,14 @@ impl Core {
                     grpc::head(&mut message, body.len());
                 }
                 message.extend_from_slice(body);
-                let stream = self.upload_stream(conn, flow, http, &mut out, body.len());
+                let stream = self.upload_stream(conn, flow, http, &mut out, Upload { size: body.len(), body });
+                if http.is_hidden() {
+                    message.clear();
+                }
                 conn.h2().window -= message.len() as i64;
                 flow.window -= message.len() as i64;
                 let is_last = http.mode == Mode::Packets || flow.uploaded;
-                let mut done = 0;
+                let mut done = usize::from(http.is_hidden());
                 while done == 0 || done < message.len() {
                     let size = (message.len() - done).min(tls::LARGEST);
                     let flags = if is_last && done + size == message.len() { h2::END_STREAM } else { 0 };
@@ -342,16 +394,22 @@ impl Core {
         conn.say(&out)
     }
 
-    /// The request that takes the next part of an upload, which has `size` bytes. The fields of a new one are added
-    /// to `out`.
-    fn upload_stream(&mut self, conn: &mut Conn, flow: &mut Flow, http: &Http, out: &mut Vec<u8>, size: usize) -> u32 {
+    /// The request that takes the next part of an upload. The fields of a new one are added to `out`.
+    fn upload_stream(
+        &mut self,
+        conn: &mut Conn,
+        flow: &mut Flow,
+        http: &Http,
+        out: &mut Vec<u8>,
+        upload: Upload,
+    ) -> u32 {
         let packets = http.mode == Mode::Packets;
         if !packets && flow.upload != 0 {
             return flow.upload;
         }
         let role = upload_role(http.mode);
         let stream = conn.open(flow, role);
-        self.request(conn, http, out, flow, (stream, role), packets.then_some(size));
+        self.request(conn, http, out, flow, (stream, role), packets.then_some(upload));
         if packets {
             flow.number += 1;
             flow.posts.push_back(Some((conn.token, stream)));
@@ -409,12 +467,15 @@ impl Core {
     fn put_over_quic(&mut self, conn: &mut Conn, flow: &mut Flow, http: &Http, carrier: &Carrier, parts: [&[u8]; 2]) {
         let packets = http.mode == Mode::Packets;
         let is_new = packets || flow.upload == 0;
-        let all = parts[0].len() + parts[1].len();
+        let size = parts[0].len() + parts[1].len();
+        let all = if http.is_hidden() { 0 } else { size };
         let (mut stream, mut fields) = (flow.upload, Vec::new());
         if is_new {
             let role = upload_role(http.mode);
             stream = conn.open(flow, role);
-            fields = self.fields(http, carrier, flow, role, packets.then_some(all));
+            // Only then somebody wants to have it as a whole.
+            let body = if http.is_usual { Vec::new() } else { parts.concat() };
+            fields = self.fields(http, carrier, flow, role, packets.then_some(Upload { size, body: &body }));
             if packets {
                 flow.number += 1;
                 flow.posts.push_back(Some((conn.token, stream)));
@@ -435,7 +496,7 @@ impl Core {
             parts.iter().for_each(|part| out.extend_from_slice(part));
         }
         conn.h3().write(stream, out, packets || flow.uploaded);
-        conn.note_amount(all, self.now);
+        conn.note_amount(size, self.now);
     }
 
     /// The same as long as Vision hides the sizes.
@@ -531,7 +592,7 @@ impl Core {
                 grpc::head(&mut message, all);
             }
             front.append(&mut conn.control);
-            stream = self.upload_stream(conn, flow, http, &mut front, all);
+            stream = self.upload_stream(conn, flow, http, &mut front, Upload { size: all, body: &[] });
             let size = message.len() + all;
             conn.h2().window -= size as i64;
             flow.window -= size as i64;
@@ -582,7 +643,7 @@ impl Core {
         Ok(())
     }
 
-    /// Adds the fields of a request. `size` is what it uploads, if that is known.
+    /// Adds the fields of a request, and what it uploads if that is known.
     fn request(
         &mut self,
         conn: &mut Conn,
@@ -590,9 +651,19 @@ impl Core {
         out: &mut Vec<u8>,
         flow: &Flow,
         (stream, role): (u32, Role),
-        size: Option<usize>,
+        upload: Option<Upload>,
     ) {
         let is_get = role == Role::Answer;
+        if !http.is_usual {
+            let is_secret = conn.keys.is_some();
+            let is_last = is_get || upload.is_some() && http.is_hidden();
+            let ask = ask::make(http, flow, role, upload.map(|upload| upload.body), is_secret, || self.dice());
+            let mut block = Vec::new();
+            conn.h2().kept.begin(&mut block);
+            conn.h2().kept.end();
+            block.append(&mut ask.packed(&http.origin, is_secret));
+            return h2::put_fields(out, stream, &block, is_last);
+        }
         let begin = out.len();
         out.extend_from_slice(&[0; h2::HEAD]);
         let is_secret = conn.keys.is_some();
@@ -606,8 +677,8 @@ impl Core {
         kept.end();
         if http.mode != Mode::Grpc {
             hpack::field(out, hpack::REFERER, &self.referer(http));
-            if let Some(size) = size {
-                hpack::field(out, hpack::CONTENT_LENGTH, size.to_string().as_bytes());
+            if let Some(upload) = upload {
+                hpack::field(out, hpack::CONTENT_LENGTH, upload.size.to_string().as_bytes());
             } else if !is_get && http.grpc {
                 hpack::field(out, hpack::CONTENT_TYPE, b"application/grpc");
             }
@@ -618,8 +689,12 @@ impl Core {
     }
 
     /// The same fields, as they are written over QUIC.
-    fn fields(&mut self, http: &Http, carrier: &Carrier, flow: &Flow, role: Role, size: Option<usize>) -> Vec<u8> {
+    fn fields(&mut self, http: &Http, carrier: &Carrier, flow: &Flow, role: Role, upload: Option<Upload>) -> Vec<u8> {
         let is_get = role == Role::Answer;
+        if !http.is_usual {
+            let ask = ask::make(http, flow, role, upload.map(|upload| upload.body), true, || self.dice());
+            return ask.packed_for_quic(&http.origin);
+        }
         let mut out = qpack::BEGIN.to_vec();
         qpack::known(&mut out, if is_get { qpack::GET } else { qpack::POST });
         out.extend_from_slice(&carrier.authority);
@@ -627,8 +702,8 @@ impl Core {
         qpack::field(&mut out, qpack::PATH, &path(http, flow, role));
         out.extend_from_slice(&carrier.constant);
         qpack::field(&mut out, qpack::REFERER, &self.referer(http));
-        if let Some(size) = size {
-            qpack::field(&mut out, qpack::CONTENT_LENGTH, size.to_string().as_bytes());
+        if let Some(upload) = upload {
+            qpack::field(&mut out, qpack::CONTENT_LENGTH, upload.size.to_string().as_bytes());
         } else if !is_get && http.grpc {
             qpack::field(&mut out, qpack::CONTENT_TYPE, b"application/grpc");
         }
@@ -689,7 +764,8 @@ fn space(conn: &mut Conn, flow: &Flow, http: Option<&Http>, room: usize, front: 
     let Some(http) = http else { return Some((room, false)) };
     let packets = http.mode == Mode::Packets;
     let is_new = packets || flow.upload == 0;
-    if is_full(conn, flow) || packets && flow.posts.len() >= UPLOADS || is_new && !conn.may_open() {
+    let most = if matches!(conn.kind, Kind::H1(_)) { LANES } else { UPLOADS };
+    if is_full(conn, flow) || packets && flow.posts.len() >= most || is_new && !conn.may_open() {
         return None;
     }
     let front = front + if http.mode == Mode::Grpc { grpc::HEAD } else { 0 };
@@ -706,7 +782,7 @@ fn is_full(conn: &Conn, flow: &Flow) -> bool {
 }
 
 /// What a request with an upload is for.
-fn upload_role(mode: Mode) -> Role {
+pub fn upload_role(mode: Mode) -> Role {
     match mode {
         Mode::Packets => Role::Upload,
         Mode::Halves => Role::Long,
