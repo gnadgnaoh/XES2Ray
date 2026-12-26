@@ -298,11 +298,11 @@ impl Veil {
             }
             "noise" => {
                 only(settings, name, &["noise", "reset", "script"])?;
-                ensure!(text(&settings["script"], "").is_empty(), "noise.script needs Xray");
+                ensure!(text(&settings["script"], "").is_empty(), "noise.script is not supported");
                 let all = list(&settings["noise"]).map(Noise::read).collect::<Result<_>>()?;
                 Self::Noise(all, range(&settings["reset"], (0, 0))?)
             }
-            other => bail!("finalmask.udp {other} needs Xray"),
+            other => bail!("finalmask.udp {other} is not supported"),
         })
     }
 

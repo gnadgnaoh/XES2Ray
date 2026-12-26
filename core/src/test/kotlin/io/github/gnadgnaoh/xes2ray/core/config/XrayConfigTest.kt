@@ -1,7 +1,6 @@
 package io.github.gnadgnaoh.xes2ray.core.config
 
-import io.github.gnadgnaoh.xes2ray.core.Xray
-import io.github.gnadgnaoh.xes2ray.core.check.needsXray
+import io.github.gnadgnaoh.xes2ray.core.complaint
 import io.github.gnadgnaoh.xes2ray.core.link.ID
 import io.github.gnadgnaoh.xes2ray.core.link.REALITY_KEY
 import io.github.gnadgnaoh.xes2ray.core.link.VlessLink
@@ -54,30 +53,31 @@ class XrayConfigTest {
     }
 
     @Test
-    fun `xray accepts every transport`() {
-        for ((name, server) in links) assertNull(name, Xray.complaint(config().of(server)))
+    fun `the cores accept every transport`() {
+        for ((name, server) in links) assertNull(name, complaint(config().of(server)))
     }
 
     @Test
-    fun `xray accepts every mode`() {
-        for (mode in Mode.entries) assertNull(mode.name, Xray.complaint(config(Settings(mode)).of(links.getValue("ws"))))
+    fun `the cores accept every mode`() {
+        for (mode in Mode.entries) assertNull(mode.name, complaint(config(Settings(mode)).of(links.getValue("ws"))))
     }
 
     @Test
-    fun `xray accepts every setting`() {
+    fun `the cores accept every setting`() {
         val settings = listOf(
             Settings(ipv6 = Auto.Off, quic = Auto.On, pushDirect = false, logLevel = LogLevel.None),
-            Settings(dns = Dns(listOf("https://dns.google/dns-query", "tcp://1.1.1.1"), "https+local://1.1.1.1/dns-query", mapOf("a.lan" to "192.168.1.2"))),
+            Settings(dns = Dns(listOf("https://dns.google/dns-query", "tcp://1.1.1.1"), "https://1.1.1.1/dns-query", mapOf("a.lan" to "192.168.1.2"))),
+            Settings(dns = Dns(listOf("9.9.9.9", "h2c://1.1.1.1/dns-query"), "192.168.1.1")),
             Settings(
                 rules = listOf(
                     Rule(Route.Direct, domains = listOf("domain:vn"), ips = listOf("203.0.113.0/24", "2001:db8::/32")),
-                    Rule(Route.Block, domains = listOf("keyword:ads", "full:t.example.com")),
+                    Rule(Route.Block, domains = listOf("keyword:ads", "full:t.example.com", "regexp:^ads?[0-9]*\\.")),
                     Rule(Route.Proxy, ports = "80,8000-9000", network = "tcp"),
                     Rule(Route.Block, enabled = false, domains = listOf("nonsense::")),
                 ),
             ),
         )
-        for (one in settings) assertNull(Xray.complaint(config(one, ipv6 = one.ipv6 != Auto.Off).of(links.getValue("ws"))))
+        for (one in settings) assertNull(complaint(config(one, ipv6 = one.ipv6 != Auto.Off).of(links.getValue("ws"))))
     }
 
     @Test
@@ -89,7 +89,7 @@ class XrayConfigTest {
         assertEquals(listOf("px-xhttp", "hop-vision", "direct", "block", "block-udp", "dns"), outbounds.map { it.text("tag") })
         assertEquals("hop-vision", outbounds[0].text("streamSettings.sockopt.dialerProxy"))
         assertNull(outbounds[1].text("streamSettings.sockopt.dialerProxy"))
-        assertNull(Xray.complaint(config))
+        assertNull(complaint(config))
     }
 
     @Test
@@ -101,7 +101,7 @@ class XrayConfigTest {
         val config = config(servers = links.values).of(split)
         assertEquals("hop-ws", config.list("outbounds")[0].text("streamSettings.xhttpSettings.downloadSettings.sockopt.dialerProxy"))
         assertTrue("full:d.example.com" in config.list("dns.servers")[0].getValue("domains").jsonArray.toString())
-        assertNull(Xray.complaint(config))
+        assertNull(complaint(config))
     }
 
     @Test
@@ -139,7 +139,7 @@ class XrayConfigTest {
     fun `other questions of a vpn go to a server that can be asked in the usual way`() {
         fun asked(vararg servers: String): String? {
             val config = config(Settings(Mode.Vpn, dns = Dns(servers.toList()))).of(links.getValue("ws"))
-            assertNull(Xray.complaint(config))
+            assertNull(complaint(config))
             return config.list("outbounds").first { it.text("tag") == "dns" }.text("settings.rewriteAddress")
         }
         assertEquals("1.1.1.1", asked())
@@ -161,36 +161,17 @@ class XrayConfigTest {
             for ((name, server) in links) assertNull(name, realCores.complaint(library, server))
             assertNull(realCores.complaint(library.copy(servers = listOf(good)), links.getValue("vision").copy(via = "ws")))
             val bad = good.copy(outbound = good.outbound.setting("settings.encryption", "nonsense"))
-            assertTrue(realCores.complaint(library, bad)!!.contains("nonsense"))
+            assertTrue(realCores.complaint(library, bad)!!.contains("encryption"))
         }
         val dead = good.copy(outbound = good.outbound.setting("settings.id", "far too long to be the name of a user of any server"))
         assertTrue(realCores.complaint(Library(), dead)!!.startsWith("Failed to start: px-ws: "))
     }
 
     @Test
-    fun `our core knows what it leaves to xray`() {
-        val ours = realCores.of(Core.Xes2ray)
-        val others = links.filterValues { ours.complaint(config().of(it))?.let(::needsXray) ?: false }.keys
-        assertEquals(setOf("kcp", "hysteria"), others)
-        val known = listOf(
-            Settings(ipv6 = Auto.Off, quic = Auto.On, pushDirect = false, logLevel = LogLevel.None),
-            Settings(dns = Dns(listOf("9.9.9.9", "tcp://1.1.1.1"), "192.168.1.1", mapOf("a.lan" to "192.168.1.2"))),
-            Settings(
-                rules = listOf(
-                    Rule(Route.Direct, domains = listOf("domain:vn"), ips = listOf("203.0.113.0/24", "2001:db8::/32")),
-                    Rule(Route.Block, domains = listOf("keyword:ads", "full:t.example.com", "regexp:^ads?[0-9]*\\.")),
-                    Rule(Route.Proxy, ports = "80,8000-9000", network = "tcp"),
-                ),
-            ),
-        )
-        for (one in known) assertNull(ours.complaint(config(one).of(links.getValue("ws"))))
-    }
-
-    @Test
     fun `servers are found by whoever knows their names`() {
         fun asked(settings: Settings, resolvers: List<String>): List<String?> {
             val config = XrayConfig(settings, emptyList(), ipv6 = true).forChecks(listOf(links.getValue("ws")), "/door", resolvers)
-            assertNull(Xray.complaint(config))
+            assertNull(complaint(config))
             return config.list("dns.servers").map { it.text("address") }
         }
         val network = listOf("192.168.1.1", "fd00::1")
@@ -225,6 +206,6 @@ class XrayConfigTest {
         val stream = links.getValue("ws").outbound.getValue("streamSettings").jsonObject
         val leftovers = jsonOf("""{"xhttpSettings":{"mode":"nonsense"},"realitySettings":{"publicKey":"x"}}""")
         val server = links.getValue("ws").copy(outbound = JsonObject(links.getValue("ws").outbound + ("streamSettings" to JsonObject(stream + leftovers))))
-        assertNull(Xray.complaint(config().of(server)))
+        assertNull(complaint(config().of(server)))
     }
 }

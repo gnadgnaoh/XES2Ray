@@ -16,21 +16,13 @@ class Cores(private val xes2ray: CoreProgram, private val xray: CoreProgram) {
 
     fun of(core: Core): CoreProgram = if (core == Core.Xray) xray else xes2ray
 
-    /**
-     * What the core in the settings of [library] has against [server], together with the other servers. If
-     * that needs Xray, this is about Xray, as it is going to take over.
-     */
+    /** What the core in the settings of [library] has against [server], together with the other servers. */
     fun complaint(library: Library, server: Server): String? {
         val config = XrayConfig(library.settings, library.plus(server).servers, ipv6 = true)
         // Nothing gets opened, but it has to look like a socket.
-        val setup = config.forChecks(listOf(server), "/door")
-        val complaint = of(library.settings.core).complaint(setup)
-        return if (complaint != null && needsXray(complaint)) xray.complaint(setup) else complaint
+        return of(library.settings.core).complaint(config.forChecks(listOf(server), "/door"))
     }
 }
-
-/** Whether our own core says in its [complaint] that it does not have something yet. */
-fun needsXray(complaint: String): Boolean = "needs Xray" in complaint
 
 /** A core at the place [file]. */
 class CoreProgram(private val file: File) {

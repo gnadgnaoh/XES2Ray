@@ -32,7 +32,6 @@ internal val transportFields = fields {
                 named("grpc", "gRPC", "gRPC"),
                 named("kcp", "mKCP (UDP)", "mKCP (UDP)"),
                 named("hysteria", "Hysteria (QUIC)", "Hysteria (QUIC)"),
-                named("xdrive", "XDRIVE (cloud storage)", "XDRIVE (kho lưu trữ đám mây)"),
             ),
         ),
         t(
@@ -82,7 +81,6 @@ internal val transportFields = fields {
             shown = { it.scope.text("xhttpSettings.mode") != "stream-one" },
         )
     }
-    inside("xdriveSettings.", network("xdrive")) { xdrive() }
 }
 
 private fun Fields.raw() {
@@ -131,7 +129,7 @@ private fun Fields.grpc() {
 }
 
 private fun Fields.kcp() {
-    add("mtu", t("MTU", "MTU"), Kind.Whole(21L..9000, "B"), hint = "1350", basic = true)
+    add("mtu", t("MTU", "MTU"), Kind.Whole(21L..8192, "B"), hint = "1350", basic = true)
     add(
         "tti", t("Send interval", "Chu kỳ gửi (TTI)"), Kind.Whole(10L..1000, "ms"),
         t("Smaller reacts faster and uses more data and battery.", "Nhỏ thì phản hồi nhanh hơn nhưng tốn dữ liệu và pin hơn."), "50", basic = true,
@@ -173,7 +171,7 @@ private fun Fields.xhttp() {
         t("Uploads look like gRPC unless this is on.", "Luồng tải lên giả làm gRPC, trừ khi bật mục này."),
     )
 
-    add("xPaddingBytes", t("Padding size", "Cỡ đệm (padding)"), Kind.Span(1..INT, "B"), hint = "100-1000")
+    add("xPaddingBytes", t("Padding size", "Cỡ đệm (padding)"), Kind.Span(1L..4000, "B"), hint = "100-1000")
     add(
         "xPaddingObfsMode", t("Custom padding", "Đệm tùy chỉnh"), Kind.Switch(),
         t("Lets you choose where and how the padding is written.", "Cho phép chọn chỗ đặt và cách tạo phần đệm."),
@@ -200,7 +198,7 @@ private fun Fields.xhttp() {
         t("A name from the list, or the characters themselves.", "Một tên trong danh sách, hoặc chính các ký tự muốn dùng."),
     )
     add(
-        "sessionIDLength", t("Session ID length", "Độ dài mã phiên"), Kind.Span(1L..256),
+        "sessionIDLength", t("Session ID length", "Độ dài mã phiên"), Kind.Span(1L..200),
         shown = { it.scope.text("$scope.sessionIDTable") != null },
     )
     add("seqPlacement", t("Sequence number goes in", "Đặt số thứ tự ở"), choice("path", "query", "header", "cookie"))
@@ -216,20 +214,16 @@ private fun Fields.xhttp() {
         add("uplinkDataKey", t("Upload data name", "Tên tham số dữ liệu"), Kind.Line(), hint = "X-Data / x_data")
         add("uplinkChunkSize", t("Upload data per item", "Dữ liệu mỗi phần"), Kind.Span(64..INT, "B"))
     }
-    inside("xmux.") { xmux("3 connections", "3 kết nối") }
-    add(
-        "h2Params", t("HTTP/2 options", "Tùy chọn HTTP/2"), Kind.Raw("""{"MaxReceiveBufferPerStream": 4194303}"""),
-        t("Those of Go's HTTP2Config, with durations in nanoseconds.", "Theo HTTP2Config của Go, thời gian tính bằng nano giây."),
-    )
+    inside("xmux.") { xmux() }
 }
 
-/** Reuse of HTTP connections, the same for XHTTP and XDRIVE. [en] and [vi] describe the default. */
-private fun Fields.xmux(en: String, vi: String) {
+/** Reuse of HTTP connections. */
+private fun Fields.xmux() {
     add(
         "maxConnections", t("XMUX: number of connections", "XMUX: số kết nối"), Kind.Span(0..INT),
         t(
-            "Default: $en. Cannot be used together with streams per connection.",
-            "Mặc định: $vi. Không dùng chung với số luồng mỗi kết nối.",
+            "Default: 3 connections. Cannot be used together with streams per connection.",
+            "Mặc định: 3 kết nối. Không dùng chung với số luồng mỗi kết nối.",
         ),
     )
     add("maxConcurrency", t("XMUX: streams per connection", "XMUX: số luồng mỗi kết nối"), Kind.Span(0..INT))
@@ -244,44 +238,4 @@ private fun Fields.xmux(en: String, vi: String) {
         ),
         "45 (H2), 10 (H3)",
     )
-}
-
-private fun Fields.xdrive() {
-    val service: (String) -> (Here) -> Boolean = { name -> { it.scope.text("xdriveSettings.service") == name } }
-    add(
-        "service", t("Storage service", "Dịch vụ lưu trữ"),
-        Kind.Choice(
-            listOf(
-                named("google-drive", "Google Drive", "Google Drive"), named("s3", "S3", "S3"),
-                named("template", "Own template", "Mẫu tự viết"), named("local", "Local folder", "Thư mục cục bộ"),
-            ),
-        ),
-        t("Traffic is passed through files on this service.", "Dữ liệu được chuyển qua các tệp trên dịch vụ này."),
-        basic = true, required = true,
-    )
-    add("remoteFolder", t("Folder", "Thư mục"), Kind.Line(), basic = true)
-    add(
-        "secrets", t("Secrets", "Khóa bí mật"), Kind.Lines(secret = true),
-        t(
-            "One per line. Google Drive: client ID, client secret, refresh token. S3: access key ID, secret access key, session token.",
-            "Mỗi dòng một khóa. Google Drive: client ID, client secret, refresh token. S3: access key ID, secret access key, session token.",
-        ),
-        basic = true,
-    )
-    inside("s3.", service("s3")) {
-        add("endpoint", t("S3 endpoint", "Địa chỉ S3 (endpoint)"), Kind.Line(Checks.webAddress), hint = "https://…", basic = true, required = true)
-        add("region", t("S3 region", "Vùng S3"), Kind.Line(), hint = "us-east-1", basic = true)
-        add("bucket", t("S3 bucket", "Bucket S3"), Kind.Line(), basic = true, required = true)
-        add("pathStyle", t("Bucket in the path", "Bucket nằm trong đường dẫn"), Kind.Switch(byDefault = true))
-    }
-    add("template", t("Template", "Mẫu"), Kind.Raw("{}"), basic = true, required = true, shown = service("template"))
-    add("segmentBytes", t("Segment size", "Cỡ mỗi đoạn"), Kind.Whole(0..UInt.MAX_VALUE.toLong(), "B"))
-    add("flushIntervalMs", t("Upload interval", "Chu kỳ tải lên"), Kind.Whole(0..INT, "ms"))
-    add("pollIntervalMs", t("Shortest poll interval", "Chu kỳ hỏi ngắn nhất"), Kind.Whole(0..INT, "ms"))
-    add("maxPollIntervalMs", t("Longest poll interval", "Chu kỳ hỏi dài nhất"), Kind.Whole(0..INT, "ms"))
-    add("sessionTtlSeconds", t("Session lifetime", "Tuổi thọ phiên"), Kind.Whole(0..INT, "s"))
-    add("concurrency", t("Parallel requests", "Số yêu cầu song song"), Kind.Whole(0..INT))
-    add("eagerWindowMs", t("Eager window", "Khoảng tải sớm"), Kind.Whole(0..INT, "ms"))
-    add("holeTimeoutMs", t("Missing segment timeout", "Thời gian chờ đoạn bị thiếu"), Kind.Whole(0..INT, "ms"))
-    inside("xmux.") { xmux("1 connection, 4 for Google Drive", "1 kết nối, riêng Google Drive là 4") }
 }

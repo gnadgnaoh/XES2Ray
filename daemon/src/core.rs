@@ -64,44 +64,41 @@ const DOWNLOAD: &str = "/streamSettings/xhttpSettings/downloadSettings";
 /// Balancer that everything for the proxy goes to.
 const BALANCER: &str = "proxy";
 
-/// What our core says if something in the config is not for it.
-const NOT_OURS: &str = "needs Xray";
-
 /// The programs that can do this work.
 pub struct Cores {
     xes2ray: Rc<Program>,
-    xray: Rc<Program>,
+    /// Only for those who have chosen it. An app without it works as well.
+    xray: Option<Rc<Program>>,
 }
 
 impl Cores {
     pub fn open(directory: &Path) -> Result<Self> {
         let open = |name| Program::open(directory, name, &journal::CORE).map(Rc::new);
-        Ok(Self { xes2ray: open("xes2ray-core")?, xray: open("xray")? })
+        Ok(Self { xes2ray: open("xes2ray-core")?, xray: open("xray").ok() })
     }
 
-    pub fn program(&self, make: Make) -> Rc<Program> {
-        if make == Make::Xes2ray { self.xes2ray.clone() } else { self.xray.clone() }
+    fn program(&self, make: Make) -> Result<Rc<Program>> {
+        match make {
+            Make::Xes2ray => Ok(self.xes2ray.clone()),
+            Make::Xray => self.xray.clone().context("this app has come without Xray"),
+        }
     }
 
-    /// Which one works for `plan`. That is the one the user has chosen, or Xray if ours says that it cannot do
-    /// something yet. Then there is also the reason.
-    pub fn choose(&self, plan: &Plan) -> Result<(Make, Option<String>)> {
+    /// Whether our core can work with `plan`, before anything changes. Xray takes too long to say that.
+    pub fn check(&self, plan: &Plan) -> Result<()> {
         if plan.core == Make::Xray {
-            return Ok((Make::Xray, None));
+            return Ok(());
         }
         let mut config = plan.config.clone();
         replace_device(&mut config);
         let mut command = self.xes2ray.command();
         command.args(["run", "-test", "-c", "stdin:"]);
-        let Err(e) = sys::run(&mut command, &serde_json::to_vec(&config)?, Duration::from_secs(10)) else {
-            return Ok((Make::Xes2ray, None));
-        };
-        let text = format!("{e:#}");
-        let reason = text.rsplit_once("Failed to start: ").map_or(text.as_str(), |(_, reason)| reason);
-        if !reason.contains(NOT_OURS) {
-            bail!("{}: {reason}", Make::Xes2ray);
+        if let Err(e) = sys::run(&mut command, &serde_json::to_vec(&config)?, Duration::from_secs(10)) {
+            let text = format!("{e:#}");
+            let reason = text.rsplit_once("Failed to start: ").map_or(text.as_str(), |(_, reason)| reason);
+            bail!("{}: {reason}", plan.core);
         }
-        Ok((Make::Xray, Some(reason.to_owned())))
+        Ok(())
     }
 }
 
@@ -166,7 +163,7 @@ impl Core {
         };
         make_private(&directory, user)?;
 
-        let program = cores.program(make);
+        let program = cores.program(make)?;
         let mut command = program.command();
         command.args(["run", "-c", "stdin:"]).current_dir(&directory);
         for variable in ["HOME", "TMPDIR", "XRAY_LOCATION_ASSET"] {
@@ -486,6 +483,10 @@ fn prepare_outbounds(config: &mut Value, marked: bool, congestion: Option<&str>)
         let complete = |stream: &mut Value| {
             if marked {
                 choose(stream, "mark", FROM_PROXY);
+                // Whoever finds out how to hide the name of the server can have options of its own.
+                if let Some(own) = stream.pointer_mut("/tlsSettings/echSockopt").and_then(Value::as_object_mut) {
+                    own.entry("mark").or_insert(FROM_PROXY.into());
+                }
             }
             if let Some(name) = congestion {
                 choose(stream, "tcpCongestion", name);
@@ -644,6 +645,7 @@ mod tests {
     #[test]
     fn sockets_get_the_mark_of_the_proxy() {
         let mut config = config("a");
+        config["outbounds"][0]["streamSettings"]["tlsSettings"] = json!({ "echSockopt": { "tcpFastOpen": true } });
         prepare_ports(&mut config, 12345, true);
         prepare_outbounds(&mut config, true, None);
         assert_eq!(config["inbounds"][0]["port"], 12345);
@@ -657,6 +659,7 @@ mod tests {
         let stream = &config["outbounds"][0]["streamSettings"];
         assert_eq!(stream["sockopt"]["mark"], FROM_PROXY);
         assert_eq!(stream["xhttpSettings"]["downloadSettings"]["sockopt"]["mark"], FROM_PROXY);
+        assert_eq!(stream["tlsSettings"]["echSockopt"], json!({ "tcpFastOpen": true, "mark": FROM_PROXY }));
         assert_eq!(config["outbounds"][1]["streamSettings"], json!({ "sockopt": { "mark": 7 } }));
         assert_eq!(config["outbounds"][2]["streamSettings"], json!({ "sockopt": { "mark": FROM_PROXY } }));
     }

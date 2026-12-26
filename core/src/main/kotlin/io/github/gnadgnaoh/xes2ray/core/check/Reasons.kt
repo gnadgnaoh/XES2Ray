@@ -91,9 +91,9 @@ internal class Reasons {
                     "The server does not speak TLS. Check the port and the security.",
                     "Máy chủ không dùng TLS. Hãy kiểm tra cổng và mục bảo mật.",
                 )
-                has("TLS 1.3, so it needs Xray") -> Text(
-                    "This server only knows the old TLS 1.2. Choose Xray as the core in the settings.",
-                    "Máy chủ này chỉ có TLS 1.2 kiểu cũ. Hãy chọn lõi Xray trong Cài đặt.",
+                has("does not know TLS 1.3") -> Text(
+                    "This server only knows the old TLS 1.2, but these settings need TLS 1.3.",
+                    "Máy chủ này chỉ có TLS 1.2 kiểu cũ, còn cấu hình này cần TLS 1.3.",
                 )
                 has("failed to lookup ip") && has("deadline exceeded", "timeout") || has("no DNS server", "was not found in time") -> Text(
                     "The DNS server of this network does not answer.", "Máy chủ DNS của mạng này không trả lời.",

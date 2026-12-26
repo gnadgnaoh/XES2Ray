@@ -21,7 +21,7 @@ data class Problem(
 )
 
 /** Everything wrong with a server for this [core]. An empty list does not replace its `run -test`, it only comes first. */
-fun problemsOf(outbound: JsonObject, core: Core = Core.Xray): List<Problem> = buildList {
+fun problemsOf(outbound: JsonObject, core: Core = Core.Xes2ray): List<Problem> = buildList {
     for (section in sectionsOf(outbound)) {
         if (!section.shown(outbound)) continue
         val here = section.here(outbound)
@@ -42,9 +42,10 @@ private fun problemOf(field: Field, here: Here): Text? {
 private fun problemOf(kind: Kind, value: JsonElement, outbound: JsonObject): Text? = when (kind) {
     is Kind.Records -> (value as? JsonArray).orEmpty().firstNotNullOfOrNull { problemIn(kind.fields, it, outbound) }
     is Kind.Layers -> (value as? JsonArray).orEmpty().firstNotNullOfOrNull { item ->
-        val layer = kind.types.find { it.type == (item as? JsonObject)?.text("type") }
+        val type = (item as? JsonObject)?.text("type")
+        val layer = kind.types.find { it.type == type }
         if (layer == null) {
-            t("unknown type", "loại không rõ")
+            t("this app does not know $type", "app không có loại $type")
         } else {
             problemIn(layer.fields, (item as JsonObject)["settings"] ?: JsonObject(emptyMap()), outbound)
         }
@@ -61,7 +62,7 @@ private fun problemIn(fields: List<Field>, value: JsonElement, outbound: JsonObj
     return fields.filter { it.shown(here) }.firstNotNullOfOrNull { problemOf(it, here) }
 }
 
-/** Rules between fields, as Xray checks them when it loads a config. */
+/** Rules between fields, as the cores check them when they load a config. */
 private fun conflicts(outbound: JsonObject, core: Core): List<Problem> = buildList {
     val stream = inUse(outbound).obj("streamSettings") ?: JsonObject(emptyMap())
     val network = stream.text("network") ?: "raw"
@@ -95,6 +96,9 @@ private fun conflicts(outbound: JsonObject, core: Core): List<Problem> = buildLi
             "Vision cần RAW kèm TLS hoặc REALITY, hoặc mã hóa VLESS",
         )
     }
+    if (flow != null && !encrypted && network == "raw" && stream.text("rawSettings.header.type") == "http") {
+        bad("server", "settings.flow", "Vision does not work together with the HTTP disguise", "Vision không dùng chung được với ngụy trang HTTP")
+    }
     if (flow != null && multiplex.isSet("maxInnerConns")) {
         bad("mux", "settings.multiplex.maxInnerConns", "With Vision only UDP can share connections", "Dùng Vision thì chỉ gộp được UDP")
     }
@@ -126,7 +130,7 @@ private fun conflicts(outbound: JsonObject, core: Core): List<Problem> = buildLi
             bad("transport", "streamSettings.kcpSettings.maxSendingWindow", "The sending window must hold one packet ($mtu)", "Cửa sổ gửi phải chứa được một gói ($mtu)")
         }
     }
-    for (path in listOf("xhttpSettings", "xhttpSettings.downloadSettings.xhttpSettings", "xdriveSettings")) {
+    for (path in listOf("xhttpSettings", "xhttpSettings.downloadSettings.xhttpSettings")) {
         val xmux = stream.obj("$path.xmux") ?: continue
         if (xmux.isSet("maxConnections") && xmux.isSet("maxConcurrency")) {
             bad(
@@ -134,15 +138,6 @@ private fun conflicts(outbound: JsonObject, core: Core): List<Problem> = buildLi
                 "Set either the number of connections or the streams per connection, not both",
                 "Chỉ đặt số kết nối hoặc số luồng mỗi kết nối, không đặt cả hai",
             )
-        }
-    }
-    if (network == "xdrive") {
-        addAll(storageProblems(stream.obj("xdriveSettings") ?: JsonObject(emptyMap())))
-        if (!encrypted) bad("server", "settings.encryption", "XDRIVE needs VLESS encryption", "XDRIVE cần mã hóa VLESS")
-        if (flow != null) bad("server", "settings.flow", "XDRIVE does not support Vision", "XDRIVE không hỗ trợ Vision")
-        if (outbound.isSet("settings.testpre")) bad("other", "settings.testpre", "XDRIVE cannot open connections in advance", "XDRIVE không mở sẵn kết nối được")
-        if (sharesConnections(multiplex) && multiplex.text("xudpProxyUDP443") == "skip") {
-            bad("mux", "settings.multiplex.xudpProxyUDP443", "XDRIVE has no other connection for QUIC", "XDRIVE không có kết nối riêng cho QUIC")
         }
     }
     val congestion = stream.text("finalmask.quicParams.congestion").orEmpty()
@@ -155,15 +150,6 @@ private fun conflicts(outbound: JsonObject, core: Core): List<Problem> = buildLi
             "brutal is for Hysteria. With XHTTP choose force-brutal, bbr or reno", "brutal chỉ dành cho Hysteria. Với XHTTP hãy chọn force-brutal, bbr hoặc reno",
         )
     }
-    if (network == "xdrive" && stream.at("tlsSettings.alpn")?.let(::strings) == listOf("h3")) {
-        if (congestion.endsWith("brutal")) {
-            bad("mask", "streamSettings.finalmask.quicParams.congestion", "XDRIVE over HTTP/3 needs bbr or reno", "XDRIVE qua HTTP/3 phải dùng bbr hoặc reno")
-        }
-        val masks = (stream.at("finalmask.udp") as? JsonArray).orEmpty().map { (it as? JsonObject)?.text("type") }
-        if (stream.text("xdriveSettings.service") == "google-drive" && masks.any { it != "noise" }) {
-            bad("mask", "streamSettings.finalmask.udp", "Google Drive over HTTP/3 only takes noise", "Google Drive qua HTTP/3 chỉ dùng được gói nhiễu (noise)")
-        }
-    }
     if (stream.at("sockopt.happyEyeballs.tryDelayMs") != null && stream.text("sockopt.domainStrategy") == null) {
         bad(
             "socket", "streamSettings.sockopt.domainStrategy", "Racing addresses needs a resolving choice other than AsIs",
@@ -172,7 +158,7 @@ private fun conflicts(outbound: JsonObject, core: Core): List<Problem> = buildLi
     }
 }
 
-/** The length that is missing for session IDs made of the chosen characters, which Xray wants to have 2^31 values. */
+/** The length that is missing for session IDs made of the chosen characters, which must have 2^31 values. */
 private fun shortestSessionId(xhttp: JsonObject): Int? {
     val table = xhttp.text("sessionIDTable") ?: return null
     val characters = sessionTables[table] ?: table.length
@@ -187,23 +173,6 @@ private const val SESSION_IDS = 2147483648.0
 private val sessionTables = mapOf(
     "Base62" to 62, "base36" to 36, "BASE36" to 36, "hex" to 16, "HEX" to 16, "alphabet" to 26, "Alphabet" to 52, "ALPHABET" to 26, "number" to 10,
 )
-
-/** What each storage service of XDRIVE has to be given. */
-private fun storageProblems(xdrive: JsonObject): List<Problem> = buildList {
-    val service = xdrive.text("service")
-    val secrets = xdrive.at("secrets")?.let(::strings).orEmpty().size
-    fun bad(path: String, en: String, vi: String) = add(Problem("transport", "streamSettings.xdriveSettings.$path", t(en, vi)))
-    if (service != "template" && xdrive.text("remoteFolder") == null) bad("remoteFolder", "Folder is missing", "Thiếu Thư mục")
-    if (service == "google-drive" && secrets != 3) {
-        bad("secrets", "Google Drive needs client ID, client secret and refresh token", "Google Drive cần client ID, client secret và refresh token")
-    }
-    if (service == "s3" && secrets !in 2..3) {
-        bad("secrets", "S3 needs access key ID, secret access key and maybe a session token", "S3 cần access key ID, secret access key và có thể thêm session token")
-    }
-    if (service == "s3" && xdrive.text("remoteFolder").orEmpty().removeSuffix("/").split('/').any { it in setOf("", ".", "..") }) {
-        bad("remoteFolder", "Write the folder without / in front", "Ghi thư mục không có dấu / ở đầu")
-    }
-}
 
 internal fun JsonObject.isSet(path: String) = text(path).let { it != null && it != "0" }
 

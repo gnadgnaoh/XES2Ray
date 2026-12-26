@@ -2,6 +2,7 @@ package io.github.gnadgnaoh.xes2ray.core.daemon
 
 import io.github.gnadgnaoh.xes2ray.core.PrettyJson
 import io.github.gnadgnaoh.xes2ray.core.assertSameAsFile
+import io.github.gnadgnaoh.xes2ray.core.complaint
 import io.github.gnadgnaoh.xes2ray.core.json
 import io.github.gnadgnaoh.xes2ray.core.model.Auto
 import io.github.gnadgnaoh.xes2ray.core.model.Core
@@ -9,7 +10,6 @@ import io.github.gnadgnaoh.xes2ray.core.model.Dns
 import io.github.gnadgnaoh.xes2ray.core.model.Mode
 import io.github.gnadgnaoh.xes2ray.core.model.Server
 import io.github.gnadgnaoh.xes2ray.core.model.Settings
-import io.github.gnadgnaoh.xes2ray.core.realCores
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -35,15 +35,6 @@ class PlanTest {
     )
 
     private val servers = listOf(server("a", 8001), server("b", 8002))
-
-    /** The daemon lets our core have SOCKS where Xray gets the network device. */
-    private fun complaint(core: Core, config: JsonObject): String? {
-        val inbounds = config.getValue("inbounds").jsonArray.map { it.jsonObject }.map {
-            if (core == Core.Xray || it["protocol"] != JsonPrimitive("tun")) return@map it
-            JsonObject(it + json("protocol" to "socks", "listen" to "127.0.0.1", "port" to 1, "settings" to json("udp" to true)))
-        }
-        return realCores.of(core).complaint(JsonObject(config + ("inbounds" to JsonArray(inbounds))))
-    }
 
     /** The simulator in the daemon's tests runs with these plans, so that it tests what the app really asks for. */
     @Test

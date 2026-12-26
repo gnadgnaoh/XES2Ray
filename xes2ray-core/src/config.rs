@@ -1,5 +1,5 @@
-//! Reads what this core understands from a configuration of Xray, and refuses the rest: a setting that is
-//! ignored would surprise whoever has made it.
+//! Reads the configuration, which is written in the language of Xray, and refuses what this core does not
+//! have: a setting that is ignored would surprise whoever has made it.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -494,7 +494,7 @@ pub fn only(value: &Value, place: &str, known: &[&str]) -> Result<()> {
             Value::Object(parts) => parts.is_empty() || parts.get("enabled") == Some(&Value::Bool(false)),
             Value::Bool(true) => false,
         };
-        ensure!(is_off || known.contains(&name.as_str()), "{place}.{name} needs Xray");
+        ensure!(is_off || known.contains(&name.as_str()), "{place}.{name} is not supported");
     }
     Ok(())
 }
@@ -581,7 +581,8 @@ pub fn read(text: &[u8]) -> Result<Config> {
             let Via::Tag(tag) = &next.via else { break };
             ensure!(step < servers.len(), "{}: sockopt.dialerProxy leads in a circle", server.tag);
             let found = servers.iter().find(|server| server.tag == *tag);
-            next = found.with_context(|| format!("{}: sockopt.dialerProxy {tag} needs Xray", server.tag))?;
+            next =
+                found.with_context(|| format!("{}: there is no server {tag} for sockopt.dialerProxy", server.tag))?;
         }
     }
 
@@ -608,7 +609,7 @@ pub fn read(text: &[u8]) -> Result<Config> {
                             Way::Silence
                         }
                     }
-                    _ => bail!("{tag}.settings.firewall needs Xray"),
+                    _ => bail!("{tag}.settings.firewall is not supported"),
                 }
             }
             "dns" => {
@@ -621,7 +622,7 @@ pub fn read(text: &[u8]) -> Result<Config> {
             }
             // Only questions take this one.
             "loopback" => continue,
-            protocol => bail!("the outbound {protocol} needs Xray"),
+            protocol => bail!("the outbound {protocol} is not supported"),
         };
         ways.push((tag.to_owned(), way));
     }
@@ -630,7 +631,7 @@ pub fn read(text: &[u8]) -> Result<Config> {
     let is_loop = |outbound: &Value| outbound["protocol"] == "loopback" && outbound["tag"] == detour;
     ensure!(
         !passes_through || self::list(&all["outbounds"]).any(is_loop),
-        "the detour {detour} for questions needs Xray"
+        "the detour {detour} for questions is not supported"
     );
 
     let routing = &all["routing"];
@@ -682,7 +683,7 @@ fn inbound(value: &Value) -> Result<Inbound> {
                 Some("tproxy") => Kind::Tproxy { tcp: has("tcp"), udp: has("udp") },
                 Some("redirect") => Kind::Redirect,
                 _ if listen.starts_with('/') => Kind::Metrics,
-                _ => bail!("the inbound {tag} needs Xray"),
+                _ => bail!("the inbound {tag} is not supported"),
             }
         }
         ("socks", _) => {
@@ -698,7 +699,7 @@ fn inbound(value: &Value) -> Result<Inbound> {
             accounts = self::accounts(settings)?;
             Kind::Http
         }
-        (protocol, _) => bail!("the inbound {protocol} needs Xray"),
+        (protocol, _) => bail!("the inbound {protocol} is not supported"),
     };
     let sniffing = &value["sniffing"];
     only(sniffing, tag, &["enabled", "destOverride", "routeOnly"])?;
@@ -817,7 +818,7 @@ fn server(outbound: &Value) -> Result<Server> {
         "none" => (false, &Value::Null),
         "tls" => (false, &stream["tlsSettings"]),
         "reality" => (true, &stream["realitySettings"]),
-        _ => bail!("streamSettings.security {security} needs Xray"),
+        _ => bail!("streamSettings.security {security} is not supported"),
     };
     let is_secure = security != "none";
     let name = text(&own["serverName"], address);
@@ -835,6 +836,8 @@ fn server(outbound: &Value) -> Result<Server> {
     let growth = veils.as_ref().map_or(Some(0), |plan| plan.growth()).filter(|_| via == Via::Net);
     let network = text(&stream["network"], text(&stream["method"], "raw"));
     let mut down = None;
+    // Mistakes count even where there is no QUIC.
+    quic((&stream["finalmask"]["quicParams"], None), (!matches!(network, "xhttp" | "splithttp")).then_some(""))?;
     let transport = match network {
         "raw" | "tcp" => {
             let own = &stream[if stream["rawSettings"].is_object() { "rawSettings" } else { "tcpSettings" }];
@@ -842,7 +845,7 @@ fn server(outbound: &Value) -> Result<Server> {
             match text(&own["header"]["type"], "none") {
                 "none" => Transport::Raw,
                 "http" => Transport::Mimic(Mimic::read(&own["header"])?),
-                other => bail!("rawSettings.header.type {other} needs Xray"),
+                other => bail!("rawSettings.header.type {other} is not supported"),
             }
         }
         "kcp" | "mkcp" if !is_real => Transport::Raw,
@@ -879,7 +882,7 @@ fn server(outbound: &Value) -> Result<Server> {
             let params = (&stream["finalmask"]["quicParams"], growth);
             Transport::Http(Box::new(hysteria(&stream["hysteriaSettings"], params)?))
         }
-        _ => bail!("streamSettings.network {network} with the security {security} needs Xray"),
+        _ => bail!("streamSettings.network {network} with the security {security} is not supported"),
     };
     let kcp = matches!(network, "kcp" | "mkcp").then(|| kcp::Plan::read(&stream["kcpSettings"])).transpose()?;
     let flow = text(&settings["flow"], "");
@@ -896,7 +899,7 @@ fn server(outbound: &Value) -> Result<Server> {
             ensure!(seed[1] > 0 && seed[3] > 0, "settings.testseed: the second and the last number cannot be 0");
             Some(Vision { takes_quic: flow.ends_with("-udp443"), seed })
         }
-        _ => bail!("settings.flow {flow} over {network} needs Xray"),
+        _ => bail!("settings.flow {flow} over {network} is not supported"),
     };
     let mux = mux::Plan::read(&settings["multiplex"]).context("settings")?;
     let is_too_much = vision.is_some() && mux.as_ref().is_some_and(mux::Plan::takes_streams);
@@ -912,7 +915,7 @@ fn server(outbound: &Value) -> Result<Server> {
     only(eyes, "sockopt.happyEyeballs", &["prioritizeIPv6", "interleave", "tryDelayMs", "maxConcurrentTry"])?;
     let is_quic = transport.http().is_some_and(|http| http.carrier.is_some());
     let is_tcp = !is_quic && kcp.is_none();
-    let masks = if is_tcp { Mask::read(&stream["finalmask"]["tcp"])? } else { Rc::default() };
+    let masks = Some(Mask::read(&stream["finalmask"]["tcp"])?).filter(|_| is_tcp).unwrap_or_default();
     let mut options = options(sockets, "sockopt")?;
     options.from = match text(&outbound["sendThrough"], "") {
         "" => None,
@@ -979,7 +982,10 @@ pub fn any_of(ip: IpAddr, bits: u8, dice: u128) -> IpAddr {
 fn other_server(outbound: &Value, settings: &Value, sockets: &Value) -> Result<Server> {
     let mut stream = settings.clone();
     let place = stream.as_object_mut().context("downloadSettings is wrong")?;
-    let (address, port) = (place.remove("address"), place.remove("port"));
+    // It may be the same server, only seen from another side.
+    let mut or_same =
+        |name: &str| place.remove(name).filter(|value| *value != "").unwrap_or(outbound["settings"][name].clone());
+    let (address, port) = (or_same("address"), or_same("port"));
     if sockets["penetrate"] == true {
         place.insert("sockopt".into(), sockets.clone());
     }
@@ -1307,7 +1313,7 @@ fn whole(settings: &Value) -> Value {
 }
 
 /// Where the requests of XHTTP have what, and whether that is as usual.
-fn habits(settings: &Value, mode: Mode, fields: Vec<(String, String)>) -> Result<(Habits, bool)> {
+fn habits(settings: &Value, fields: Vec<(String, String)>) -> Result<(Habits, bool)> {
     let own = |name: &str, or: &str| text(&settings[name], or).to_owned();
     let place = |kind: &str, key: &str, usual: [&str; 2]| {
         let kind = own(kind, "path");
@@ -1330,7 +1336,7 @@ fn habits(settings: &Value, mode: Mode, fields: Vec<(String, String)>) -> Result
     let data = match own("uplinkDataPlacement", "auto").as_str() {
         "auto" | "body" => None,
         kind @ ("header" | "cookie") => {
-            ensure!(mode == Mode::Packets, "uplinkDataPlacement {kind} is only for the mode packet-up");
+            ensure!(settings["mode"] == "packet-up", "uplinkDataPlacement {kind} is only for the mode packet-up");
             let (key, usual) = if kind == "header" { ("X-Data", (3000, 4000)) } else { ("x_data", (2048, 3072)) };
             let (from, to) = range(&settings["uplinkChunkSize"], usual)?;
             let sizes = if to == 0 { usual } else { (from.max(64), to.max(from).max(64)) };
@@ -1340,7 +1346,8 @@ fn habits(settings: &Value, mode: Mode, fields: Vec<(String, String)>) -> Result
     };
     let method = own("uplinkHTTPMethod", "POST").to_uppercase();
     ensure!(method.bytes().all(|byte| byte.is_ascii_uppercase()), "uplinkHTTPMethod {method} is wrong");
-    ensure!(method != "GET" || mode == Mode::Packets, "uplinkHTTPMethod GET is only for the mode packet-up");
+    let takes_get = settings["mode"] == "packet-up";
+    ensure!(method != "GET" || takes_get, "uplinkHTTPMethod GET is only for the mode packet-up");
     let length = range(&settings["sessionIDLength"], (0, 0))?;
     let letters = match text(&settings["sessionIDTable"], "") {
         "" => Vec::new(),
@@ -1417,6 +1424,8 @@ pub fn http(settings: &Value, name: &str, is_real: bool, params: Option<(&Value,
         Ok(if to == 0 { (u64::MAX, u64::MAX) } else { (from.max(1), to) })
     };
     let (connections, streams) = (limit("maxConnections", (3, 3))?.1, limit("maxConcurrency", (0, 0))?.1);
+    let has_both = [connections, streams].iter().all(|most| *most != u64::MAX);
+    ensure!(!has_both, "xhttpSettings.xmux: there can be maxConnections or maxConcurrency, not both");
     let seconds = limit("hMaxReusableSecs", (1800, 3000))?;
 
     let (path, query) = path_of(settings)?;
@@ -1441,7 +1450,7 @@ pub fn http(settings: &Value, name: &str, is_real: bool, params: Option<(&Value,
     let fields = fields(&settings["headers"], &usual);
     let size: usize = fields.iter().map(|(name, value)| name.len() + value.len() + 8).sum();
     ensure!(size < 12_000, "xhttpSettings.headers are too long");
-    let (habits, is_usual) = habits(settings, mode, old_names(&fields))?;
+    let (habits, is_usual) = habits(settings, old_names(&fields))?;
     let lower: Vec<_> = fields.iter().map(|(name, value)| (name.to_lowercase(), value)).collect();
     let fields: Vec<_> = lower.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
     let origin = host_of(settings, name).to_owned();
@@ -1489,10 +1498,13 @@ fn rule(value: &Value, ways: &[(String, Way)]) -> Result<(Rule, Way)> {
             .iter()
             .find(|(known, _)| known == tag)
             .map(|(_, way)| *way)
-            .with_context(|| format!("the outbound {tag} needs Xray"))?,
+            .with_context(|| format!("there is no outbound {tag}"))?,
     };
     let users: Vec<_> = texts(&value["user"]).map(str::to_owned).collect();
-    ensure!(!matches!(way, Way::Server(_)) || !users.is_empty(), "a rule about one of several servers needs Xray");
+    ensure!(
+        !matches!(way, Way::Server(_)) || !users.is_empty(),
+        "a rule about one of several servers is not supported"
+    );
     let networks = value["network"].as_str().unwrap_or("tcp,udp");
     let has = |name| networks.split(',').any(|network| network.trim() == name);
     let is_set = |name: &str| texts(&value[name]).next().is_some();
@@ -1526,7 +1538,7 @@ fn answer(value: &Value) -> Result<NameRule> {
         Some("return") => Action::Refuse(number(&value["rCode"], 0)? as u8),
         Some("direct") => Action::Pass,
         Some("drop") => Action::Drop,
-        action => bail!("the DNS action {action:?} needs Xray"),
+        action => bail!("the DNS action {action:?} is not supported"),
     };
     Ok(NameRule { kinds, names, action })
 }
@@ -1562,7 +1574,7 @@ pub fn dns_place(place: &str, port: u16) -> Result<(Site, Speech)> {
             let slash = if path.starts_with('/') { "" } else { "/" };
             (Speech::Web { path: format!("{slash}{path}"), is_secret: kind == "https" }, rest, 443)
         }
-        _ => bail!("the DNS server {place} needs Xray"),
+        _ => bail!("the DNS server {place} is not supported"),
     };
     let rest = rest.trim_end_matches('/');
     if rest == "localhost" && !matches!(speech, Speech::Web { .. }) {
@@ -1609,7 +1621,7 @@ fn name_server(value: &Value, tag: &str) -> Result<NameServer> {
     let is = |name: &str| strategy.eq_ignore_ascii_case(name);
     ensure!(
         ["UseIP", "UseIPv4", "UseIPv6", "UseSystem"].iter().any(|name| is(name)),
-        "dns.queryStrategy {strategy} needs Xray"
+        "dns.queryStrategy {strategy} is not supported"
     );
     let names: HashSet<&str> = texts(&value["domains"]).collect();
     Ok(NameServer {
@@ -1684,7 +1696,7 @@ mod tests {
     }
 
     #[test]
-    fn what_only_xray_can_do_is_refused() {
+    fn what_this_core_does_not_have_is_refused() {
         let tls = |settings: Value| json!({ "network": "raw", "security": "tls", "tlsSettings": settings });
         for stream in [
             json!({ "network": "kcp", "security": "reality" }),
@@ -1695,7 +1707,7 @@ mod tests {
             tls(json!({ "echConfigList": "quic://1.1.1.1" })),
         ] {
             let error = server(&with(stream.clone())).err().map(|error| format!("{error:#}")).unwrap_or_default();
-            assert!(error.contains("needs Xray"), "{stream}: {error}");
+            assert!(error.contains("is not supported"), "{stream}: {error}");
         }
         // What is switched off does not matter.
         let stream = json!({ "network": "raw", "sockopt": { "dialerProxy": "", "acceptProxyProtocol": false } });
@@ -1772,7 +1784,7 @@ mod tests {
             made.servers.iter().map(|server| (matches!(server.via, Via::Tag(_)), server.is_far)).collect();
         assert_eq!(ways, [(true, true), (true, true), (false, false)]);
         for (ways, why) in
-            [(&["px-1", "px-0"][..], "in a circle"), (&["px-0"], "in a circle"), (&["px-7"], "needs Xray")]
+            [(&["px-1", "px-0"][..], "in a circle"), (&["px-0"], "in a circle"), (&["px-7"], "there is no server px-7")]
         {
             let error = format!("{:#}", chain(ways).err().unwrap());
             assert!(error.contains(why) && error.starts_with("px-0: "), "{error}");

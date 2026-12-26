@@ -2,7 +2,7 @@ package io.github.gnadgnaoh.xes2ray.core.schema
 
 import io.github.gnadgnaoh.xes2ray.core.AppJson
 import io.github.gnadgnaoh.xes2ray.core.EmptyObject
-import io.github.gnadgnaoh.xes2ray.core.Xray
+import io.github.gnadgnaoh.xes2ray.core.complaint
 import io.github.gnadgnaoh.xes2ray.core.config.XrayConfig
 import io.github.gnadgnaoh.xes2ray.core.json
 import io.github.gnadgnaoh.xes2ray.core.link.ID
@@ -25,7 +25,7 @@ class SettingFieldsTest {
         texts.fold(EmptyObject) { all, (path, text) -> all.setting(path, (read(path, text) as Parsed.Ok).value) }
 
     @Test
-    fun `xray accepts what the app accepts`() {
+    fun `the cores accept what the app accepts`() {
         val rules = listOf(
             ruleFields.read("to" to "direct", "domains" to "vn\n*.example.com\nfull:a.example.org\nkeyword:shop\nregexp:^cdn\\d+\\.", "name" to "Shops"),
             ruleFields.read("to" to "block", "ips" to "203.0.113.7\n198.51.100.0/24\n2001:db8::/32", "ports" to "443,8000-9000", "network" to "udp"),
@@ -37,7 +37,7 @@ class SettingFieldsTest {
         val settings = Settings(dns = AppJson.decodeFromJsonElement<Dns>(dns), rules = rules.map { AppJson.decodeFromJsonElement<Rule>(it) })
         val server = Server("a", "A", VlessLink.read("vless://$ID@a.example.com:443?security=tls").outbound)
         val config = XrayConfig(settings, listOf(server), ipv6 = true).of(server)
-        assertNull(Xray.complaint(config))
+        assertNull(complaint(config))
         assertTrue(""""domain":["domain:vn","domain:example.com","full:a.example.org","keyword:shop"""" in config.toString())
     }
 

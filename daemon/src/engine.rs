@@ -57,9 +57,7 @@ pub struct Status<'a> {
     kind: Option<Kind>,
     wifi: Option<&'a str>,
     tethered: &'a [String],
-    /// The one that works, and what is in the way of the one that should.
     core: Option<Make>,
-    stand_in: Option<&'a str>,
     /// What went wrong in the core, although it goes on.
     mistake: Option<&'a str>,
     /// Why there is no proxy right now.
@@ -107,8 +105,6 @@ pub struct Engine {
     since: Option<u64>,
     network: Network,
     core: Option<Core>,
-    /// Why Xray does the work of our core.
-    stand_in: Option<String>,
     /// What was there before, and until when it may finish what it has begun.
     old: Option<(Old, Instant)>,
     /// Which of two directories the next core gets. While it takes over there are two of them.
@@ -138,7 +134,6 @@ impl Engine {
             since: None,
             network: Network::default(),
             core: None,
-            stand_in: None,
             old: None,
             turn: false,
             failures: 0,
@@ -272,20 +267,10 @@ impl Engine {
         Ok(())
     }
 
-    /// Which core works for `plan`. If that is not the one the user has chosen, everyone gets to know why.
-    fn choose(&mut self, plan: &Plan) -> Result<Make> {
-        let (make, reason) = self.cores.choose(plan)?;
-        if let Some(reason) = &reason {
-            warn!("{} works in place of {}: {reason}", make, plan.core);
-        }
-        self.stand_in = reason;
-        Ok(make)
-    }
-
     /// Makes the core work with the config in `plan`.
     fn use_config(&mut self, plan: &Plan) -> Result<()> {
-        let config = &plan.config;
-        let make = self.choose(plan)?;
+        let (config, make) = (&plan.config, plan.core);
+        self.cores.check(plan)?;
         if self.core.as_ref().is_some_and(|core| core.make == make && core.is(config)) {
             return Ok(());
         }
@@ -299,7 +284,7 @@ impl Engine {
                 Err(e) => warn!("cannot change the server in place: {e:#}"),
             }
         }
-        let new = self.launch(plan, make)?;
+        let new = self.launch(plan)?;
         if let Some(old) = self.core.replace(new) {
             self.poll.renumber(&old.process, OLD_CORE)?;
             // In a VPN the kernel would lead some of the new connections to the old one.
@@ -317,7 +302,8 @@ impl Engine {
         self.old = Some((old, until));
     }
 
-    fn launch(&mut self, plan: &Plan, make: Make) -> Result<Core> {
+    fn launch(&mut self, plan: &Plan) -> Result<Core> {
+        let make = plan.core;
         self.end_old();
         if make == Make::Xray && matches!(plan.mode, Mode::Tun | Mode::Vpn) {
             // Two of them would share the packets of the device.
@@ -438,8 +424,8 @@ impl Engine {
         let Some(plan) = self.state.plan.clone() else { return Ok(()) };
         if self.core.is_none() && self.needs_core(&plan) {
             self.open_way(&plan)?;
-            let make = self.choose(&plan)?;
-            self.core = Some(self.launch(&plan, make)?);
+            self.cores.check(&plan)?;
+            self.core = Some(self.launch(&plan)?);
         }
         self.lead()
     }
@@ -604,7 +590,6 @@ impl Engine {
             wifi: self.network.wifi.as_deref(),
             tethered: &self.network.tethered,
             core: self.core.as_ref().map(|core| core.make),
-            stand_in: self.stand_in.as_deref().filter(|_| self.core.is_some()),
             mistake: self.core.as_ref().and_then(|core| core.process.mistake.as_deref()),
             problem: self.problem.as_deref(),
             without_ipv6: if let Way::Root(root) = &self.way { root.without_ipv6() } else { None },

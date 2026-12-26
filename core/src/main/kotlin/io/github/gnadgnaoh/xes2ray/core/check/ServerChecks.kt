@@ -28,32 +28,20 @@ class ServerChecks(private val cores: Cores, private val connect: (door: String,
     /**
      * Returns when all [servers] have been tried in the way in which [core] would use them with [config].
      * [finish] is called from several threads. [door] is a path at which there can be a socket.
-     * [resolvers] are asked for names. Without them, Xray asks Android.
+     * [resolvers] are asked for names. Without them, the core asks Android.
      */
     fun run(servers: List<Server>, config: XrayConfig, core: Core, door: File, resolvers: List<String> = emptyList(), finish: (Server, Check) -> Unit) {
-        val left = if (core == Core.Xray) servers else tryWith(cores.of(core), servers, config, door, resolvers, finish)
         // Xray cannot use addresses that only hold for one interface.
-        tryWith(cores.of(Core.Xray), left, config, door, resolvers.filterNot { '%' in it }, finish)
-    }
-
-    /** Returns those that need the other core. */
-    private fun tryWith(
-        program: CoreProgram, servers: List<Server>, config: XrayConfig, door: File, resolvers: List<String>, finish: (Server, Check) -> Unit,
-    ): List<Server> {
-        val others = mutableListOf<Server>()
+        val usable = if (core == Core.Xray) resolvers.filterNot { '%' in it } else resolvers
         var left = servers
         while (left.isNotEmpty()) {
-            val complaint = tryAll(program, left, config.forChecks(left, door.path, resolvers), door, finish) ?: break
-            // A core does not start with a server it does not like. It says which one that is.
+            val complaint = tryAll(cores.of(core), left, config.forChecks(left, door.path, usable), door, finish) ?: break
+            // It does not start with a server it does not like, and says which one that is.
             val bad = left.filter { XrayConfig.tagOf(it) in complaint }.ifEmpty { left }
-            if (needsXray(complaint)) {
-                others += bad
-            } else {
-                for (server in bad) finish(server, Check(System.currentTimeMillis(), problem = NOT_ACCEPTED, details = complaint))
-            }
+            val problem = if ("is not supported" in complaint) NOT_KNOWN else NOT_ACCEPTED
+            for (server in bad) finish(server, Check(System.currentTimeMillis(), problem = problem, details = complaint))
             left = left - bad.toSet()
         }
-        return others
     }
 
     /** If [program] does not start, this returns the reason. */
@@ -88,5 +76,6 @@ class ServerChecks(private val cores: Cores, private val connect: (door: String,
     private companion object {
         const val AT_ONCE = 8
         val NOT_ACCEPTED = Text("The core does not accept these settings", "Lõi không nhận cấu hình này")
+        val NOT_KNOWN = Text("This server needs something that the app does not have", "Máy chủ này cần một tính năng mà app không có")
     }
 }

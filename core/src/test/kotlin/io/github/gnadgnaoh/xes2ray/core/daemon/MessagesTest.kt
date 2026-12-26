@@ -31,7 +31,7 @@ class MessagesTest {
         val messages = hearing(
             """{"event":"status","data":null}""",
             """{"event":"status","data":{"state":"on","plan":"f00d","name":"Hà Nội","since":1234,"interface":"wlan0","kind":"wifi","wifi":"Nhà","tethered":["ap0"],"problem":null,"withoutIpv6":null}}""",
-            """{"event":"status","data":{"state":"on","core":"xray","standIn":"mux needs Xray","mistake":"src/a.rs:1: oh"}}""",
+            """{"event":"status","data":{"state":"on","core":"xray","mistake":"src/a.rs:1: oh"}}""",
             """{"event":"log","data":"a\nb\n"}""",
             """{"event":"core","data":"c\n"}""",
             """{"id":1,"result":null}""",
@@ -41,7 +41,7 @@ class MessagesTest {
         assertEquals(Status(), (messages.next() as Message.NewStatus).status)
         val status = Status(Status.State.On, "f00d", "Hà Nội", 1234, "wlan0", Status.Kind.Wifi, "Nhà", listOf("ap0"))
         assertEquals(status, (messages.next() as Message.NewStatus).status)
-        val other = Status(Status.State.On, core = Core.Xray, standIn = "mux needs Xray", mistake = "src/a.rs:1: oh")
+        val other = Status(Status.State.On, core = Core.Xray, mistake = "src/a.rs:1: oh")
         assertEquals(other, (messages.next() as Message.NewStatus).status)
         for ((lines, ofCore) in listOf("a\nb\n" to false, "c\n" to true)) {
             val news = messages.next() as Message.NewLog

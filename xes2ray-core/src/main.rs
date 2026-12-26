@@ -1,6 +1,6 @@
-//! XES2Ray Core: VLESS over TLS 1.3 or REALITY, with XTLS Vision, XHTTP, gRPC, WebSocket or HTTPUpgrade. It
-//! reads the configuration that the app makes for Xray, and says so if it needs something that only Xray
-//! can do.
+//! XES2Ray Core: VLESS over TLS or REALITY, with XTLS Vision, XHTTP over HTTP/1.1 to HTTP/3, gRPC, WebSocket,
+//! HTTPUpgrade, mKCP or Hysteria. Its configuration is written in the language of Xray, and it says so if there
+//! is something that it does not know.
 
 mod agent;
 mod api;

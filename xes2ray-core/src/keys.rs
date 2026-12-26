@@ -53,7 +53,7 @@ impl Seek {
             None
         };
         let (place, speech) = config::dns_place(server, 53).context("tlsSettings.echConfigList")?;
-        ensure!(!matches!(place, Site::Nowhere), "tlsSettings.echConfigList {server} needs Xray");
+        ensure!(!matches!(place, Site::Nowhere), "tlsSettings.echConfigList {server} is not supported");
         Ok(Some(Self {
             name: name.to_lowercase().into(),
             place,

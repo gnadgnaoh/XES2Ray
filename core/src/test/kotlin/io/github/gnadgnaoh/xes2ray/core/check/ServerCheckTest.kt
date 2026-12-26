@@ -1,7 +1,6 @@
 package io.github.gnadgnaoh.xes2ray.core.check
 
 import com.sun.net.httpserver.HttpServer
-import io.github.gnadgnaoh.xes2ray.core.Xray
 import io.github.gnadgnaoh.xes2ray.core.config.XrayConfig
 import io.github.gnadgnaoh.xes2ray.core.json
 import io.github.gnadgnaoh.xes2ray.core.link.ID
@@ -58,7 +57,7 @@ class ServerCheckTest(private val core: Core) {
             "settings" to json("clients" to listOf(json("id" to ID)), "decryption" to "none"), "streamSettings" to stream,
         )
         val internet = "127.0.0.1:${web.address.port}"
-        processes += Xray.program.run(
+        processes += realCores.of(Core.Xray).run(
             json(
                 "log" to json("loglevel" to "none"),
                 "inbounds" to listOf(

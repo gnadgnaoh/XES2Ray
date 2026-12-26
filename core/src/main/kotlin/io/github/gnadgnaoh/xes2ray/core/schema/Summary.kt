@@ -4,7 +4,7 @@ import io.github.gnadgnaoh.xes2ray.core.text
 import kotlinx.serialization.json.JsonObject
 
 private val networks = mapOf(
-    "xhttp" to "XHTTP", "ws" to "WebSocket", "httpupgrade" to "HTTPUpgrade", "grpc" to "gRPC", "kcp" to "mKCP", "hysteria" to "Hysteria", "xdrive" to "XDRIVE",
+    "xhttp" to "XHTTP", "ws" to "WebSocket", "httpupgrade" to "HTTPUpgrade", "grpc" to "gRPC", "kcp" to "mKCP", "hysteria" to "Hysteria",
 )
 
 /** The way to a server in a few words, such as "XHTTP · REALITY". */

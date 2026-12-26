@@ -226,7 +226,7 @@ fn everything(test: &mut Test) {
     test.section("the server is dead", server_is_dead);
     test.section("a config that no core knows", bad_config);
     if !with_xray() {
-        test.section("a server for Xray", server_for_xray);
+        test.section("the other core", other_core);
     }
     test.section("a server over QUIC", server_over_quic);
     test.section("another config", another_config);
@@ -761,21 +761,28 @@ fn another_config(daemon: &mut Daemon) -> Vec<Check> {
     checks
 }
 
-/// Our core does not know everything yet.
-fn server_for_xray(daemon: &mut Daemon) -> Vec<Check> {
+/// Our core refuses what it does not know, and nobody takes its place without being asked. The other one only
+/// works for those who want it.
+fn other_core(daemon: &mut Daemon) -> Vec<Check> {
     let mut config = config(B);
     config["outbounds"][0]["mux"] = json!({ "enabled": true });
-    let result = daemon.start(with(plan(B), json!({ "config": config })));
-    let status = daemon.status();
-    vec![
-        expect(format!("it works: {result:?}"), result.is_ok()),
-        expect(format!("with Xray: {status}"), status["core"] == "xray"),
-        expect("it says why", status["standIn"].as_str().is_some_and(|why| why.contains("mux"))),
+    let refused = daemon.start(with(plan(B), json!({ "config": config })));
+    let words = format!("{refused:?}");
+    let mut checks = vec![
+        expect(format!("it says what is wrong: {words}"), words.contains("XES2Ray Core") && words.contains("mux")),
+        expect(format!("ours is still there: {}", daemon.status()), daemon.status()["core"] == "xes2ray"),
+        all_go(BROWSER, A),
+    ];
+    let result = daemon.start(with(plan(B), json!({ "core": "xray" })));
+    checks.extend([
+        expect(format!("Xray works: {result:?}"), result.is_ok()),
+        expect(format!("it says so: {}", daemon.status()), daemon.status()["core"] == "xray"),
         all_go(BROWSER, B),
         expect("back again", daemon.start(plan(A)).is_ok()),
-        expect("ours goes on", daemon.status()["core"] == "xes2ray" && daemon.status()["standIn"].is_null()),
+        expect("ours goes on", daemon.status()["core"] == "xes2ray"),
         all_go(BROWSER, A),
-    ]
+    ]);
+    checks
 }
 
 /// It speaks HTTP/3 at the port where the phone keeps apps from using QUIC.

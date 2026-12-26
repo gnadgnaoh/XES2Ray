@@ -1,14 +1,16 @@
 package io.github.gnadgnaoh.xes2ray.core.schema
 
 import io.github.gnadgnaoh.xes2ray.core.EmptyObject
-import io.github.gnadgnaoh.xes2ray.core.Xray
 import io.github.gnadgnaoh.xes2ray.core.clearing
+import io.github.gnadgnaoh.xes2ray.core.complaints
 import io.github.gnadgnaoh.xes2ray.core.link.ID
 import io.github.gnadgnaoh.xes2ray.core.link.REALITY_KEY
 import io.github.gnadgnaoh.xes2ray.core.json
 import io.github.gnadgnaoh.xes2ray.core.jsonList
 import io.github.gnadgnaoh.xes2ray.core.link.jsonOf
 import io.github.gnadgnaoh.xes2ray.core.merge
+import io.github.gnadgnaoh.xes2ray.core.model.Core
+import io.github.gnadgnaoh.xes2ray.core.realCores
 import io.github.gnadgnaoh.xes2ray.core.setting
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -27,9 +29,9 @@ private fun vless(changes: String) = jsonOf(
 ).merge(jsonOf(changes))
 
 class ProblemsTest {
-    /** Every field that can be shown gets a value of its kind, and the app has to judge the result like Xray does. */
+    /** Every field that can be shown gets a value of its kind, and the app has to judge the result like the cores do. */
     @Test
-    fun `the app and xray agree on every field`() {
+    fun `the app and the cores agree on every field`() {
         val racing = """{"domainStrategy":"UseIP","happyEyeballs":{"tryDelayMs":250}}"""
         val setups = listOf(
             "raw" to """{"settings":{"flow":"xtls-rprx-vision","multiplex":{"xudpMaxInnerConns":8}}}""",
@@ -46,9 +48,6 @@ class ProblemsTest {
             "xhttp split" to """{"streamSettings":{"network":"xhttp","xhttpSettings":{"downloadSettings":{"network":"xhttp","security":"reality","port":443,
                 "realitySettings":{"serverName":"a.example.com","publicKey":"$key32"},"sockopt":$racing,
                 "xhttpSettings":{"xPaddingObfsMode":true,"sessionIDPlacement":"query"}}}}}""",
-            "xdrive" to """{"settings":{"encryption":"mlkem768x25519plus.native.0rtt.$key32","multiplex":{"maxInnerConns":8}},
-                "streamSettings":{"network":"xdrive","xdriveSettings":{"service":"s3","remoteFolder":"f","secrets":["a","b"],
-                "s3":{"endpoint":"https://s3.example.com","region":"r","bucket":"bucket"}}}}""",
         )
         val paths = mutableMapOf<String, String>()
         val changed = linkedMapOf<String, JsonObject>()
@@ -65,18 +64,20 @@ class ProblemsTest {
                 }
             }
         }
-        val complaints = Xray.complaints(changed)
-        val problems = changed.mapValues { problemsOf(it.value) }.filterValues { it.isNotEmpty() }
-        assertEquals("only Xray objects", "", (complaints - problems.keys).entries.joinToString("\n"))
-        // Xray loads these and fails later, on the first connection.
-        val later = setOf("settings.flow", "settings.multiplex.maxInnerConns", "streamSettings.security")
-        val early = (problems - complaints.keys).filterValues { found -> found.none { it.path in later } }
-        assertEquals("only the app objects", "", early.entries.joinToString("\n"))
-
         val all = sectionsOf(vless("{}")).flatMap { section -> section.fields.map { "${section.scope}.${it.path}" } }.toSet()
-        val good = (paths - problems.keys).values.toSet()
-        assertEquals(setOf("streamSettings.network", "streamSettings.xdriveSettings.template"), all - good)
+        for (core in Core.entries) {
+            val complaints = realCores.of(core).complaints(changed)
+            val problems = changed.mapValues { errors(it.value, core) }.filterValues { it.isNotEmpty() }
+            assertEquals("only $core objects", "", (complaints - problems.keys).entries.joinToString("\n"))
+            // Xray loads these and fails later, on the first connection.
+            val later = if (core == Core.Xray) setOf("settings.flow", "settings.multiplex.maxInnerConns", "streamSettings.security") else emptySet()
+            val early = (problems - complaints.keys).filterValues { found -> found.none { it.path in later } }
+            assertEquals("only the app objects, not $core", "", early.entries.joinToString("\n"))
+            assertEquals(setOf("streamSettings.network"), all - (paths - problems.keys).values.toSet())
+        }
     }
+
+    private fun errors(outbound: JsonObject, core: Core) = problemsOf(outbound, core).filterNot { it.isWarning }
 
     /** Fields that are only allowed together with another one. */
     private fun Section.prepared(outbound: JsonObject, field: Field): JsonObject = when (field.path) {
@@ -98,13 +99,12 @@ class ProblemsTest {
             is Kind.Authorities -> listOf(CERTIFICATE)
             is Kind.Raw -> listOf(kind.example)
             is Kind.Part -> return listOf(kind.initial)
-            is Kind.Layers -> return kind.types.flatMap { layer -> filled(layer).map { jsonList(json("type" to layer.type, "settings" to it)) } }
+            is Kind.Layers -> return kind.types.map { layer -> jsonList(json("type" to layer.type, "settings" to filled(layer.fields))) }
             is Kind.Records -> return listOf(JsonArray(listOf(filled(kind.fields))))
             is Kind.Lines -> listOf(
                 when (field.path) {
                     "tlsSettings.curvePreferences" -> "X25519\nCurveP256"
                     "lengths", "delays" -> "3-5\n10"
-                    "xdriveSettings.secrets" -> "a\nb"
                     else -> "10.0.0.1"
                 },
             )
@@ -118,17 +118,6 @@ class ProblemsTest {
         }
     }
 
-    private fun filled(layer: Layer): List<JsonObject> {
-        val all = filled(layer.fields)
-        return when (layer.type) {
-            "noise" -> listOf(JsonObject(all - "script"))
-            "realm" -> listOf(JsonObject(all + jsonOf("""{"url":"realm://token@a.example.com/name","stunServers":["stun.example.com:3478"]}""")))
-            // Some of its fields take the place of others.
-            "xmc" -> listOf(all, filled(layer.fields.filter { it.path !in setOf("yggdrasil", "noPadding") }))
-            else -> listOf(all)
-        }
-    }
-
     /** In the order of the form, because a field may depend on those above it. */
     private fun filled(fields: List<Field>): JsonObject = fields.fold(EmptyObject) { scope, field ->
         val value = if (field.shown(Here(EmptyObject, scope))) samples(field).firstOrNull() else null
@@ -139,25 +128,18 @@ class ProblemsTest {
         "id" to ID, "encryption" to "mlkem768x25519plus.native.0rtt.$key1184", "sendThrough" to "10.0.0.1", "pinnedPeerCertSha256" to "AB:".repeat(32).trimEnd(':'),
         "echConfigList" to "https://1.1.1.1/dns-query", "cipherSuites" to "TLS_AES_128_GCM_SHA256", "publicKey" to key32, "shortId" to "0123abcd",
         "spiderX" to "/x", "mldsa65Verify" to key1952, "brutalUp" to "20 mbps", "brutalDown" to "1g", "remotePorts" to "443,20000-30000",
-        "endpoint" to "https://s3.example.com", "bucket" to "bucket", "level" to "6", "opt" to "13", "value" to "1", "customTable" to "",
-        "username" to "Steve", "uuid" to ID, "server" to "turn:turn.example.com:3478?transport=udp", "dataChannel" to "app:data", "paddingChannel" to "app:pad",
-        "method" to "GET", "version" to "1.1", "status" to "200", "path" to "/a?ed=2048", "sessionIDTable" to "hex",
+        "level" to "6", "opt" to "13", "value" to "1", "customTable" to "", "method" to "GET", "version" to "1.1", "status" to "200", "path" to "/a?ed=2048", "sessionIDTable" to "hex",
     )
 
-    /** What the app refuses, Xray refuses as well, so the messages are never wrong. */
+    /** What the app refuses, the cores refuse as well, so the messages are never wrong. */
     @Test
-    fun `xray refuses what the app calls a problem`() {
-        val drive = """{"settings":{"encryption":"mlkem768x25519plus.native.0rtt.$key32"},"""
+    fun `the cores refuse what the app calls a problem`() {
         val refused = listOf(
-            """{"streamSettings":{"security":null}}""",
             """{"streamSettings":{"network":"ws","security":"reality","realitySettings":{"serverName":"a.example.com","publicKey":"$key32"}}}""",
             """{"streamSettings":{"network":"xhttp","xhttpSettings":{"uplinkDataPlacement":"cookie"}}}""",
             """{"streamSettings":{"network":"xhttp","xhttpSettings":{"uplinkHTTPMethod":"GET","mode":"stream-up"}}}""",
             """{"streamSettings":{"network":"xhttp","xhttpSettings":{"sessionIDTable":"hex"}}}""",
             """{"streamSettings":{"network":"xhttp","xhttpSettings":{"xmux":{"maxConnections":2,"maxConcurrency":3}}}}""",
-            """{"streamSettings":{"network":"xdrive","xdriveSettings":{"service":"local"}}}""",
-            """{"settings":{"encryption":"mlkem768x25519plus.native.0rtt.$key32","multiplex":{"maxInnerConns":8,"xudpProxyUDP443":"skip"}},
-                "streamSettings":{"network":"xdrive","xdriveSettings":{"service":"local","remoteFolder":"x"}}}""",
             """{"settings":{"id":"${"x".repeat(31)}"}}""",
             """{"settings":{"encryption":"mlkem768x25519plus.native.0rtt.abc"}}""",
             """{"settings":{"flow":"xtls-rprx-direct"}}""",
@@ -168,18 +150,28 @@ class ProblemsTest {
             """{"streamSettings":{"finalmask":{"quicParams":{"congestion":"force-brutal"}}}}""",
             """{"streamSettings":{"finalmask":{"udp":[{"type":"udphop","settings":{"mode":"intervalRemote","interval":3}}]}}}""",
             """{"streamSettings":{"finalmask":{"tcp":[{"type":"nonsense"}]}}}""",
-            """{"streamSettings":{"finalmask":{"udp":[{"type":"turn","settings":{"servers":[{"server":"turns:a.example.com","username":"a","password":"b"}]}}]}}}""",
             """{"sendThrough":"example.com"}""",
             """{"streamSettings":{"network":"kcp","kcpSettings":{"mtu":1400,"maxSendingWindow":1399}}}""",
             """{"streamSettings":{"network":"xhttp","xhttpSettings":{"sessionIDTable":"number","sessionIDLength":9}}}""",
-            """$drive"streamSettings":{"network":"xdrive","xdriveSettings":{"service":"google-drive","remoteFolder":"x","secrets":["a","b"]}}}""",
-            """$drive"streamSettings":{"network":"xdrive","tlsSettings":{"alpn":["h3"]},"xdriveSettings":{"service":"local","remoteFolder":"x"},
-                "finalmask":{"quicParams":{"congestion":"brutal"}}}}""",
-            """$drive"streamSettings":{"network":"xdrive","tlsSettings":{"alpn":["h3"]},"xdriveSettings":{"service":"google-drive","remoteFolder":"x",
-                "secrets":["a","b","c"]},"finalmask":{"udp":[{"type":"salamander","settings":{"password":"x"}}]}}}""",
         )
-        for (changes in refused) assertTrue(changes, problemsOf(vless(changes)).isNotEmpty())
-        assertEquals(refused, Xray.complaints(refused.associateWith(::vless)).keys.toList())
+        for (core in Core.entries) {
+            for (changes in refused) assertTrue(changes, errors(vless(changes), core).isNotEmpty())
+            assertEquals("$core", refused, realCores.of(core).complaints(refused.associateWith(::vless)).keys.toList())
+        }
+    }
+
+    /** Xray has these, but nobody uses them. */
+    @Test
+    fun `what our core does not have is refused by it and by the app`() {
+        val encrypted = """"settings":{"encryption":"mlkem768x25519plus.native.0rtt.$key32"}"""
+        val rare = listOf(
+            """{$encrypted,"streamSettings":{"network":"xdrive","xdriveSettings":{"service":"local","remoteFolder":"x"}}}""",
+            """{"streamSettings":{"finalmask":{"tcp":[{"type":"xmc","settings":{"password":"x"}}]}}}""",
+        ) + listOf("xdns", "xicmp", "turn", "realm").map { """{"streamSettings":{"network":"kcp","finalmask":{"udp":[{"type":"$it","settings":{}}]}}}""" }
+        for (changes in rare) assertTrue(changes, errors(vless(changes), Core.Xes2ray).isNotEmpty())
+        val complaints = realCores.of(Core.Xes2ray).complaints(rare.associateWith(::vless))
+        assertEquals(rare, complaints.keys.toList())
+        for (complaint in complaints.values) assertTrue(complaint, "is not supported" in complaint)
     }
 
     @Test
@@ -187,9 +179,13 @@ class ProblemsTest {
         fun plain(address: String) = vless("""{"settings":{"address":"$address"},"streamSettings":{"security":null}}""")
         val local = listOf("192.168.1.5", "172.20.0.1", "10.1.1.1", "fd00::1", "router", "nas.home.arpa", "127.0.0.1")
         val public = listOf("172.32.0.1", "8.8.8.8", "2001:4860::1", "example.org")
-        for (address in local) assertEquals(address, 0, problemsOf(plain(address)).size)
-        for (address in public) assertEquals(address, 1, problemsOf(plain(address)).size)
-        assertEquals(public, Xray.complaints((local + public).associateWith(::plain)).keys.toList())
+        for (core in Core.entries) {
+            for (address in local) assertEquals(address, 0, problemsOf(plain(address), core).size)
+            // Our core leaves it to the user.
+            for (address in public) assertEquals(address, listOf(core == Core.Xes2ray), problemsOf(plain(address), core).map { it.isWarning })
+            val refused = if (core == Core.Xray) public else emptyList()
+            assertEquals(refused, realCores.of(core).complaints((local + public).associateWith(::plain)).keys.toList())
+        }
     }
 }
 

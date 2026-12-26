@@ -1,7 +1,5 @@
 package io.github.gnadgnaoh.xes2ray.core.schema
 
-import io.github.gnadgnaoh.xes2ray.core.at
-import io.github.gnadgnaoh.xes2ray.core.flag
 import io.github.gnadgnaoh.xes2ray.core.text
 import kotlinx.serialization.json.JsonPrimitive
 
@@ -21,26 +19,6 @@ private val sudokuHelp = t(
     "Làm dữ liệu trông giống chữ hoặc byte có quy luật, thay vì nhiễu ngẫu nhiên.",
 )
 private val customHelp = t("Own bytes before the first data, for both sides.", "Tự đặt các byte gửi trước dữ liệu đầu tiên, cho cả hai phía.")
-
-private val playerProfiles = Kind.Records(
-    fields {
-        add("username", t("Player name", "Tên người chơi"), Kind.Line(Checks.playerName), basic = true, required = true)
-        add("uuid", t("UUID", "UUID"), Kind.Line(Checks.uuid), basic = true, required = true)
-        add("texturesValue", t("Textures", "Dữ liệu skin (textures)"), Kind.Line(), basic = true, required = true)
-        add("texturesSignature", t("Signature of the textures", "Chữ ký của dữ liệu skin"), Kind.Line(), basic = true, required = true)
-    },
-)
-
-private val minecraftVersions = listOf("1.21.1", "1.21.3", "1.21.4", "1.21.5", "1.21.6", "1.21.8", "1.21.9", "1.21.11", "26.1", "26.2", "26.3")
-    .mapIndexed { i, version -> Option(JsonPrimitive(767 + i), t(version, version)) }
-
-private val minecraftPadding = Kind.Records(
-    fields {
-        add("direction", t("From", "Bên gửi"), Kind.Choice(listOf(named("c2s", "Phone", "Điện thoại"), named("s2c", "Server", "Máy chủ"))), basic = true, required = true)
-        add("length", t("Size", "Cỡ"), Kind.Span(3L..8_388_608, "B", asText = true), basic = true, required = true)
-        add("delay", t("Pause before it", "Nghỉ trước khi gửi"), Kind.Span(0L..10_000, "ms", asText = true), basic = true)
-    },
-)
 
 private val tcpLayers = Kind.Layers(
     listOf(
@@ -76,34 +54,6 @@ private val tcpLayers = Kind.Layers(
             },
         ),
         Layer(
-            "xmc", t("Minecraft", "Minecraft"), t("Looks like a Minecraft client.", "Trông giống người chơi Minecraft."),
-            fields {
-                add("hostname", t("Server name", "Tên máy chủ"), Kind.Line(), basic = true)
-                inside("", { it.scope.at("yggdrasil") == null }) {
-                    add("password", password, Kind.Line(secret = true), basic = true, required = true)
-                    add(
-                        "profiles", t("Player profiles", "Hồ sơ người chơi"), playerProfiles,
-                        t("Real accounts, as Mojang's session server describes them.", "Tài khoản có thật, lấy đúng như máy chủ phiên của Mojang trả về."),
-                        basic = true, required = true,
-                    )
-                }
-                add("protocolVersion", t("Version of the game", "Phiên bản trò chơi"), Kind.Choice(listOf(Option(null, t("Ask the server", "Hỏi máy chủ"))) + minecraftVersions))
-                add("noPadding", t("No padding at the start", "Không đệm lúc bắt đầu"), Kind.Switch())
-                add(
-                    "paddings", t("Padding at the start", "Đệm lúc bắt đầu"), minecraftPadding,
-                    t("In this order. The server needs the same list.", "Gửi theo thứ tự này. Máy chủ phải có danh sách giống vậy."),
-                    shown = { !it.scope.flag("noPadding") },
-                )
-                add("dataChannel", t("Channel for the data", "Kênh chở dữ liệu"), Kind.Line(Checks.minecraftName), hint = "xmc:data")
-                add("paddingChannel", t("Channel for the padding", "Kênh chở phần đệm"), Kind.Line(Checks.minecraftName), hint = "xmc:pad")
-                add(
-                    "yggdrasil", t("Login at another server (Yggdrasil)", "Đăng nhập máy chủ khác (Yggdrasil)"),
-                    Kind.Raw("""{"api": "https://skin.example.com/api/yggdrasil", "username": "Steve", "password": "secret"}"""),
-                    t("Instead of the password and the profiles.", "Dùng thay cho mật khẩu và hồ sơ người chơi."),
-                )
-            },
-        ),
-        Layer(
             "proxy-protocol", t("PROXY protocol", "PROXY protocol"),
             t("Tells a relay in front of the server which address the connection comes from.", "Báo cho trạm trung chuyển đứng trước máy chủ biết kết nối đến từ địa chỉ nào."),
             fields {
@@ -129,14 +79,6 @@ private val noiseItems = Kind.Records(
         add("randRange", t("Byte values", "Khoảng giá trị byte"), Kind.Span(0L..255), hint = "0-255", shown = { it.scope.text("type") == null })
         add("packet", t("Data", "Dữ liệu"), Kind.Line(clean = { it }), basic = true, shown = { it.scope.text("type") != null })
         add("delay", t("Pause after it", "Nghỉ sau khi gửi"), Kind.Span(0..INT, "ms"), basic = true)
-    },
-)
-
-private val turnServers = Kind.Records(
-    fields {
-        add("server", t("Address", "Địa chỉ"), Kind.Line(Checks.turnServer), hint = "turn.example.com:3478", basic = true, required = true)
-        add("username", t("User name", "Tên đăng nhập"), Kind.Line(), basic = true, required = true)
-        add("password", password, Kind.Line(secret = true), basic = true, required = true)
     },
 )
 
@@ -176,7 +118,6 @@ private val udpLayers = Kind.Layers(
             fields {
                 add("noise", t("Packets", "Các gói"), noiseItems, basic = true)
                 add("reset", t("Send again after", "Gửi lại sau"), Kind.Span(0..INT, "s"), hint = "0")
-                add("script", t("Lua script", "Mã Lua"), Kind.Line(clean = { it }), t("Used instead of the packets above.", "Dùng thay cho các gói ở trên."))
             },
         ),
         Layer(
@@ -201,44 +142,6 @@ private val udpLayers = Kind.Layers(
                 add("client", t("From the phone", "Từ điện thoại"), Kind.Raw("""[{"rand": 8}]"""), basic = true)
                 add("server", t("From the server", "Từ máy chủ"), Kind.Raw("""[{"rand": 8}]"""), basic = true)
                 add("mode", t("Placement", "Cách đặt"), choice("prefix", "standalone"))
-            },
-        ),
-        Layer(
-            "xdns", t("DNS tunnel", "Đường hầm DNS"),
-            t("Carries the data in DNS queries. mKCP only, very slow.", "Chở dữ liệu trong truy vấn DNS. Chỉ dùng với mKCP, rất chậm."),
-            fields {
-                add("domains", t("Domains", "Tên miền"), Kind.Raw("""[{"names": ["t.example.com"]}]"""), basic = true, required = true)
-                add("resolvers", t("DNS servers", "Máy chủ DNS"), Kind.Raw("""[{"addrs": ["udp://8.8.8.8:53"]}]"""), basic = true, required = true)
-                add("extraPoll", t("Extra queries", "Số truy vấn thêm"), Kind.Whole(0L..3), hint = "0")
-            },
-        ),
-        Layer(
-            "xicmp", t("ICMP tunnel", "Đường hầm ICMP"), t("Carries the data in ping packets. Root only.", "Chở dữ liệu trong gói ping. Chỉ dùng khi có root."),
-            fields {
-                add("dgram", t("Without raw sockets", "Không dùng raw socket"), Kind.Switch())
-                add("ips", t("Server addresses", "Các địa chỉ máy chủ"), Kind.Lines(Checks.address))
-            },
-        ),
-        Layer(
-            "turn", t("TURN relay", "Trạm chuyển tiếp TURN"),
-            t("Goes through a server for video calls.", "Đi vòng qua một máy chủ dành cho gọi video."),
-            fields {
-                add("servers", t("TURN servers", "Các máy chủ TURN"), turnServers, basic = true, required = true)
-                add("timeout", t("Request timeout", "Thời gian chờ trả lời"), Kind.Whole(500L..30_000, "ms"), hint = "5000")
-                add("lifetime", t("Lifetime of the relay address", "Thời hạn địa chỉ chuyển tiếp"), Kind.Whole(60L..3600, "s"), hint = "600")
-                add("idle", t("Close after idle", "Đóng khi rảnh quá"), Kind.Whole(1L..3600, "s"), hint = "300")
-                add("noChannelBind", t("No channels", "Không dùng kênh rút gọn"), Kind.Switch(), t("For servers that refuse them. Costs some data.", "Dành cho máy chủ không cho dùng. Tốn thêm chút dữ liệu."))
-            },
-        ),
-        Layer(
-            "realm", t("Realm (behind NAT)", "Realm (máy chủ sau NAT)"),
-            t("Finds a server behind NAT through a meeting point.", "Tìm máy chủ nằm sau NAT qua một điểm hẹn."),
-            fields {
-                add("url", t("Realm address", "Địa chỉ realm"), Kind.Line(), hint = "realm://token@host/name", basic = true, required = true)
-                add("stunServers", t("STUN servers", "Máy chủ STUN"), Kind.Lines(), basic = true, required = true)
-                add("ipMode", t("Address family", "Loại địa chỉ"), choice("dual", "v4", "v6"))
-                add("tlsConfig", t("TLS of the realm server", "TLS của máy chủ realm"), Kind.Raw("{}"))
-                add("portMapping", t("Port mapping", "Mở cổng tự động"), Kind.Raw("""{"enabled": true, "timeout": 10, "lifetime": 600}"""))
             },
         ),
     ),

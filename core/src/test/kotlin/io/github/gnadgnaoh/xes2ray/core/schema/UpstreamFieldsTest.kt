@@ -40,6 +40,10 @@ class UpstreamFieldsTest {
             "streamSettings.realitySettings.password", "streamSettings.xhttpSettings.extra",
             "streamSettings.finalmask.(tcp|udp).sudoku.(custom_table|custom_tables|padding_min|padding_max)",
         ),
+        "too rare, so our core does not have it" to listOf(
+            "streamSettings.xdriveSettings.*", "streamSettings.finalmask.tcp.xmc.*", "streamSettings.finalmask.udp.(xdns|xicmp|turn|realm).*",
+            "streamSettings.finalmask.udp.noise.script", "streamSettings.xhttpSettings.h2Params.*",
+        ),
         "removed by Xray or without effect" to listOf(
             "mux", "proxySettings", "settings.(seed|email)", "streamSettings.tlsSettings.allowInsecure", "streamSettings.kcpSettings.(header|seed)",
         ),

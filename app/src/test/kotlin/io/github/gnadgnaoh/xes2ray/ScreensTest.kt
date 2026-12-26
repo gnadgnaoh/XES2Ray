@@ -141,18 +141,11 @@ class ScreensTest {
     }
 
     @Test
-    fun `home tells which core works`() {
-        daemon.example = Status(Status.State.On, core = Core.Xray, standIn = "px-a: a multiplexer needs Xray")
+    fun `home tells that the core has made a mistake`() {
+        daemon.example = Status(Status.State.On, core = Core.Xes2ray, mistake = "src/flow.rs:12: index out of bounds")
         show { it.withServers() }
         compose.runOnUiThread { model.proxy.enter(); model.proxy.switch(true) }
         until { model.proxy.state.value.run { isOn && wanted == null } }
-        compose.onNodeWithText("Đang dùng Xray").assertExists()
-        picture("home-stand-in")
-
-        daemon.example = Status(Status.State.On, core = Core.Xes2ray, mistake = "src/flow.rs:12: index out of bounds")
-        compose.runOnUiThread { model.proxy.switch(true) }
-        until { model.proxy.state.value.run { status?.mistake != null && wanted == null } }
-        compose.onNodeWithText("Đang dùng Xray").assertDoesNotExist()
         picture("home-mistake")
         compose.onNodeWithContentDescription("Đóng").performClick()
         compose.onNodeWithText("vừa gặp lỗi", substring = true).assertDoesNotExist()

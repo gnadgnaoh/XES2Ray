@@ -248,13 +248,13 @@ private fun cores() = listOf(
     Choice(
         Core.Xes2ray, nameOf(Core.Xes2ray),
         t(
-            "Made for this app. Needs far less memory and power. If a server needs something it does not have yet, Xray takes its place and the home screen says so.",
-            "Viết riêng cho app này, tốn ít RAM và pin hơn hẳn. Nếu máy chủ cần tính năng mà lõi chưa có thì Xray chạy thay, và màn hình chính sẽ báo.",
+            "Made for this app. Does the same with far less memory and work for the processor.",
+            "Viết riêng cho app này. Làm cùng việc đó nhưng tốn ít RAM và CPU hơn hẳn.",
         ),
     ),
     Choice(
         Core.Xray, nameOf(Core.Xray),
-        t("The original Xray-core. To compare, or if the other core has trouble with your server.", "Bản gốc Xray-core. Để so sánh, hoặc khi lõi kia gặp lỗi với máy chủ của bạn."),
+        t("The original Xray-core, as a way back if the other core has trouble. It leaves the app soon.", "Bản gốc Xray-core, để lùi về khi lõi kia gặp lỗi. Sắp được bỏ khỏi app."),
     ),
 )
 

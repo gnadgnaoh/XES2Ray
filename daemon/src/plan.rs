@@ -11,10 +11,10 @@ use crate::network::Kind;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Make {
-    /// Our own core.
-    Xes2ray,
-    /// The only one in plans of older versions.
+    /// Our own core. Also for plans of versions that did not have it.
     #[default]
+    Xes2ray,
+    /// The way back.
     Xray,
 }
 

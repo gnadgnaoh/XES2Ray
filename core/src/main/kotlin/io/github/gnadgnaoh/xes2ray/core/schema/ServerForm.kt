@@ -105,10 +105,10 @@ private val downloadFields = fields {
     add("port", port, Kind.Whole(1L..65535), basic = true, required = true)
 }
 
-/** The XHTTP options that Xray reads for the download side. The rest is about uploads. */
+/** The XHTTP options that count for the download side. The rest is about uploads. */
 private val downloadTransport = setOf(
     "host", "path", "headers", "xPaddingBytes", "xPaddingObfsMode", "xPaddingPlacement", "xPaddingKey", "xPaddingHeader", "xPaddingMethod",
-    "sessionIDPlacement", "sessionIDKey", "xmux", "h2Params",
+    "sessionIDPlacement", "sessionIDKey", "xmux",
 )
 
 private val vlessSections = listOf(

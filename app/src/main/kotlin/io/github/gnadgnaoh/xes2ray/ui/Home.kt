@@ -293,16 +293,6 @@ private fun Problems(model: Model, library: Library, state: ProxyState, go: (Pla
         )
     }
     if (state.wanted == null && status?.state == Status.State.On && status.silentProvider != null) SilentProvider(status.silentProvider!!)
-    if (state.isOn && status?.standIn != null) {
-        ProblemCard(
-            t("Xray is in use", "Đang dùng Xray"),
-            t(
-                "This server or your settings need something that ${nameOf(Core.Xes2ray)} does not have yet, so Xray has taken its place.",
-                "Máy chủ này hoặc cài đặt của bạn cần một tính năng mà ${nameOf(Core.Xes2ray)} chưa có, nên Xray chạy thay.",
-            ),
-            status.standIn, serious = false,
-        )
-    }
     var read by rememberSaveable { mutableStateOf<String?>(null) }
     if (state.isOn && status?.mistake != null && status.mistake != read) {
         ProblemCard(

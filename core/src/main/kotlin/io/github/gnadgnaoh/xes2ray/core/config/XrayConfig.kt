@@ -347,6 +347,9 @@ private fun dropsQuic(outbound: JsonObject): Boolean {
 internal fun complete(outbound: JsonObject): JsonObject {
     var out = inUse(outbound)
     if (out.text("protocol") == "vless" && out.text("settings.encryption") == null) out = out.setting("settings.encryption", "none")
+    if (out.obj(DOWNLOAD) != null && out.text("$DOWNLOAD.address") == null) {
+        out.at("settings.address")?.let { out = out.setting("$DOWNLOAD.address", it) }
+    }
     if (out.text("streamSettings.network") == "hysteria") out = out.setting("streamSettings.hysteriaSettings.version", JsonPrimitive(2))
     return out
 }

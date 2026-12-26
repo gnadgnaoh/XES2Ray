@@ -80,7 +80,7 @@ impl Mask {
                 ensure!(version < 3, "proxy-protocol.version {version} does not exist");
                 Self::Origin(version)
             }
-            other => bail!("finalmask.tcp {other} needs Xray"),
+            other => bail!("finalmask.tcp {other} is not supported"),
         })
     }
 }

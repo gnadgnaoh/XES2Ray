@@ -74,7 +74,7 @@ impl Names {
                 ("full", _) => drop(names.full.insert(lower())),
                 ("domain", _) => drop(names.below.insert(lower())),
                 ("keyword", _) => names.parts.push(lower()),
-                _ => bail!("names of the kind {kind} need Xray"),
+                _ => bail!("names of the kind {kind} are not supported"),
             }
         }
         Ok(names)
@@ -103,7 +103,8 @@ impl Nets {
     pub fn read<'a>(list: impl Iterator<Item = &'a str>) -> Result<Self> {
         let one = |text: &str| {
             let (address, bits) = text.split_once('/').unwrap_or((text, ""));
-            let address: IpAddr = address.parse().ok().with_context(|| format!("the address {text} needs Xray"))?;
+            let address: IpAddr =
+                address.parse().ok().with_context(|| format!("the address {text} is not supported"))?;
             let most = if address.is_ipv4() { 32 } else { 128 };
             let bits =
                 if bits.is_empty() { most } else { bits.parse().with_context(|| format!("wrong range {text}"))? };

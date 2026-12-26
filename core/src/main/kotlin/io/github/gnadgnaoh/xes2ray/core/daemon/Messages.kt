@@ -44,7 +44,6 @@ data class Status(
     /** The core that works. */
     val core: Core? = null,
     /** Why this is Xray and not our own core, although the user wants that one. */
-    val standIn: String? = null,
     /** A mistake that our core has made. It goes on after that. */
     val mistake: String? = null,
 ) {

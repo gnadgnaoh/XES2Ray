@@ -11,9 +11,7 @@ object Checks {
     private val hex = Regex("[0-9a-fA-F]*")
     private val uuidForm = Regex("[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}")
     private val bandwidth = Regex("(\\d+(?:\\.\\d+)?)\\s*(b|bps|k|kb|kbps|m|mb|mbps|g|gb|gbps|t|tb|tbps)?", RegexOption.IGNORE_CASE)
-    private val turnForm = Regex("(?:turn:(?://)?)?(\\[[^\\[\\]]+]|[^:/@?\\[\\]]+)(?::(\\d+))?(?:\\?transport=udp)?", RegexOption.IGNORE_CASE)
     private val dnsForm = Regex("(?:udp|tcp|https|h2c)://(\\[[^\\[\\]/]+]|[^:/@?#\\[\\]]+)(?::(\\d+))?(?:/\\S*)?")
-    private val minecraftForm = Regex("(?!minecraft:|\\.\\.:)[a-z0-9_.-]+:[a-z0-9/._-]+")
 
     val host: Check = {
         if (isIp(it) || (it.length <= 253 && hostName.matches(it))) {
@@ -25,16 +23,8 @@ object Checks {
 
     val uuid: Check = { if (uuidForm.matches(it)) null else Text("Must be a UUID", "Phải là UUID") }
 
-    /** Xray takes a UUID, or any text of up to 30 bytes that it turns into one. */
+    /** A UUID, or any text of up to 30 bytes that it turns into one. */
     val userId: Check = { if (it.encodeToByteArray().size in 1..30) null else uuid(it) }
-
-    val playerName: Check = {
-        if (it.length in 3..16 && it.all { c -> c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c == '_' }) {
-            null
-        } else {
-            Text("3 to 16 letters, digits or _", "Từ 3 đến 16 chữ cái, chữ số hoặc _")
-        }
-    }
 
     val encryption: Check = { if (it == "none" || isVlessEncryption(it)) null else badEncryption }
 
@@ -54,11 +44,7 @@ object Checks {
     }
 
     val sendThrough: Check = {
-        if (it == "origin" || it == "srcip" || isIpRange(it)) {
-            null
-        } else {
-            Text("Must be an IP address, an IP range, origin or srcip", "Phải là địa chỉ IP, dải IP, origin hoặc srcip")
-        }
+        if (isIpRange(it)) null else Text("Must be an IP address or range", "Phải là địa chỉ hoặc dải IP")
     }
 
     /** Hysteria style rate such as "100 mbps". Zero turns the limit off, anything else is at least 64 KiB/s. */
@@ -84,7 +70,7 @@ object Checks {
         if (good) null else Text("Write ports such as 443,20000-30000", "Ghi cổng dạng 443,20000-30000")
     }
 
-    /** A name together with everything below it, or one of Xray's other notations. */
+    /** A name together with everything below it, or one of the other notations that Xray has made known. */
     val domainRule: Check = check@{
         val rest = it.substringAfter(':')
         val good = when (it.substringBefore(':', "")) {
@@ -115,41 +101,13 @@ object Checks {
         }
     }
 
-    val webAddress: Check = {
-        val rest = it.removePrefix("https://").removePrefix("http://")
-        if (rest != it && rest.isNotEmpty() && rest.none { c -> c in "@?# " }) {
-            null
-        } else {
-            Text("Must be an http:// or https:// address", "Phải là địa chỉ http:// hoặc https://")
-        }
-    }
-
-    /** Xray speaks with TURN servers over UDP only. */
-    val turnServer: Check = {
-        val place = turnForm.matchEntire(it)?.destructured
-        if (place != null && host(place.component1().removeSurrounding("[", "]")) == null && ports(place.component2().ifEmpty { "3478" }) == null) {
-            null
-        } else {
-            Text("Must be an address such as turn.example.com:3478", "Phải là địa chỉ dạng turn.example.com:3478")
-        }
-    }
-
-    /** A name of the kind Minecraft gives to its own things. */
-    val minecraftName: Check = {
-        if (minecraftForm.matches(it) && it.length <= 128) {
-            null
-        } else {
-            Text("Must be a name such as xmc:data, and not start with minecraft:", "Phải là tên dạng xmc:data và không bắt đầu bằng minecraft:")
-        }
-    }
-
     val address: Check = { if (isIp(it)) null else Text("Must be an IP address", "Phải là địa chỉ IP") }
 
     val addressRange: Check = {
         if (isIpRange(it)) null else Text("Must be an IP address or range", "Phải là địa chỉ hoặc dải IP")
     }
 
-    /** base64url without padding, the only form Xray reads, from whatever form was pasted. */
+    /** base64url without padding, the only form that the cores read, from whatever form was pasted. */
     val base64Url: (String) -> String = { it.trim().trimEnd('=').replace('+', '-').replace('/', '_') }
 
     /** base64url text that decodes to one of [sizes] bytes. */
