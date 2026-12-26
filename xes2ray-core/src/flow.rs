@@ -1,6 +1,7 @@
 //! What an app and a server have to say to each other.
 
 use std::collections::VecDeque;
+use std::mem;
 use std::net::{IpAddr, Shutdown, SocketAddr};
 use std::os::fd::OwnedFd;
 use std::rc::Rc;
@@ -13,7 +14,8 @@ use crate::config::{Mode, Server};
 use crate::conn::{Conn, MOVES};
 use crate::core::{CONN, Core, FLOW, Timer};
 use crate::crypt::Crypt;
-use crate::names::{Origin, Waiter};
+use crate::log::{self, Level};
+use crate::names::{Origin, Reach, Waiter};
 use crate::rescue::stumble;
 use crate::route::{Target, Way};
 use crate::slab::Token;
@@ -44,6 +46,8 @@ pub enum Near {
     Session(Token),
     /// Our own questions to a DNS server.
     Names(usize),
+    /// One of them with its number, for a server over HTTPS.
+    Question(usize, u16),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -95,6 +99,8 @@ pub struct Flow {
     /// How many kinds of addresses were looked for.
     looked: usize,
     pub server: Option<Rc<Server>>,
+    /// The connection to another server that this flow carries.
+    pub owner: Token,
     /// What VLESS is asked for, and its header until that is sent.
     pub command: u8,
     pub head: Vec<u8>,
@@ -172,6 +178,7 @@ impl Flow {
             user: 0,
             looked: 0,
             server: None,
+            owner: Token::default(),
             command: TCP,
             head: Vec::new(),
             queue: Vec::new(),
@@ -241,7 +248,18 @@ impl Flow {
         let has_two = self.server.as_ref().is_some_and(|server| server.down.is_some() || server.old_web.get());
         let most = if has_two { 2 } else { 1 };
         let is_good = |sent: &Vec<u8>| self.moves < MOVES && (sent.is_empty() || self.moves < most && !conn.ended);
-        !(conn.is_final || self.uploaded || self.downloaded) && self.sent.as_ref().is_some_and(is_good)
+        let is_over = self.downloaded || self.uploaded && !self.is_question();
+        !(conn.is_final || is_over) && self.sent.as_ref().is_some_and(is_good)
+    }
+
+    /// Whether it is a single question for a DNS server.
+    pub fn is_question(&self) -> bool {
+        matches!(self.near, Near::Question(..))
+    }
+
+    /// Whether nothing follows after `count` bytes were fetched.
+    pub fn is_all(&self, count: Option<usize>) -> bool {
+        count == Some(0) || self.is_question() && self.queue.is_empty()
     }
 
     /// Whether it goes before what apps say in their connections: a question, or something in datagrams.
@@ -725,7 +743,7 @@ impl Core {
             && let Some(name) = &flow.target.name
         {
             flow.looked += 1;
-            match self.look_up(&Rc::from(&**name), *kind, Waiter::Flow(flow.token)) {
+            match self.look_up(&Rc::from(&**name), *kind, Reach::All, Waiter::Flow(flow.token)) {
                 Some((_, addresses, _)) => flow.target.ip = addresses.first().copied(),
                 None => {
                     flow.stage = Stage::Naming;
@@ -792,7 +810,7 @@ impl Core {
     /// has heard already.
     pub fn start_again(&mut self, flow: &mut Flow, sent: Vec<u8>) -> Result<()> {
         let server = flow.server.clone().context("there is no server")?;
-        flow.head = header(&server, flow.command, &flow.target);
+        flow.head = if flow.is_question() { Vec::new() } else { header(&server, flow.command, &flow.target) };
         if !sent.is_empty() {
             flow.queue = sent;
         }
@@ -804,6 +822,11 @@ impl Core {
         let is_grpc = server.transport.http().is_some_and(|http| http.mode == Mode::Grpc);
         flow.messages = is_grpc.then(Box::default);
         flow.answer = Answer::Version;
+        if flow.is_question() {
+            // There is nothing around it.
+            (flow.answer, flow.uploaded) = (Answer::Left(0), false);
+            flow.kept.clear();
+        }
         flow.crypt = match &server.crypt {
             Some(config) => {
                 let vision = server.vision.map(|_| Box::new(Vision::new(server.id)));
@@ -887,13 +910,16 @@ impl Core {
         let time = (self.now - flow.since) as f32 / 1000.0;
         let server = flow.server.as_ref().map_or("", |server| &server.tag);
         let through = if server.is_empty() { "" } else { " through " };
-        note!(
-            Info,
-            "{}{through}{server} ends after {time:.1} s with {} bytes up, {} down: {why:#}",
-            flow.target,
-            flow.up,
-            flow.down
-        );
+        let level = if flow.is_question() { Level::Debug } else { Level::Info };
+        if log::shows(level) {
+            let (target, up, down) = (&flow.target, flow.up, flow.down);
+            log::write(
+                Some(level),
+                format_args!(
+                    "{target}{through}{server} ends after {time:.1} s with {up} bytes up, {down} down: {why:#}"
+                ),
+            );
+        }
         self.held -= flow.held;
         let mut own = Token::default();
         if let Some(conn) = conn {
@@ -911,9 +937,21 @@ impl Core {
             }
             // It finds out when it wants to send something.
             (Near::Session(_), _) => {}
-            (Near::Names(server), _) => self.cut_off.push(*server),
+            (Near::Names(server), _) => self.cut_off.push((*server, None)),
+            (Near::Question(server, id), _) => {
+                if !flow.downloaded {
+                    self.cut_off.push((*server, Some(*id)));
+                }
+            }
         }
         self.flows.release(flow.token);
+        if !flow.downloaded
+            && let Some(conn) = self.conns.get(flow.owner)
+        {
+            // All that it will see is an end.
+            conn.is_cut = true;
+            self.again.push((CONN, flow.owner));
+        }
     }
 
     // From the server to the app
@@ -928,6 +966,14 @@ impl Core {
 
     /// The app has everything that the server had for it. Now it can say goodbye.
     pub fn complete(&mut self, flow: &mut Flow) -> Result<()> {
+        if let Near::Question(server, id) = flow.near {
+            let mut message = mem::take(&mut flow.kept);
+            if let Some(number) = message.first_chunk_mut() {
+                *number = id.to_be_bytes();
+            }
+            self.heard.push((server, message));
+            bail!("it has its answer");
+        }
         let Near::App(socket) = &flow.near else { bail!("the server has ended it") };
         let _ = SockRef::from(socket).shutdown(Shutdown::Write);
         flow.stage = Stage::Closing;

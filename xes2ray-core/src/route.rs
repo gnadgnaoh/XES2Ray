@@ -22,6 +22,11 @@ impl Target {
         Self { ip: Some(ip), name: None, port, by_address: false }
     }
 
+    /// A place of which only the name is known.
+    pub fn named(name: &str, port: u16) -> Self {
+        Self { ip: None, name: Some(name.into()), port, by_address: false }
+    }
+
     /// The name that the server gets instead of the address.
     pub fn name(&self) -> Option<&str> {
         self.name.as_deref().filter(|_| !self.by_address || self.ip.is_none())

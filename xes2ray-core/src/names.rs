@@ -11,22 +11,25 @@ use anyhow::{Context, Result, anyhow, bail};
 use ring::rand::SecureRandom;
 use socket2::Socket;
 
-use crate::config::{Action, Dns, Fixed, NameRule, NameServer};
+use crate::config::{Action, Dns, Fixed, NameRule, NameServer, Options, Server, Site, Speech, Via};
 use crate::core::{self, ASK, Core, LOOKUP, Timer};
 use crate::dns::{self, FAILED};
 use crate::flow::{Flow, Near, TCP, UDP};
-use crate::log;
+use crate::keys::{self, Seek};
 use crate::note;
 use crate::rescue::stumble;
 use crate::route::{self, Rules, Target, Way};
 use crate::session::Back;
 use crate::slab::Token;
 use crate::sys::{self, Epoll, part};
+use crate::{doh, log};
 
 /// Milliseconds until the next server is asked as well, if the question went through the proxy.
 const HURRY: u64 = 1_000;
 /// How long to wait for the answer to a question that is only passed on.
 const PATIENCE: u64 = 5_000;
+/// How long to wait for whoever knows the key of a server.
+const KEY_PATIENCE: u64 = 3_000;
 /// How long it counts whether there is a way to addresses of IPv6.
 const FRESH: u64 = 10_000;
 /// A connection for questions is closed after that.
@@ -56,14 +59,27 @@ pub enum Waiter {
     Question(Origin, dns::Question, Vec<u8>),
     Flow(Token),
     Conn(Token),
+    /// One of our DNS servers, which has only a name.
+    Names(usize),
+    /// A server, for the key that is published at the name.
+    Key(Rc<Server>),
+}
+
+/// Who may be asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Reach {
+    All,
+    /// Not through the proxy, as that needs the answer.
+    Direct,
+    /// Of those only the ones that have an address, as the others need the answer.
+    Known,
 }
 
 /// Someone is asked for the addresses of a name.
 pub struct Lookup {
     name: Rc<str>,
     kind: u16,
-    /// Only servers that can be asked without the proxy.
-    direct: bool,
+    reach: Reach,
     waiters: Vec<Waiter>,
     /// Numbers of the servers that can be asked, and how many of them were.
     order: Vec<usize>,
@@ -81,7 +97,7 @@ impl Lookup {
     pub fn waiting(&self) -> impl Iterator<Item = Token> {
         self.waiters.iter().filter_map(|waiter| match waiter {
             Waiter::Flow(token) | Waiter::Conn(token) => Some(*token),
-            Waiter::Question(..) => None,
+            Waiter::Question(..) | Waiter::Names(_) | Waiter::Key(_) => None,
         })
     }
 
@@ -133,13 +149,68 @@ struct Ready {
     way: Way,
     /// The flow for questions through the proxy.
     flow: Token,
+    /// What it is for flows if it is asked over HTTPS.
+    web: Option<Rc<Server>>,
+    /// The address of one that has a name, and until when that counts. Questions wait for it with their numbers.
+    address: Option<(SocketAddr, u64)>,
+    waiting: Vec<(u16, Vec<u8>)>,
+    /// How to get there, if that is different from other connections without the proxy.
+    options: Option<Options>,
+    /// What it is only asked for: the key of a server.
+    label: Option<String>,
+}
+
+impl Ready {
+    fn new(server: NameServer, rules: &Rules) -> Result<Self> {
+        let target = match &server.place {
+            Site::Nowhere => None,
+            Site::Address(address) => Some(Target::at(address.ip(), address.port())),
+            Site::Name(name, port) => Some(Target::named(name, *port)),
+        };
+        let is_udp = server.speech == Speech::Datagrams;
+        let way = target.map_or(Way::Block, |target| rules.way(&server.tag, "", is_udp, &target));
+        let mut made = Self {
+            server,
+            way,
+            flow: Token::default(),
+            web: None,
+            address: None,
+            waiting: Vec::new(),
+            options: None,
+            label: None,
+        };
+        if way == Way::Proxy {
+            made.connect(Via::Chosen, &Options::default())?;
+        }
+        Ok(made)
+    }
+
+    /// Gets ready for questions over HTTPS, if there will be any.
+    fn connect(&mut self, via: Via, options: &Options) -> Result<()> {
+        if let Speech::Web { path, is_secret } = &self.server.speech {
+            self.web = Some(Rc::new(doh::server(&self.server.place, path, *is_secret, via, options)?));
+        }
+        Ok(())
+    }
 }
 
 impl Display for Ready {
     fn fmt(&self, out: &mut fmt::Formatter) -> fmt::Result {
-        match self.server.address {
-            Some(address) => write!(out, "{}:{address}", if self.server.tcp { "TCP" } else { "UDP" }),
-            None => write!(out, "nobody"),
+        let kind = match self.server.speech {
+            Speech::Datagrams => "UDP",
+            Speech::Stream => "TCP",
+            Speech::Web { is_secret, .. } => {
+                if is_secret {
+                    "HTTPS"
+                } else {
+                    "H2C"
+                }
+            }
+        };
+        match &self.server.place {
+            Site::Nowhere => write!(out, "nobody"),
+            Site::Address(address) => write!(out, "{kind}:{address}"),
+            Site::Name(name, port) => write!(out, "{kind}:{name}:{port}"),
         }
     }
 }
@@ -153,7 +224,7 @@ pub struct Names {
     /// What cannot be answered here goes through the proxy.
     passes_through: bool,
     memory: HashMap<(Rc<str>, u16), Memory>,
-    running: HashMap<(Rc<str>, u16, bool), Token>,
+    running: HashMap<(Rc<str>, u16, Reach), Token>,
     asked: HashMap<(usize, u16), (Purpose, u64)>,
     /// Whether there is a way to addresses of IPv6, and since when that is known.
     v6: (bool, u64),
@@ -161,17 +232,18 @@ pub struct Names {
 }
 
 impl Names {
-    pub fn new(dns: Dns, rules: &Rules, shows: bool) -> Self {
-        let ready = |server: NameServer| {
-            let way = server.address.map(|address| {
-                let target = Target::at(address.ip(), address.port());
-                rules.way(&server.tag, "", !server.tcp, &target)
-            });
-            Ready { server, way: way.unwrap_or(Way::Block), flow: Token::default() }
-        };
-        Self {
+    pub fn new(dns: Dns, rules: &Rules, direct: &Options, shows: bool) -> Result<Self> {
+        let mut servers = Vec::with_capacity(dns.servers.len());
+        for server in dns.servers {
+            let mut ready = Ready::new(server, rules)?;
+            if ready.way == Way::Direct {
+                ready.connect(Via::Net, direct)?;
+            }
+            servers.push(ready);
+        }
+        Ok(Self {
             hosts: dns.hosts,
-            servers: dns.servers.into_iter().map(ready).collect(),
+            servers,
             stale: dns.stale,
             rules: dns.rules,
             passes_through: dns.passes_through,
@@ -180,13 +252,25 @@ impl Names {
             asked: HashMap::new(),
             v6: (false, 0),
             shows,
-        }
+        })
+    }
+
+    /// Those that are asked over HTTPS.
+    pub fn web_servers(&self) -> impl Iterator<Item = Rc<Server>> {
+        self.servers.iter().filter_map(|ready| ready.web.clone())
     }
 
     /// The servers for a name in the order in which they are asked: first those that are for this name.
-    fn order(&self, name: &str, direct: bool) -> Vec<usize> {
+    fn order(&self, name: &str, reach: Reach) -> Vec<usize> {
         let mut order = Vec::new();
-        let can_ask = |ready: &Ready| ready.way == Way::Direct || ready.way == Way::Proxy && !direct;
+        let can_ask = |ready: &Ready| {
+            let is_known = !matches!(ready.server.place, Site::Name(..));
+            match ready.way {
+                Way::Direct => is_known || reach != Reach::Known,
+                Way::Proxy => reach == Reach::All,
+                _ => false,
+            }
+        };
         for special in [true, false] {
             for (at, ready) in self.servers.iter().enumerate() {
                 let server = &ready.server;
@@ -237,7 +321,11 @@ impl Names {
             let _ = write!(found, "{}{address}", if found.is_empty() { "" } else { ", " });
         }
         let time = time.map(|time| format!(" {time}ms")).unwrap_or_default();
-        let kind = if kind == dns::AAAA { "AAAA" } else { "A" };
+        let kind = match kind {
+            dns::AAAA => "AAAA",
+            dns::HTTPS => "HTTPS",
+            _ => "A",
+        };
         let problem = if code == 0 { String::new() } else { format!(" <code {code}>") };
         log::write(None, format_args!("{server} {how}: {name} {kind} -> [{found}]{time}{problem}"));
     }
@@ -259,9 +347,9 @@ impl Core {
         match action {
             Action::Answer if matches!(question.kind, dns::A | dns::AAAA) => {
                 let (name, kind) = (Rc::<str>::from(&*question.name), question.kind);
-                match self.known(&name, kind, false) {
+                match self.known(&name, kind, Reach::All) {
                     Some(known) => self.answer(&origin, &question, &message, &known),
-                    None => self.search(name, kind, false, Some(Waiter::Question(origin, question, message))),
+                    None => self.search(name, kind, Reach::All, Some(Waiter::Question(origin, question, message))),
                 }
             }
             Action::Refuse(code) => {
@@ -295,18 +383,16 @@ impl Core {
     }
 
     /// Looks for addresses. If it returns none, `waiter` will get them.
-    pub fn look_up(&mut self, name: &Rc<str>, kind: u16, waiter: Waiter) -> Option<Known> {
-        // What leads to the server must not need it.
-        let direct = matches!(waiter, Waiter::Conn(_));
-        let known = self.known(name, kind, direct);
+    pub fn look_up(&mut self, name: &Rc<str>, kind: u16, reach: Reach, waiter: Waiter) -> Option<Known> {
+        let known = self.known(name, kind, reach);
         if known.is_none() {
-            self.search(name.clone(), kind, direct, Some(waiter));
+            self.search(name.clone(), kind, reach, Some(waiter));
         }
         known
     }
 
     /// What we know without asking anyone. Something old is better than nothing, and will be renewed.
-    fn known(&mut self, name: &Rc<str>, kind: u16, direct: bool) -> Option<Known> {
+    fn known(&mut self, name: &Rc<str>, kind: u16, reach: Reach) -> Option<Known> {
         let (name, fixed) = self.names.fixed(name);
         if let Some(addresses) = fixed {
             let addresses: Rc<[IpAddr]> =
@@ -323,12 +409,12 @@ impl Core {
             }
             if now < memory.until + self.names.stale {
                 self.names.tell(&"memory", "cache OPTIMISTE", &name, kind, code, &addresses, None);
-                self.search(name, kind, direct, None);
+                self.search(name, kind, reach, None);
                 return Some((code, addresses, OLD));
             }
         }
         // Nobody can use addresses that lead nowhere.
-        let order = self.names.order(&name, direct);
+        let order = self.names.order(&name, reach);
         let is_wanted = |core: &mut Self, at: usize| {
             let server = &core.names.servers[at].server;
             if kind == dns::A { server.v4 } else { server.v6 && (!server.looks_for_ways || core.has_v6()) }
@@ -353,19 +439,73 @@ impl Core {
     }
 
     /// Has someone look for the addresses of a name. This never calls back before it returns.
-    fn search(&mut self, name: Rc<str>, kind: u16, direct: bool, waiter: Option<Waiter>) {
+    fn search(&mut self, name: Rc<str>, kind: u16, reach: Reach, waiter: Option<Waiter>) {
         let name = self.names.fixed(&name).0;
-        let key = (name.clone(), kind, direct);
+        let key = (name.clone(), kind, reach);
         if let Some(lookup) = self.names.running.get(&key).and_then(|token| self.lookups.get(*token)) {
             lookup.waiters.extend(waiter);
             return;
         }
-        let order = self.names.order(&name, direct);
+        let order = self.names.order(&name, reach);
+        self.begin_search(key, order, waiter);
+    }
+
+    /// The same for the key of a server, which is `seek`.
+    pub fn search_key(&mut self, server: &Rc<Server>, seek: &Seek) {
+        let key = (seek.name.clone(), dns::HTTPS, Reach::Direct);
+        if let Some(lookup) = self.names.running.get(&key).and_then(|token| self.lookups.get(*token)) {
+            let is_same = |waiter: &Waiter| matches!(waiter, Waiter::Key(other) if Rc::ptr_eq(other, server));
+            if !lookup.waiters.iter().any(is_same) {
+                lookup.waiters.push(Waiter::Key(server.clone()));
+            }
+            return;
+        }
+        // Whoever is asked gets a second chance.
+        let order = match self.key_server(seek) {
+            Ok(at) => vec![at; 2],
+            Err(error) => {
+                note!(Warning, "nobody can be asked for the key of {}: {error:#}", seek.name);
+                Vec::new()
+            }
+        };
+        self.begin_search(key, order, Some(Waiter::Key(server.clone())));
+    }
+
+    /// The number of the DNS server that knows the key of a server.
+    fn key_server(&mut self, seek: &Seek) -> Result<usize> {
+        let is_same = |ready: &Ready| ready.label.as_ref() == Some(&seek.label);
+        if let Some(at) = self.names.servers.iter().position(is_same) {
+            return Ok(at);
+        }
+        let server = NameServer {
+            place: seek.place.clone(),
+            speech: seek.speech.clone(),
+            tag: String::new(),
+            patience: KEY_PATIENCE,
+            v4: true,
+            v6: true,
+            looks_for_ways: false,
+            // It is not asked for anything else.
+            names: None,
+            special: true,
+            last: false,
+            keeps: false,
+        };
+        let mut ready = Ready::new(server, &Rules::default())?;
+        (ready.way, ready.label, ready.options) = (Way::Direct, Some(seek.label.clone()), seek.options.clone());
+        let options = ready.options.clone().unwrap_or_else(|| self.direct_options.clone());
+        ready.connect(Via::Net, &options)?;
+        self.names.servers.push(ready);
+        Ok(self.names.servers.len() - 1)
+    }
+
+    fn begin_search(&mut self, key: (Rc<str>, u16, Reach), order: Vec<usize>, waiter: Option<Waiter>) {
         let token = self.lookups.reserve();
+        let (name, kind, reach) = key.clone();
         let lookup = Lookup {
             name,
             kind,
-            direct,
+            reach,
             waiters: waiter.into_iter().collect(),
             order,
             next: 0,
@@ -429,18 +569,71 @@ impl Core {
 
     fn ask(&mut self, server: usize, token: Token, lookup: &Lookup) -> Result<u16> {
         let id = self.fresh_id(server)?;
-        let message = dns::ask(id, &lookup.name, lookup.kind)?;
-        let ready = &self.names.servers[server];
-        let (address, tcp, patience) =
-            (ready.server.address.context("it is nobody")?, ready.server.tcp, ready.server.patience);
-        let purpose = Purpose::Lookup(token);
-        if ready.way == Way::Proxy {
-            self.ask_through(server, &message)?;
-        } else {
-            self.ask_directly(Some(server), address, tcp, id, purpose, &message, patience)?;
-        }
-        self.names.asked.insert((server, id), (purpose, self.now + patience));
+        // Over HTTPS the length would tell what the question is about.
+        let is_web = matches!(self.names.servers[server].server.speech, Speech::Web { .. });
+        let padding = is_web.then(|| 100 + (self.dice() % 201) as u16);
+        let message = dns::ask(id, &lookup.name, lookup.kind, padding)?;
+        self.send_question(server, id, message)?;
+        let patience = self.names.servers[server].server.patience;
+        self.names.asked.insert((server, id), (Purpose::Lookup(token), self.now + patience));
         Ok(id)
+    }
+
+    /// Has one of our servers get a question with the number `id`.
+    fn send_question(&mut self, server: usize, id: u16, message: Vec<u8>) -> Result<()> {
+        let ready = &self.names.servers[server];
+        if let Some(web) = ready.web.clone() {
+            return self.ask_over_web(server, web, id, message);
+        }
+        if ready.way == Way::Proxy {
+            return self.ask_through(server, &message);
+        }
+        let name = match &ready.server.place {
+            Site::Nowhere => bail!("it is nobody"),
+            Site::Address(address) => return self.ask_at(server, *address, id, &message),
+            Site::Name(name, _) => name.clone(),
+        };
+        if let Some((address, _)) = ready.address.filter(|(_, until)| self.now < *until) {
+            return self.ask_at(server, address, id, &message);
+        }
+        match self.look_up(&name, dns::A, Reach::Known, Waiter::Names(server)) {
+            Some(known) => {
+                let address = self.name_server_found(server, &known).context("its name has no address")?;
+                self.ask_at(server, address, id, &message)
+            }
+            None => {
+                self.names.servers[server].waiting.push((id, message));
+                Ok(())
+            }
+        }
+    }
+
+    fn ask_at(&mut self, server: usize, address: SocketAddr, id: u16, message: &[u8]) -> Result<()> {
+        let ready = &self.names.servers[server];
+        let (tcp, patience) = (ready.server.speech == Speech::Stream, ready.server.patience);
+        // What it is for can be found by its number.
+        self.ask_directly(Some(server), address, tcp, id, Purpose::Lookup(Token::default()), message, patience)
+    }
+
+    /// Notes the address of a DNS server.
+    fn name_server_found(&mut self, server: usize, (_, addresses, seconds): &Known) -> Option<SocketAddr> {
+        let ready = &mut self.names.servers[server];
+        let Site::Name(_, port) = ready.server.place else { return None };
+        let address = SocketAddr::new(*addresses.first()?, port);
+        ready.address = Some((address, self.now + u64::from(*seconds) * 1000));
+        Some(address)
+    }
+
+    /// Someone has found the address of a DNS server, or there is none.
+    fn name_server_named(&mut self, server: usize, known: &Known) {
+        let address = self.name_server_found(server, known);
+        for (id, message) in mem::take(&mut self.names.servers[server].waiting) {
+            let result = address.context("its name has no address");
+            if let Err(error) = result.and_then(|address| self.ask_at(server, address, id, &message)) {
+                note!(Info, "{} cannot be asked: {error:#}", self.names.servers[server]);
+                self.fail(server, id);
+            }
+        }
     }
 
     /// Passes on a question that we cannot answer.
@@ -453,7 +646,7 @@ impl Core {
         let server = self.names.servers.iter().position(|ready| ready.way == Way::Proxy).context("no server for it")?;
         let new = self.fresh_id(server)?;
         message[..2].copy_from_slice(&new.to_be_bytes());
-        self.ask_through(server, &message)?;
+        self.send_question(server, new, message)?;
         self.names.asked.insert((server, new), (Purpose::Pass(origin, id), self.now + PATIENCE));
         self.keep_clean();
         Ok(())
@@ -464,12 +657,16 @@ impl Core {
         let mut token = self.names.servers[server].flow;
         if self.flows.get(token).is_none() {
             let ready = &self.names.servers[server];
-            let address = ready.server.address.context("it is nobody")?;
+            let target = match &ready.server.place {
+                Site::Nowhere => bail!("it is nobody"),
+                Site::Address(address) => Target::at(address.ip(), address.port()),
+                Site::Name(name, port) => Target::named(name, *port),
+            };
             // Vision takes datagrams only together with addresses.
-            let is_stream = ready.server.tcp || self.chosen.as_ref().is_some_and(|server| server.vision.is_some());
+            let is_stream = ready.server.speech == Speech::Stream
+                || self.chosen.as_ref().is_some_and(|server| server.vision.is_some());
             let (command, tag) = (if is_stream { TCP } else { UDP }, ready.server.tag.clone());
             token = self.flows.reserve();
-            let target = Target::at(address.ip(), address.port());
             let nobody = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0);
             let mut flow = Flow::new(token, Near::Names(server), 0, nobody, target, self.now);
             if let Err(error) = self.send_to_server(&mut flow, command) {
@@ -479,7 +676,7 @@ impl Core {
             if log::shows_access() {
                 let to = self.chosen.as_ref().map_or("nobody", |server| &server.tag);
                 let network = if command == TCP { "tcp" } else { "udp" };
-                log::write(None, format_args!("from DNS accepted {network}:{address} [{tag} -> {to}]"));
+                log::write(None, format_args!("from DNS accepted {network}:{} [{tag} -> {to}]", flow.target));
             }
             self.flows.put(token, Box::new(flow));
             self.names.servers[server].flow = token;
@@ -503,12 +700,14 @@ impl Core {
         patience: u64,
     ) -> Result<()> {
         let mut stream = None;
+        let own = server.and_then(|at| self.names.servers[at].options.as_ref());
+        let options = own.unwrap_or(&self.direct_options);
         let socket = if tcp {
             let out = [&(message.len() as u16).to_be_bytes()[..], message].concat();
             stream = Some((out, Vec::new()));
-            core::connect(address, &self.direct_options)?
+            core::connect(address, options)?
         } else {
-            let socket = core::datagram_socket(address.is_ipv6(), &self.direct_options)?;
+            let socket = core::datagram_socket(address.is_ipv6(), options)?;
             socket.connect(&address.into())?;
             unsafe { sys::send(&socket, &[part(message)], 0) }?.context("there is no room for it")?;
             socket
@@ -566,6 +765,11 @@ impl Core {
             Ok(answer) if matches!(answer.code, 0 | 3) => {
                 let Some(lookup) = self.lookups.take(token) else { return };
                 let addresses: Rc<[IpAddr]> = answer.addresses.into();
+                for waiter in &lookup.waiters {
+                    if let Waiter::Key(server) = waiter {
+                        keys::learn(server, answer.keys.as_deref(), answer.seconds);
+                    }
+                }
                 let ready = &self.names.servers[server];
                 self.names.tell(ready, "got answer", &lookup.name, lookup.kind, answer.code, &addresses, Some(time));
                 let seconds = if addresses.is_empty() { answer.seconds.min(NOTHING) } else { answer.seconds };
@@ -595,10 +799,12 @@ impl Core {
         }
     }
 
-    /// The connection for questions to a server has ended, and with it those that are open.
-    pub fn ask_others(&mut self, server: usize) {
-        let lost =
-            self.names.asked.iter().filter(|((at, _), _)| *at == server).map(|((_, id), (purpose, _))| (*id, *purpose));
+    /// The connection for questions to a server has ended, and with it those that are open, or only the one with
+    /// this number.
+    pub fn ask_others(&mut self, server: usize, only: Option<u16>) {
+        let asked = self.names.asked.iter();
+        let lost = asked.filter(|((at, id), _)| *at == server && only.is_none_or(|only| only == *id));
+        let lost = lost.map(|((_, id), (purpose, _))| (*id, *purpose));
         for (id, purpose) in lost.collect::<Vec<_>>() {
             if let Purpose::Lookup(token) = purpose
                 && let Some(lookup) = self.lookups.get(token)
@@ -617,12 +823,14 @@ impl Core {
         for open in &lookup.open {
             self.names.asked.remove(open);
         }
-        self.names.running.remove(&(lookup.name, lookup.kind, lookup.direct));
+        self.names.running.remove(&(lookup.name, lookup.kind, lookup.reach));
         for waiter in lookup.waiters {
             match waiter {
                 Waiter::Question(origin, question, message) => self.answer(&origin, &question, &message, known),
                 Waiter::Flow(token) => self.flow_named(token, &known.1),
                 Waiter::Conn(token) => self.conn_named(token, known),
+                Waiter::Names(server) => self.name_server_named(server, known),
+                Waiter::Key(server) => self.key_searched(&server),
             }
         }
     }

@@ -7,16 +7,17 @@ use std::mem;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
+use crate::config::Transport;
 use crate::conn::{Conn, Kind, Role};
 use crate::core::{CONN, Core, FLOW};
 use crate::crypt::Found;
 use crate::flow::{Answer, Flow, Near};
 use crate::h2::{self, Frame};
 use crate::hpack::Outcome;
-use crate::sys::{self, part};
+use crate::sys::{self, part, room};
 use crate::upload::{AFTER_UPLOAD, TURNS};
 use crate::vision::Tail;
-use crate::{tls, ws};
+use crate::{note, tls, ws};
 
 /// The longest answer to a request for another protocol.
 const LONGEST_ANSWER: usize = 16 << 10;
@@ -69,7 +70,7 @@ impl Core {
     /// Reads once. Returns whether there may be more.
     fn receive_bare(&mut self, conn: &mut Conn, inbox: &mut [u8]) -> Result<bool> {
         let start = conn.tail.len();
-        let Some(count) = sys::receive(conn.socket()?, &mut inbox[start..])? else {
+        let Some(count) = (unsafe { conn.read(&[room(&mut inbox[start..])]) })? else {
             conn.readable = false;
             return Ok(false);
         };
@@ -80,7 +81,7 @@ impl Core {
             self.content(conn, &inbox[..start])?;
             self.deliver(conn);
             self.close_web(conn);
-            conn.ended = true;
+            conn.ended = !conn.is_cut;
             bail!("the server has closed the connection");
         }
         self.hear_from(conn, count);
@@ -130,15 +131,15 @@ impl Core {
         inbox[..start].copy_from_slice(&conn.tail[..start]);
         conn.tail.reserve_exact(missing);
         let rest = libc::iovec { iov_base: conn.tail.spare_capacity_mut().as_mut_ptr().cast(), iov_len: missing };
-        let parts = [rest, part(&inbox[start..])];
+        let parts = [rest, room(&mut inbox[start..])];
         let capacity = missing + inbox.len() - start;
-        let Some(count) = unsafe { sys::read(conn.socket()?, &parts[usize::from(missing == 0)..]) }? else {
+        let Some(count) = unsafe { conn.read(&parts[usize::from(missing == 0)..]) }? else {
             conn.readable = false;
             return Ok(false);
         };
         if count == 0 {
             // In the middle of a record someone else has cut it off.
-            conn.ended = old == 0;
+            conn.ended = old == 0 && !conn.is_cut;
             bail!("the server has closed the connection");
         }
         self.hear_from(conn, count);
@@ -163,7 +164,7 @@ impl Core {
         if count < capacity && !conn.hangup {
             conn.readable = false;
             // A part of a record is of no use, so there is no need to wake up for it.
-            let is_known = conn.tail.len() >= tls::HEAD && !conn.is_bare();
+            let is_known = conn.tail.len() >= tls::HEAD && !conn.is_bare() && !conn.has_masks();
             let least = if is_known { (tls::size(&conn.tail)? - conn.tail.len()) as i32 } else { 1 };
             if least != conn.least {
                 conn.least = least;
@@ -243,12 +244,17 @@ impl Core {
                 return Ok(());
             };
             let first = String::from_utf8_lossy(answer.split(|byte| *byte == b'\r').next().unwrap_or_default());
-            let status = first.strip_prefix("HTTP/1.1 ").and_then(|rest| rest.split(' ').next());
-            let status = status.context("the server does not speak HTTP")?;
-            if status != "101" {
-                // Whoever does not know the path will not know it the next time either.
-                conn.is_final = status.starts_with('4');
-                bail!("the server answers with {status}");
+            if let Transport::Mimic(_) = conn.server.transport {
+                // It may be anything the user of the server likes.
+                note!(Debug, "{} says {first}", conn.server.tag);
+            } else {
+                let status = first.strip_prefix("HTTP/1.1 ").and_then(|rest| rest.split(' ').next());
+                let status = status.context("the server does not speak HTTP")?;
+                if status != "101" {
+                    // Whoever does not know the path will not know it the next time either.
+                    conn.is_final = status.starts_with('4');
+                    bail!("the server answers with {status}");
+                }
             }
             data = &data[end + 4 - old..];
             (conn.answer, conn.awaits) = (None, false);
@@ -371,6 +377,13 @@ impl Core {
                     let Some(message) = message.get(..size) else { break };
                     self.heard.push((server, message.to_vec()));
                     flow.kept.drain(..2 + size);
+                }
+            }
+            Near::Question(..) => {
+                flow.taken += size as i64;
+                ensure!(flow.kept.len() + size <= usize::from(u16::MAX), "this is too long for an answer");
+                for part in rest {
+                    flow.kept.extend_from_slice(unsafe { sys::slice(part) });
                 }
             }
         }

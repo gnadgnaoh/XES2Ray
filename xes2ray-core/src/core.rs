@@ -141,9 +141,10 @@ pub struct Core {
     /// What still has something to do after its turn.
     pub again: Vec<(u64, Token)>,
     pub dirty: Vec<Token>,
-    /// What DNS servers have answered through the proxy, and those whose connection has ended.
+    /// What DNS servers have answered through the proxy, and those whose connection has ended, perhaps only for one
+    /// question.
     pub heard: Vec<(usize, Vec<u8>)>,
-    pub cut_off: Vec<usize>,
+    pub cut_off: Vec<(usize, Option<u16>)>,
     /// What apps want to know from us over connections.
     pub questions: Vec<(Origin, Option<SocketAddr>, Vec<u8>)>,
     timers: BinaryHeap<Reverse<(u64, u64, Token)>>,
@@ -272,7 +273,7 @@ impl Core {
         Ok(Self {
             epoll,
             doors,
-            names: Names::new(config.dns, &config.rules, config.log_names),
+            names: Names::new(config.dns, &config.rules, &config.direct, config.log_names)?,
             rules: config.rules,
             chosen: servers.first().cloned(),
             counters: servers.iter().map(|server| (server.tag.clone(), server.counter.clone())).collect(),
@@ -355,8 +356,8 @@ impl Core {
                 for (server, message) in mem::take(&mut self.heard) {
                     self.hear(server, &message);
                 }
-                for server in mem::take(&mut self.cut_off) {
-                    self.ask_others(server);
+                for (server, question) in mem::take(&mut self.cut_off) {
+                    self.ask_others(server, question);
                 }
             }
             while self.held > MOST_HELD {

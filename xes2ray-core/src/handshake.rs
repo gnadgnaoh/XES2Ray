@@ -82,17 +82,18 @@ pub enum Trust {
     },
 }
 
-/// Hides the name of the server (ECH).
-pub struct Cover(RefCell<Key>);
+/// Hides the name of the server (ECH). There may be no key for that yet.
+#[derive(Default)]
+pub struct Cover(RefCell<Option<Key>>);
 
 impl Cover {
     pub fn new(list: &[u8]) -> Result<Self> {
-        Ok(Self(RefCell::new(Key::find(list)?)))
+        Ok(Self(RefCell::new(Some(Key::find(list)?))))
     }
 
     /// Takes the list that the server has told.
     pub fn learn(&self, list: &[u8]) -> Result<()> {
-        *self.0.borrow_mut() = Key::find(list)?;
+        *self.0.borrow_mut() = Some(Key::find(list)?);
         Ok(())
     }
 }
@@ -439,7 +440,8 @@ impl Handshake {
     pub fn new(config: &Rc<Config>, small: bool, parameters: Option<Vec<u8>>) -> Result<(Self, Vec<u8>)> {
         let is_quic = parameters.is_some();
         // Whoever hides the name shows another one.
-        let key = config.cover.as_ref().map(|cover| cover.0.borrow().clone());
+        let key = config.cover.as_ref().map(|cover| cover.0.borrow().clone().context("the key for ECH is not known"));
+        let key = key.transpose()?;
         let wish = Wish {
             name: key.as_ref().map(|key| &key.name[..]).or(config.name()),
             protocols: &config.protocols,
@@ -734,7 +736,7 @@ impl Handshake {
         match self.hidden {
             None => {
                 let outer = self.config.cover.as_ref().filter(|_| self.found == Some(false));
-                let outer = outer.map(|cover| cover.0.borrow().name.clone());
+                let outer = outer.and_then(|cover| cover.0.borrow().as_ref().map(|key| key.name.clone()));
                 self.config.check(&chain, outer.as_deref())?;
             }
             Some(secret) => {

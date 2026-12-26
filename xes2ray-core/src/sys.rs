@@ -40,6 +40,11 @@ pub fn part(data: &[u8]) -> libc::iovec {
     libc::iovec { iov_base: data.as_ptr().cast_mut().cast(), iov_len: data.len() }
 }
 
+/// The same for memory that gets filled.
+pub fn room(data: &mut [u8]) -> libc::iovec {
+    libc::iovec { iov_base: data.as_mut_ptr().cast(), iov_len: data.len() }
+}
+
 pub fn size(parts: &[libc::iovec]) -> usize {
     parts.iter().map(|part| part.iov_len).sum()
 }
@@ -58,8 +63,8 @@ pub unsafe fn read(from: &impl AsRawFd, parts: &[libc::iovec]) -> io::Result<Opt
     check(|| unsafe { libc::readv(from.as_raw_fd(), parts.as_ptr(), parts.len() as i32) })
 }
 
-pub fn receive(from: &impl AsRawFd, room: &mut [u8]) -> io::Result<Option<usize>> {
-    unsafe { read(from, &[part(room)]) }
+pub fn receive(from: &impl AsRawFd, data: &mut [u8]) -> io::Result<Option<usize>> {
+    unsafe { read(from, &[room(data)]) }
 }
 
 /// Looks at what has come in, and leaves it there.

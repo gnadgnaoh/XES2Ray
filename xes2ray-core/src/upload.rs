@@ -14,7 +14,7 @@ use crate::core::{Core, FLOW};
 use crate::flow::{Flow, Near};
 use crate::h1::LANES;
 use crate::hpack;
-use crate::sys::part;
+use crate::sys::{self, part};
 use crate::{grpc, h2, h3, qpack, tls, ws};
 
 /// Records that are sent at once at most, and at least if the server does not take so much.
@@ -144,7 +144,8 @@ impl Core {
             if is_web && (packets || flow.upload == 0) && !conn.may_open() {
                 // Another connection may take this one, unless it will not be faster.
                 let has_place = flow.posts.len() < LANES;
-                if !packets || has_place && (flow.available() >= MUCH || self.has_free(&server)) {
+                let is_long = conn.streams.list.iter().any(|(.., role)| *role != Role::Upload);
+                if !packets || is_long || has_place && (flow.available() >= MUCH || self.has_free(&server)) {
                     return self.look_elsewhere(flow);
                 }
                 conn.wait(flow);
@@ -207,6 +208,7 @@ impl Core {
         flow.stream = conn.open(flow, Role::Answer);
         if let Kind::H1(_) = conn.kind {
             self.ask_web(conn, flow, http)?;
+            self.send_away(conn);
         } else if let Some(carrier) = &http.carrier {
             let fields = self.fields(http, carrier, flow, Role::Answer, None);
             let mut out = Vec::with_capacity(fields.len() + 8);
@@ -252,7 +254,7 @@ impl Core {
             while left > 0 && used < RECORDS {
                 let (start, size) = layout.place(used);
                 let size = size.min(left);
-                parts[used] = part(&self.wire[start..start + size]);
+                parts[used] = sys::room(&mut self.wire[start..start + size]);
                 left -= size;
                 used += 1;
             }
@@ -261,7 +263,7 @@ impl Core {
         if count.is_none() && (flow.head.is_empty() || self.is_too_early(flow)) {
             return Ok(false);
         }
-        flow.uploaded = count == Some(0);
+        flow.uploaded = flow.is_all(count);
         let count = count.unwrap_or(0);
         // Only streams can tell that this was all.
         let is_something = count > 0 || !flow.head.is_empty() || flow.uploaded && is_stream;
@@ -308,18 +310,20 @@ impl Core {
             let room = flow.crypt.as_ref().map_or(room.saturating_sub(front), |crypt| crypt.fit(room, front));
             (room.min(WIRE), is_short)
         });
-        let Some((room, is_short)) = space.filter(|(room, _)| *room > 0) else {
+        // A question goes out as a whole, as its length stands in front of it.
+        let least = if flow.is_question() { flow.queue.len() } else { 1 };
+        let Some((room, is_short)) = space.filter(|(room, _)| *room >= least) else {
             conn.wait(flow);
             return Ok(false);
         };
         let mut count = None;
         if flow.readable {
-            count = unsafe { flow.fetch(&[part(&self.wire[..room])]) }?;
+            count = unsafe { flow.fetch(&[sys::room(&mut self.wire[..room])]) }?;
         }
         if count.is_none() && (flow.head.is_empty() || self.is_too_early(flow)) {
             return Ok(false);
         }
-        flow.uploaded = count == Some(0);
+        flow.uploaded = flow.is_all(count);
         let count = count.unwrap_or(0);
         let wire = mem::take(&mut self.wire);
         self.has_sent(flow, &wire[..count], count);
@@ -409,7 +413,7 @@ impl Core {
         }
         let role = upload_role(http.mode);
         let stream = conn.open(flow, role);
-        self.request(conn, http, out, flow, (stream, role), packets.then_some(upload));
+        self.request(conn, http, out, flow, (stream, role), (packets || http.is_question).then_some(upload));
         if packets {
             flow.number += 1;
             flow.posts.push_back(Some((conn.token, stream)));
@@ -437,7 +441,7 @@ impl Core {
         let most = flow.crypt.as_ref().map_or(most.saturating_sub(front), |crypt| crypt.fit(most, front));
         let mut count = None;
         if flow.readable {
-            count = unsafe { flow.fetch(&[part(&self.wire[..most])]) }?;
+            count = unsafe { flow.fetch(&[sys::room(&mut self.wire[..most])]) }?;
         }
         if count.is_none() && (flow.head.is_empty() || self.is_too_early(flow)) {
             return Ok(false);
@@ -503,7 +507,7 @@ impl Core {
     fn send_padded(&mut self, conn: &mut Conn, flow: &mut Flow) -> Result<bool> {
         let mut count = None;
         if flow.readable {
-            count = unsafe { flow.fetch(&[part(&self.wire[..PADDED])]) }?;
+            count = unsafe { flow.fetch(&[sys::room(&mut self.wire[..PADDED])]) }?;
         }
         if count.is_none() && (flow.head.is_empty() || self.is_too_early(flow)) {
             return Ok(false);
@@ -546,11 +550,13 @@ impl Core {
         }
         (flow.started, flow.last) = (true, self.now);
         if count > 0 {
-            // Whoever hears a hello of TLS twice does not mind.
-            let is_hello = matches!(flow.near, Near::App(_))
-                && count <= FIRST_WORDS.min(first.len())
-                && first[0] == tls::HANDSHAKE;
-            flow.sent = flow.sent.take().filter(|sent| sent.is_empty() && is_hello).map(|_| first.to_vec());
+            // Whoever hears a hello of TLS twice does not mind, nor a DNS server.
+            let is_fine = match flow.near {
+                Near::App(_) => count <= FIRST_WORDS.min(first.len()) && first[0] == tls::HANDSHAKE,
+                Near::Question(..) => count == first.len(),
+                _ => false,
+            };
+            flow.sent = flow.sent.take().filter(|sent| sent.is_empty() && is_fine).map(|_| first.to_vec());
         }
         if flow.uploaded {
             self.all_sent(flow);
@@ -575,10 +581,16 @@ impl Core {
     ) -> Result<()> {
         let mut front = mem::take(&mut self.front);
         front.clear();
+        // It may be the request with which everything begins.
+        front.append(&mut conn.control);
         let head = mem::take(&mut flow.head);
         let all = head.len() + count;
         let first = count.min(layout.place(0).1);
         let (mut key, mut stream, mut is_last) = (None, 0, false);
+        if http.is_none() && front.len() + ws::HEAD + head.len() > layout.front {
+            mem::swap(&mut conn.control, &mut front);
+            self.flush_control(conn)?;
+        }
         if let Kind::Ws(_) = conn.kind {
             let new = (self.dice() as u32).to_ne_bytes();
             ws::head(&mut front, ws::BINARY, all, new);
@@ -591,7 +603,6 @@ impl Core {
             if http.mode == Mode::Grpc && all > 0 {
                 grpc::head(&mut message, all);
             }
-            front.append(&mut conn.control);
             stream = self.upload_stream(conn, flow, http, &mut front, Upload { size: all, body: &[] });
             let size = message.len() + all;
             conn.h2().window -= size as i64;
@@ -655,7 +666,8 @@ impl Core {
     ) {
         let is_get = role == Role::Answer;
         if !http.is_usual {
-            let is_secret = conn.keys.is_some();
+            // Those who speak with DNS servers without TLS say that somebody else looks after that.
+            let is_secret = conn.keys.is_some() || http.is_question;
             let is_last = is_get || upload.is_some() && http.is_hidden();
             let ask = ask::make(http, flow, role, upload.map(|upload| upload.body), is_secret, || self.dice());
             let mut block = Vec::new();
@@ -795,7 +807,7 @@ fn pause(http: &Http, flow: &Flow) -> u64 {
     match flow.near {
         Near::App(_) => http.pause,
         Near::Session(_) => http.pause.min(DATAGRAM_PAUSE),
-        Near::Names(_) => 0,
+        Near::Names(_) | Near::Question(..) => 0,
     }
 }
 

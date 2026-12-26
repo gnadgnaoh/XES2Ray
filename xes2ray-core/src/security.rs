@@ -47,6 +47,7 @@ pub fn tls(settings: &Value, name: &str, transport: &Transport) -> Result<Config
         // There is no other list than the one of the phone.
         "useSystemCA",
         "echConfigList",
+        "echSockopt",
     ];
     only(settings, "tlsSettings", &known)?;
     let wanted = protocols(settings);
@@ -55,8 +56,10 @@ pub fn tls(settings: &Value, name: &str, transport: &Transport) -> Result<Config
         _ if is_quic => wanted,
         Transport::Raw if !wanted.is_empty() => wanted,
         Transport::WebSocket(_) | Transport::Upgrade(_) => vec!["http/1.1"],
-        Transport::Http(http) if http.mode != Mode::Grpc && wanted.len() == 1 && wanted != ["h2"] => {
-            bail!("xhttp over {} needs Xray", wanted[0]);
+        // A browser always says the same, and then the server chooses.
+        Transport::Http(http) if http.mode != Mode::Grpc && text(&settings["fingerprint"], "") == "unsafe" => {
+            let own: Vec<_> = wanted.into_iter().filter(|name| ["h2", "http/1.1"].contains(name)).collect();
+            if own.is_empty() { vec!["h2", "http/1.1"] } else { own }
         }
         _ => vec!["h2", "http/1.1"],
     };
@@ -94,7 +97,10 @@ fn authorities(value: &Value) -> Result<Vec<rustls_pki_types::CertificateDer<'st
 }
 
 fn cover(text: &str) -> Result<Cover> {
-    ensure!(!text.contains("://"), "tlsSettings.echConfigList {text} needs Xray");
+    if text.contains("://") {
+        // Somebody has to be asked for it.
+        return Ok(Cover::default());
+    }
     let list = base64(text).context("tlsSettings.echConfigList is neither a key nor an address")?;
     Cover::new(&list).context("tlsSettings.echConfigList")
 }

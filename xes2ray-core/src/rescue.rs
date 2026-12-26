@@ -87,7 +87,7 @@ impl Core {
         self.lookups.clean();
         self.callers.clean();
         self.clients.retain(|_, session| self.sessions.is_known(*session));
-        for server in &self.servers {
+        for server in self.servers.iter().cloned().chain(self.names.web_servers()) {
             server.pool.borrow_mut().retain(|conn| self.conns.is_known(*conn));
         }
 

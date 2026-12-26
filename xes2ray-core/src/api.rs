@@ -104,6 +104,7 @@ impl Core {
                 let tag = arguments.last().context("no server is named")?;
                 let server = self.servers.iter().find(|server| server.tag == *tag);
                 self.chosen = Some(server.with_context(|| format!("there is no server {tag}"))?.clone());
+                self.leave_old_ways();
                 note!(Info, "new connections go to {tag}");
             }
             // Servers that nobody needs any more.

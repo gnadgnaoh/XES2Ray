@@ -205,23 +205,27 @@ impl Core {
         if packets || flow.upload == 0 {
             let role = upload_role(http.mode);
             let stream = conn.open(flow, role);
-            let mut ask = ask::make(http, flow, role, packets.then_some(body), conn.keys.is_some(), || self.dice());
+            let is_whole = packets || http.is_question;
+            let mut ask = ask::make(http, flow, role, is_whole.then_some(body), conn.keys.is_some(), || self.dice());
             if packets {
                 flow.number += 1;
                 flow.posts.push_back(Some((conn.token, stream)));
             } else {
-                // Only then servers written in Go answer before they have heard everything.
-                ask.fields.push(("Connection".into(), "close".into()));
-                ask.fields.push(("Transfer-Encoding".into(), "chunked".into()));
-                conn.leaving = true;
+                if !is_whole {
+                    // Only then servers written in Go answer before they have heard everything.
+                    ask.fields.push(("Connection".into(), "close".into()));
+                    ask.fields.push(("Transfer-Encoding".into(), "chunked".into()));
+                    conn.leaving = true;
+                }
                 flow.upload = stream;
                 if role == Role::Both {
                     flow.stream = stream;
                 }
+                self.send_away(conn);
             }
             out = head(&ask.method, &ask.path, &http.origin, &ask.fields);
         }
-        if packets {
+        if packets || http.is_question {
             if !http.is_hidden() {
                 out.extend_from_slice(body);
             }
@@ -322,6 +326,25 @@ impl Core {
         }
     }
 
+    /// The connection cannot be shared, or a request that may take long has begun. Whoever waits for it has to look
+    /// for another one.
+    pub fn send_away(&mut self, conn: &mut Conn) {
+        for token in mem::take(&mut conn.waiting).into_iter().flatten() {
+            let Some(mut flow) = self.flows.take(token) else { continue };
+            let result = if flow.lane == conn.token {
+                self.look_elsewhere(&mut flow)
+            } else if flow.conn == conn.token && flow.stream == 0 {
+                self.find_answer(&mut flow)
+            } else {
+                Ok(())
+            };
+            match result {
+                Ok(()) => self.flows.put(token, flow),
+                Err(error) => self.end(None, *flow, &error),
+            }
+        }
+    }
+
     /// Gives a connection that has nothing to do to somebody who waits for another one.
     pub fn offer(&mut self, conn: &mut Conn) {
         if conn.leaving || conn.users() > 0 || conn.broken.is_some() {
@@ -329,11 +352,13 @@ impl Core {
         }
         let others = conn.server.pool.borrow().clone();
         for token in others {
-            let Some(other) = self.conns.get(token).filter(|other| !other.is_open()) else { continue };
+            let Some(other) = self.conns.get(token) else { continue };
             for (own, others) in conn.waiting.iter_mut().zip(&mut other.waiting) {
-                while let Some(one) = others.pop_front() {
-                    let Some(flow) = self.flows.get(one) else { continue };
-                    let (is_for_answer, is_lane) = (flow.conn == token && flow.stream == 0, flow.lane == token);
+                for at in 0..others.len() {
+                    let Some(flow) = self.flows.get(others[at]) else { continue };
+                    // Some only wait until more of a request that has begun fits in there.
+                    let is_for_answer = flow.conn == token && flow.stream == 0;
+                    let is_lane = flow.lane == token && flow.upload == 0;
                     if is_for_answer {
                         flow.conn = conn.token;
                     }
@@ -341,7 +366,7 @@ impl Core {
                         flow.lane = conn.token;
                     }
                     if is_for_answer || is_lane {
-                        own.push_back(one);
+                        own.extend(others.remove(at));
                         return self.resume(conn);
                     }
                 }

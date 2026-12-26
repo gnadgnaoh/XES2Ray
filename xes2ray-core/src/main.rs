@@ -2,6 +2,7 @@
 //! reads the configuration that the app makes for Xray, and says so if it needs something that only Xray
 //! can do.
 
+mod agent;
 mod api;
 mod ask;
 mod blake3;
@@ -10,7 +11,9 @@ mod config;
 mod conn;
 mod core;
 mod crypt;
+mod cut;
 mod dns;
+mod doh;
 mod download;
 mod ech;
 mod flow;
@@ -21,7 +24,10 @@ mod h3;
 mod handshake;
 mod hello;
 mod hpack;
+mod keys;
 mod log;
+mod mask;
+mod mimic;
 mod names;
 mod old;
 mod pipe;
@@ -33,11 +39,13 @@ mod security;
 mod session;
 mod slab;
 mod sniff;
+mod sudoku;
 mod sys;
 mod tables;
 mod tls;
 mod upload;
 mod vision;
+mod words;
 mod ws;
 
 use std::env;
