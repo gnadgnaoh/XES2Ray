@@ -1,5 +1,7 @@
 //! Connections that do not go through a server.
 
+use std::io::{self, ErrorKind};
+use std::mem;
 use std::net::{IpAddr, Shutdown, SocketAddr};
 use std::os::fd::OwnedFd;
 use std::time::Duration;
@@ -30,39 +32,61 @@ struct End {
     /// What it does not take yet, and how much of that it has.
     kept: Vec<u8>,
     done: usize,
+    /// Why it takes nothing more. What it has said before that still counts.
+    fate: Option<io::Error>,
 }
 
 impl End {
     fn new(socket: OwnedFd, readable: bool, writable: bool) -> Self {
-        Self { socket, readable, writable, hangup: false, ended: false, kept: Vec::new(), done: 0 }
+        Self { socket, readable, writable, hangup: false, ended: false, kept: Vec::new(), done: 0, fate: None }
+    }
+
+    /// Writes as much as it takes.
+    fn send(&mut self, data: &[u8]) -> usize {
+        let mut done = 0;
+        while done < data.len() && self.writable {
+            match unsafe { sys::send(&self.socket, &[part(&data[done..])], 0) } {
+                Ok(None) => self.writable = false,
+                Ok(Some(count)) => done += count,
+                Err(error) => {
+                    (self.readable, self.hangup, self.fate) = (true, true, Some(error));
+                    return data.len();
+                }
+            }
+        }
+        done
     }
 
     /// Writes what was kept. Returns whether all of it is gone.
-    fn flush(&mut self) -> Result<bool> {
-        while self.writable && !self.kept.is_empty() {
-            match unsafe { sys::send(&self.socket, &[part(&self.kept[self.done..])], 0) }? {
-                None => self.writable = false,
-                Some(count) => self.done += count,
-            }
-            if self.done == self.kept.len() {
-                (self.kept, self.done) = (Vec::new(), 0);
-            }
+    fn flush(&mut self) -> bool {
+        let kept = mem::take(&mut self.kept);
+        self.done += self.send(&kept[self.done..]);
+        if self.done < kept.len() {
+            self.kept = kept;
+            return false;
         }
-        Ok(self.kept.is_empty())
+        self.done = 0;
+        true
     }
 
-    fn write(&mut self, data: &[u8]) -> Result<()> {
-        let mut done = 0;
-        while done < data.len() && self.writable {
-            match unsafe { sys::send(&self.socket, &[part(&data[done..])], 0) }? {
-                None => self.writable = false,
-                Some(count) => done += count,
-            }
+    fn write(&mut self, data: &[u8]) {
+        let done = if self.fate.is_some() { data.len() } else { self.send(data) };
+        self.kept = data[done..].to_vec();
+    }
+
+    /// Reads what it says. After the last of that comes the reason why it takes nothing, unless it has ended properly.
+    fn read(&mut self, room: &mut [u8]) -> io::Result<Option<usize>> {
+        let result = sys::receive(&self.socket, room);
+        if self.fate.is_none() || matches!(result, Ok(Some(1..))) {
+            return result;
         }
-        if done < data.len() {
-            self.kept = data[done..].to_vec();
-        }
-        Ok(())
+        let is_over = |fate: &io::Error| fate.kind() == ErrorKind::BrokenPipe;
+        self.fate.take_if(|fate| !is_over(fate)).map_or(result, Err)
+    }
+
+    /// Whether nothing more goes from here to there.
+    fn is_done(&self, to: &Self) -> bool {
+        self.ended && to.kept.is_empty() || to.fate.is_some()
     }
 }
 
@@ -111,10 +135,18 @@ impl Pipe {
             }
             self.open = true;
         }
-        let up = shift(&mut self.app, &mut self.peer, room)?;
-        let down = shift(&mut self.peer, &mut self.app, room)?;
+        let mut up = shift(&mut self.app, &mut self.peer, room)?;
+        let mut down = (0, false);
+        if self.app.fate.is_none() {
+            down = shift(&mut self.peer, &mut self.app, room)?;
+        }
         self.up += up.0;
         self.down += down.0;
+        if self.app.fate.is_some() {
+            // It may have said something before it has left.
+            up = shift(&mut self.app, &mut self.peer, room)?;
+            self.up += up.0;
+        }
         Ok(up.1 || down.1)
     }
 }
@@ -123,10 +155,10 @@ impl Pipe {
 fn shift(from: &mut End, to: &mut End, room: &mut [u8]) -> Result<(u64, bool)> {
     let mut sum = 0;
     for _ in 0..TURNS {
-        if !to.flush()? || from.ended || !from.readable {
+        if !to.flush() || from.ended || !from.readable {
             return Ok((sum, false));
         }
-        match sys::receive(&from.socket, room)? {
+        match from.read(room)? {
             None => from.readable = false,
             Some(0) => {
                 from.ended = true;
@@ -137,7 +169,7 @@ fn shift(from: &mut End, to: &mut End, room: &mut [u8]) -> Result<(u64, bool)> {
                 if count < room.len() && !from.hangup {
                     from.readable = false;
                 }
-                to.write(&room[..count])?;
+                to.write(&room[..count]);
             }
         }
     }
@@ -185,7 +217,7 @@ impl Core {
             pipe.last = self.now;
         }
         let problem = match result {
-            Ok(_) if pipe.app.ended && pipe.peer.ended && pipe.app.kept.is_empty() && pipe.peer.kept.is_empty() => None,
+            Ok(_) if pipe.app.is_done(&pipe.peer) && pipe.peer.is_done(&pipe.app) => None,
             Ok(more) => {
                 if more {
                     self.again.push((APP, token));
@@ -213,5 +245,93 @@ impl Core {
             }
         }
         self.pipes.release(token);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::thread;
+
+    use super::*;
+
+    fn pair() -> (TcpStream, End) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let far = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let near = listener.accept().unwrap().0;
+        near.set_nonblocking(true).unwrap();
+        (far, End::new(near.into(), true, true))
+    }
+
+    fn pipe() -> (TcpStream, TcpStream, Pipe) {
+        let ((app, near), (server, far)) = (pair(), pair());
+        let target = Target::at(Ipv4Addr::LOCALHOST.into(), 80);
+        (app, server, Pipe { app: near, peer: far, open: true, target, since: 0, last: 0, up: 0, down: 0 })
+    }
+
+    /// Moves everything until it is over, and tells how that was.
+    fn run(pipe: &mut Pipe) -> Result<()> {
+        for _ in 0..100 {
+            for is_peer in [false, true] {
+                pipe.notice(is_peer, true, true, false);
+            }
+            pipe.pump(&mut [0; 1000])?;
+            if pipe.app.is_done(&pipe.peer) && pipe.peer.is_done(&pipe.app) {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        panic!("it goes on for ever");
+    }
+
+    #[test]
+    fn what_a_server_has_said_before_a_reset_arrives() {
+        let (mut app, mut server, mut pipe) = pipe();
+        app.write_all(&[1; 5000]).unwrap();
+        pipe.pump(&mut [0; 1000]).unwrap();
+        server.write_all(&[2; 5000]).unwrap();
+        // It has not read everything.
+        drop(server);
+        app.write_all(&[1; 5000]).unwrap();
+        assert_eq!(run(&mut pipe).unwrap_err().to_string(), "Connection reset by peer (os error 104)");
+        drop(pipe);
+        let mut answer = Vec::new();
+        let _ = app.read_to_end(&mut answer);
+        assert_eq!(answer, [2; 5000]);
+    }
+
+    #[test]
+    fn a_server_that_has_ended_properly_may_hang_up() {
+        let (mut app, mut server, mut pipe) = pipe();
+        server.write_all(&[2; 5000]).unwrap();
+        drop(server);
+        for _ in 0..3 {
+            // The second one is not welcome, and the third one nobody takes.
+            app.write_all(&[1; 500]).unwrap();
+            pipe.notice(false, true, true, false);
+            pipe.pump(&mut [0; 1000]).unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+        run(&mut pipe).unwrap();
+        drop(pipe);
+        let mut answer = Vec::new();
+        app.read_to_end(&mut answer).unwrap();
+        assert_eq!(answer, [2; 5000]);
+    }
+
+    #[test]
+    fn the_last_words_of_an_app_arrive() {
+        let (mut app, mut server, mut pipe) = pipe();
+        server.write_all(&[2; 5000]).unwrap();
+        thread::sleep(Duration::from_millis(5));
+        app.write_all(b"goodbye").unwrap();
+        SockRef::from(&app).set_linger(Some(Duration::ZERO)).unwrap();
+        drop(app);
+        let _ = run(&mut pipe);
+        drop(pipe);
+        let mut words = Vec::new();
+        let _ = server.read_to_end(&mut words);
+        assert_eq!(words, b"goodbye");
     }
 }

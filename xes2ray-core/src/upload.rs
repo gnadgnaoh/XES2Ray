@@ -137,7 +137,7 @@ impl Core {
             if flow.uploaded || !flow.readable && flow.head.is_empty() {
                 return Ok(());
             }
-            if !conn.out.is_empty() {
+            if !conn.out.is_empty() || conn.is_deaf() {
                 conn.wait(flow);
                 return Ok(());
             }

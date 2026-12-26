@@ -298,8 +298,24 @@ impl H3 {
         }
     }
 
+    /// The app has left, but what it has said last still counts.
+    pub fn leave(&mut self, number: u32) {
+        let Some(request) = self.find(number).filter(|request| request.rest.is_empty()) else { return };
+        let was_finished = mem::replace(&mut request.is_finished, true);
+        self.remove(number);
+        if let Some(quic) = &mut self.quic {
+            if !was_finished {
+                quic.finish(stream(number));
+            }
+            quic.stop(stream(number), CANCELLED);
+        }
+    }
+
     /// Nobody needs a request any more.
     pub fn cancel(&mut self, number: u32) {
+        if self.find(number).is_none() {
+            return;
+        }
         self.remove(number);
         if let Some(quic) = &mut self.quic {
             quic.reset(stream(number), CANCELLED);

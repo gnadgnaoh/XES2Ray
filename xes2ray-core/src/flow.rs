@@ -32,6 +32,8 @@ const PATIENCE: u64 = 200;
 const QUIET_PORTS: [u16; 11] = [21, 22, 23, 25, 110, 119, 143, 587, 2222, 3306, 5900];
 /// How long an app may go on after the server has ended.
 const AFTER_DOWNLOAD: u64 = 2_000;
+/// The most that an app may have said right before it has reset its connection.
+const LAST_WORDS: usize = 16 << 10;
 
 /// Commands of VLESS.
 pub const TCP: u8 = 1;
@@ -133,6 +135,8 @@ pub struct Flow {
     pub writable: bool,
     /// The app has ended its direction, or the connection.
     pub hangup: bool,
+    /// The app has reset its connection.
+    pub leaves: bool,
     /// Epoll tells us when the app takes more.
     watched: bool,
     pub waiting: bool,
@@ -209,6 +213,7 @@ impl Flow {
             readable: false,
             writable: true,
             hangup: false,
+            leaves: false,
             watched: false,
             waiting: false,
             uploaded: false,
@@ -307,6 +312,12 @@ impl Flow {
     /// How much waits to be sent.
     pub fn available(&self) -> usize {
         self.queue.len() + if let Near::App(socket) = &self.near { sys::available(socket) } else { 0 }
+    }
+
+    /// Whether an app that has reset its connection has said something before that. The server gets it if it is
+    /// short, and then the flow finds out what has happened.
+    pub fn has_last_words(&self) -> bool {
+        self.started && matches!(self.near, Near::App(_)) && (1..=LAST_WORDS).contains(&self.available())
     }
 
     /// Reads what is to be sent into `parts`. `Some(0)` is the end.

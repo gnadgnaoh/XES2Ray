@@ -252,6 +252,8 @@ pub struct Conn {
     pub ended: bool,
     /// The server that carries this connection has lost it.
     pub is_cut: bool,
+    /// Why nothing more can be sent. What the server has said before that can still be read, and then comes the end.
+    fate: Option<anyhow::Error>,
     /// Its flows must not go elsewhere.
     pub is_final: bool,
     pub broken: Option<anyhow::Error>,
@@ -310,6 +312,7 @@ impl Conn {
             leaving: false,
             ended: false,
             is_cut: false,
+            fate: None,
             is_final: false,
             broken: None,
             heard: 0,
@@ -476,27 +479,25 @@ impl Conn {
         Ok(())
     }
 
-    /// Finds out why epoll tells us about an error.
-    fn look_for_error(&mut self) -> Result<()> {
-        if let Kind::H3(h3) = &mut self.kind {
-            return h3.quic()?.check();
-        }
-        self.socket()?.take_error()?.map_or(Ok(()), |error| Err(error.into()))
-    }
-
     /// A flow needs nothing more from this connection. If it `moves`, nothing of it may be left.
     pub fn forget(&mut self, flow: &Flow, moves: bool) {
         for list in self.waiting.iter_mut().filter(|_| flow.waiting || flow.stream == 0) {
             list.retain(|token| *token != flow.token);
         }
         if self.is_shared() {
+            if let Kind::H3(h3) = &mut self.kind
+                && flow.leaves
+                && flow.lane == self.token
+            {
+                h3.leave(flow.upload);
+            }
             for (conn, stream) in [(flow.conn, flow.stream), (flow.lane, flow.upload)] {
                 if conn == self.token {
                     self.cancel(stream, flow.token);
                 }
             }
             // Over HTTP/2 all parts of an upload are on their way already.
-            let is_useful = moves || matches!(self.kind, Kind::H3(_));
+            let is_useful = moves || matches!(self.kind, Kind::H3(_)) && !flow.leaves;
             for (conn, stream) in flow.posts.iter().flatten().filter(|_| is_useful) {
                 if *conn == self.token {
                     self.cancel(*stream, flow.token);
@@ -515,22 +516,43 @@ impl Conn {
     /// All parts must be there, and nobody else may use them.
     pub unsafe fn read(&mut self, parts: &[libc::iovec]) -> Result<Option<usize>> {
         let socket = self.socket.as_ref().context("there is no connection yet")?;
-        let Some(masks) = &mut self.masks else { return Ok(unsafe { sys::read(socket, parts) }?) };
-        let result = unsafe { masks.read(socket, parts) };
-        self.hangup |= masks.has_ended();
-        result
+        let result = if let Some(masks) = &mut self.masks {
+            let result = unsafe { masks.read(socket, parts) };
+            self.hangup |= masks.has_ended();
+            result
+        } else {
+            unsafe { sys::read(socket, parts) }.map_err(Into::into)
+        };
+        if self.fate.is_none() || matches!(result, Ok(Some(1..))) {
+            return result;
+        }
+        // The kernel tells only once that somebody has cut it off. After a proper end it says something else.
+        let is_over = |error: &io::Error| error.kind() == io::ErrorKind::BrokenPipe;
+        let fate = self.fate.take().filter(|fate| !fate.downcast_ref().is_some_and(is_over));
+        fate.map_or(result, Err)
+    }
+
+    /// Whether nobody hears us any more.
+    pub fn is_deaf(&self) -> bool {
+        self.fate.is_some()
+    }
+
+    fn give_up(&mut self, error: anyhow::Error) {
+        self.fate.get_or_insert(error.context("sending"));
+        (self.readable, self.hangup, self.leaving, self.writable) = (true, true, true, false);
+        self.out = Vec::new();
     }
 
     /// Sends something, or keeps what the kernel does not take.
     pub fn push(&mut self, data: &[u8]) {
         let mut ahead = mem::take(&mut self.ahead);
+        if self.fate.is_some() {
+            return;
+        }
         if let Some(masks) = &mut self.masks {
             ahead.extend_from_slice(data);
             masks.write(ahead, &mut self.out);
-            if let Err(error) = self.flush() {
-                self.broken.get_or_insert(error.context("sending"));
-            }
-            return;
+            return self.flush();
         }
         let all = ahead.len() + data.len();
         let mut done = 0;
@@ -541,7 +563,7 @@ impl Conn {
                 .and_then(|socket| Ok(unsafe { sys::send(socket, &parts[usize::from(ahead.is_empty())..], 0) }?));
             match sent {
                 Ok(count) => done = count.unwrap_or(0),
-                Err(error) => drop(self.broken.get_or_insert(error.context("sending"))),
+                Err(error) => return self.give_up(error),
             }
         }
         if done < all {
@@ -572,7 +594,13 @@ impl Conn {
     }
 
     /// Sends what was kept.
-    fn flush(&mut self) -> Result<()> {
+    fn flush(&mut self) {
+        if let Err(error) = self.send_kept() {
+            self.give_up(error);
+        }
+    }
+
+    fn send_kept(&mut self) -> Result<()> {
         if let Some(masks) = &mut self.masks {
             let socket = self.socket.as_ref().context("there is no connection yet")?;
             self.writable = self.writable && masks.send(socket, &mut self.out)?;
@@ -727,7 +755,7 @@ impl Core {
     pub fn on(&mut self, token: Token, work: impl FnOnce(&mut Self, &mut Conn) -> Result<()>) {
         let Some(mut conn) = self.conns.take(token) else { return };
         stumble();
-        let has_masks = conn.masks.is_some();
+        let (has_masks, was_lost) = (conn.masks.is_some(), conn.fate.is_some());
         if let Err(error) = work(self, &mut conn) {
             conn.broken.get_or_insert(error);
         }
@@ -741,6 +769,9 @@ impl Core {
         self.receiver = Token::default();
         if let Some(error) = conn.broken.take() {
             return self.lose(*conn, &error);
+        }
+        if conn.is_deaf() && !was_lost {
+            self.again.push((CONN, token));
         }
         let is_idle = conn.is_shared() && conn.users() == 0;
         if is_idle && conn.is_open() {
@@ -1418,7 +1449,7 @@ impl Core {
     fn disguise(&mut self, conn: &mut Conn) -> Result<()> {
         let Some(masks) = &mut conn.masks else { return Ok(()) };
         let is_done = masks.begin(&mut conn.out)?;
-        conn.flush()?;
+        conn.flush();
         if is_done { self.show_name(conn) } else { Ok(()) }
     }
 
@@ -1594,7 +1625,11 @@ impl Core {
             return Ok(());
         }
         if mem::take(&mut conn.failed) {
-            conn.look_for_error()?;
+            match &mut conn.kind {
+                Kind::H3(h3) => h3.quic()?.check()?,
+                // Reading tells what has happened, but first what the server has said before.
+                _ => (conn.readable, conn.hangup) = (true, true),
+            }
         }
         if conn.then != 0 && self.now >= conn.then {
             conn.then = 0;
@@ -1607,7 +1642,7 @@ impl Core {
             self.begin(conn)?;
         }
         if conn.writable {
-            conn.flush()?;
+            conn.flush();
             if conn.out.is_empty() {
                 self.resume(conn);
             }
@@ -1635,7 +1670,11 @@ impl Core {
             self.inbox = inbox;
             result?;
         }
-        Ok(())
+        // In this phase nobody reads.
+        match conn.fate.take_if(|_| !conn.readable || matches!(conn.phase, Phase::Seeking)) {
+            Some(fate) => Err(fate),
+            None => Ok(()),
+        }
     }
 
     /// The moment has come for which a connection has waited.

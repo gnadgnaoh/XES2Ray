@@ -110,6 +110,8 @@ pub struct Masks {
     heard: Vec<u8>,
     taken: usize,
     ended: bool,
+    /// What went wrong after that.
+    fate: Option<anyhow::Error>,
     dice: Dice,
 }
 
@@ -133,6 +135,7 @@ impl Masks {
             heard: Vec::new(),
             taken: 0,
             ended: false,
+            fate: None,
             dice,
         }
     }
@@ -270,14 +273,14 @@ impl Masks {
         Ok(true)
     }
 
-    /// Whether the server has said that this was all.
+    /// Whether nothing more comes from the server.
     pub fn has_ended(&self) -> bool {
-        self.ended
+        self.ended || self.fate.is_some()
     }
 
     /// Whether what comes in only has to be read.
     fn is_plain(&self) -> bool {
-        self.heard.is_empty() && !self.ended && !self.layers.iter().any(|layer| matches!(layer, Layer::Sudoku(_)))
+        self.heard.is_empty() && !self.has_ended() && !self.layers.iter().any(|layer| matches!(layer, Layer::Sudoku(_)))
     }
 
     /// The same as [`sys::read`], but it goes on until there is nothing more or everything is full.
@@ -289,7 +292,14 @@ impl Masks {
             return Ok(unsafe { sys::read(socket, parts) }?);
         }
         let room = sys::size(parts);
-        while !self.ended && self.heard.len() - self.taken < room && self.listen(socket)? {}
+        while !self.has_ended() && self.heard.len() - self.taken < room {
+            match self.listen(socket) {
+                Ok(true) => {}
+                Ok(false) => break,
+                // First comes what was fine.
+                Err(error) => self.fate = Some(error),
+            }
+        }
         let mut count = 0;
         for part in parts {
             let rest = &self.heard[self.taken..];
@@ -301,7 +311,10 @@ impl Masks {
         if self.taken == self.heard.len() {
             (self.heard, self.taken) = (Vec::new(), 0);
         }
-        Ok((count > 0 || self.ended).then_some(count))
+        match self.fate.take_if(|_| count == 0) {
+            Some(fate) => Err(fate),
+            None => Ok((count > 0 || self.ended).then_some(count)),
+        }
     }
 
     /// Whether everything goes its way without them from now on.

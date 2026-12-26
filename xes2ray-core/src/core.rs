@@ -387,7 +387,8 @@ impl Core {
                 flow.readable |= readable;
                 flow.writable |= writable;
                 flow.hangup |= hangup;
-                if events & sys::ERROR != 0 {
+                flow.leaves |= events & sys::ERROR != 0;
+                if flow.leaves && !flow.has_last_words() {
                     return self.abandon(token);
                 }
             }
