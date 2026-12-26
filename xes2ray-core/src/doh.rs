@@ -77,6 +77,7 @@ pub fn server(place: &Site, path: &str, is_secret: bool, via: Via, options: &Opt
         pool: RefCell::default(),
         small: Cell::default(),
         last: Cell::default(),
+        good: Cell::default(),
     })
 }
 

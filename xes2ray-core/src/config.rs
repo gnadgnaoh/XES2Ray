@@ -20,6 +20,7 @@ use socket2::{Socket, TcpKeepalive};
 
 use crate::agent::{AGENT, BRANDS};
 use crate::ask::{self, Habits, Spot};
+use crate::group::Watch;
 use crate::hpack::Constant;
 use crate::keys::Seek;
 use crate::log::Level;
@@ -30,7 +31,7 @@ use crate::route::{self, Names, Nets, Rule, Rules, Way};
 use crate::security::{protocols, reality, tls};
 use crate::signs::Sign;
 use crate::slab::Token;
-use crate::{crypt, dns, handshake, mux};
+use crate::{crypt, dns, group, handshake, mux};
 use crate::{h2, kcp, pace, qpack, sys, veil};
 
 /// Where the settings of QUIC are.
@@ -45,6 +46,9 @@ pub struct Config {
     pub api: Option<(PathBuf, u32)>,
     pub inbounds: Vec<Inbound>,
     pub servers: Vec<Server>,
+    /// Those that stand in for each other, the best one first. There are none if only the daemon decides.
+    pub members: Vec<usize>,
+    pub watch: Watch,
     /// For connections that do not go through a server.
     pub direct: Options,
     pub rules: Rules,
@@ -407,6 +411,8 @@ pub struct Server {
     /// Until then it gets only small hellos, and when a connection was needed for the last time.
     pub small: Cell<u64>,
     pub last: Cell<u64>,
+    /// When a flow has got something from it for the last time.
+    pub good: Cell<u64>,
 }
 
 /// Where a DNS server is.
@@ -636,6 +642,7 @@ pub fn read(text: &[u8]) -> Result<Config> {
 
     let routing = &all["routing"];
     only(routing, "routing", &["domainStrategy", "balancers", "rules"])?;
+    let (members, watch) = group(&routing["balancers"][0], &servers)?;
     // Rules may name servers. All others mean the one that is in use.
     let mut chosen = Vec::new();
     for value in self::list(&routing["rules"]) {
@@ -652,10 +659,33 @@ pub fn read(text: &[u8]) -> Result<Config> {
         api,
         inbounds,
         servers,
+        members,
+        watch,
         direct,
         rules: Rules { list, chosen },
         dns: dns(&all["dns"], answers, passes_through)?,
     })
+}
+
+/// Which servers may be in use, if we decide that, and how to find out whether they work.
+fn group(balancer: &Value, servers: &[Server]) -> Result<(Vec<usize>, Watch)> {
+    only(balancer, "routing.balancers", &["tag", "selector", "strategy"])?;
+    let strategy = &balancer["strategy"];
+    only(strategy, "routing.balancers.strategy", &["type", "settings"])?;
+    let settings = &strategy["settings"];
+    only(settings, "routing.balancers.strategy.settings", &["url", "back"])?;
+    let members = match text(&strategy["type"], "random") {
+        "failover" => {
+            let starts: Vec<_> = texts(&balancer["selector"]).collect();
+            let is_one = |server: &Server| starts.iter().any(|start| server.tag.starts_with(start));
+            (0..servers.len()).filter(|at| is_one(&servers[*at])).collect()
+        }
+        // It does not matter as long as there is only one.
+        "random" => Vec::new(),
+        other => bail!("the strategy {other} is not supported"),
+    };
+    let back = settings["back"].as_u64().map(|seconds| seconds.saturating_mul(1000));
+    Ok((members, Watch::new(text(&settings["url"], group::USUAL), back)?))
 }
 
 fn text_of<'a>(value: &'a Value, or: &'a str) -> &'a str {
@@ -952,6 +982,7 @@ fn server(outbound: &Value) -> Result<Server> {
         pool: RefCell::default(),
         small: Cell::default(),
         last: Cell::default(),
+        good: Cell::default(),
     })
 }
 
@@ -1652,6 +1683,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::route::Target;
 
     /// An outbound with these settings for its connection.
     fn with(stream: Value) -> Value {
@@ -1669,6 +1701,25 @@ mod tests {
             }
             _ => panic!(),
         }
+    }
+
+    #[test]
+    fn servers_stand_in_for_each_other() {
+        let read = |strategy: Value| {
+            let named = |tag: &str| {
+                let mut one = with(json!({}));
+                one["tag"] = tag.into();
+                one
+            };
+            let outbounds = ["px-a", "px-b", "hop-c", "px-d"].map(named);
+            let balancer = json!({ "tag": "proxy", "selector": ["px-"], "strategy": strategy });
+            read(json!({ "outbounds": outbounds, "routing": { "balancers": [balancer] } }).to_string().as_bytes())
+        };
+        assert!(read(json!(null)).unwrap().members.is_empty());
+        let config = read(json!({ "type": "failover", "settings": { "back": 7 } })).unwrap();
+        assert_eq!((config.members, config.watch.back.0), (vec![0, 1, 3], 7_000));
+        assert_eq!(config.watch.place, Target::named("www.gstatic.com", 80));
+        assert!(read(json!({ "type": "leastPing" })).is_err());
     }
 
     #[test]

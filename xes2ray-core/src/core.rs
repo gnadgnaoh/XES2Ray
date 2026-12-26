@@ -26,6 +26,7 @@ use crate::api::Caller;
 use crate::config::{Config, Counter, Inbound, Kind, Options, Place, Server};
 use crate::conn::Conn;
 use crate::flow::{Flow, Near, Stage};
+use crate::group::{Group, Watch};
 use crate::kcp::Kcp;
 use crate::mux::Bus;
 use crate::names::{Ask, Lookup, Names, Origin};
@@ -58,6 +59,7 @@ const SWEEP: u64 = 11;
 pub const BUS: u64 = 12;
 pub const KCP: u64 = 13;
 pub const KCP_END: u64 = 14;
+pub const GROUP: u64 = 15;
 
 /// Milliseconds between two looks at what nobody uses any more.
 const SWEEP_TIME: u64 = 60_000;
@@ -125,6 +127,9 @@ pub struct Core {
     /// Old servers stay until the daemon says that they can go.
     pub servers: Vec<Rc<Server>>,
     pub chosen: Option<Rc<Server>>,
+    /// Those that may take its place, and how to find out whether they work.
+    pub group: Option<Box<Group>>,
+    pub watch: Rc<Watch>,
     /// Also those of servers that are gone.
     pub counters: Vec<(String, Rc<Counter>)>,
     pub direct: Rc<Counter>,
@@ -277,12 +282,15 @@ impl Core {
         let mut seed = [0; 8];
         random.fill(&mut seed).ok().context("no random numbers")?;
         let servers: Vec<_> = config.servers.into_iter().map(Rc::new).collect();
-        Ok(Self {
+        let members: Vec<_> = config.members.into_iter().map(|at| servers[at].clone()).collect();
+        let mut core = Self {
             epoll,
             doors,
             names: Names::new(config.dns, &config.rules, &config.direct, config.log_names)?,
             rules: config.rules,
             chosen: servers.first().cloned(),
+            group: None,
+            watch: Rc::new(config.watch),
             counters: servers.iter().map(|server| (server.tag.clone(), server.counter.clone())).collect(),
             servers,
             direct: Rc::default(),
@@ -320,7 +328,11 @@ impl Core {
             random,
             seed: u64::from_ne_bytes(seed) | 1,
             mistakes: Vec::new(),
-        })
+        };
+        if !members.is_empty() {
+            core.stand_in(members, 0);
+        }
+        Ok(core)
     }
 
     pub fn run(mut self) -> Result<()> {
@@ -423,6 +435,7 @@ impl Core {
             CALLER => self.serve_caller(token),
             LOOKUP => self.ask_next(token),
             KCP | KCP_END => self.carry_on(token),
+            GROUP => self.look_around(),
             _ => {}
         }
     }
@@ -470,6 +483,11 @@ impl Core {
         }
     }
 
+    /// The same for something of which there is only one.
+    pub fn wake_at(&mut self, at: u64, kind: u64) {
+        self.timers.push(Reverse((at, kind, Token::default())));
+    }
+
     fn due(&mut self) {
         while let Some(&Reverse((at, kind, token))) = self.timers.peek() {
             if at > self.now {
@@ -479,6 +497,10 @@ impl Core {
             let timer = match kind {
                 SWEEP => {
                     self.sweep();
+                    continue;
+                }
+                GROUP => {
+                    self.look_around();
                     continue;
                 }
                 DOOR => {

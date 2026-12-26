@@ -65,7 +65,8 @@ impl Core {
                 }
             }
         } else {
-            let numbers = json!({ "stats": { "outbound": self.traffic() } });
+            let used = self.chosen.as_ref().map(|server| &server.tag);
+            let numbers = json!({ "stats": { "outbound": self.traffic() }, "used": used });
             format!("HTTP/1.0 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n\r\n{numbers}\n")
         };
         // It is small enough for the socket.
@@ -99,13 +100,26 @@ impl Core {
                     self.servers.push(Rc::new(server));
                 }
             }
-            // The one for new connections. It is the last argument.
+            // The one for new connections: `-b proxy tag`. Those that follow may stand in for it. If one of them
+            // is in use already, that is said by `-u tag`.
             "bo" => {
-                let tag = arguments.last().context("no server is named")?;
-                let server = self.servers.iter().find(|server| server.tag == *tag);
-                self.chosen = Some(server.with_context(|| format!("there is no server {tag}"))?.clone());
+                let (mut tags, mut used, mut rest) = (Vec::new(), "", arguments.into_iter());
+                while let Some(argument) = rest.next() {
+                    match argument {
+                        "-b" => drop(rest.next()),
+                        "-u" => used = rest.next().unwrap_or_default(),
+                        tag => tags.push(tag),
+                    }
+                }
+                let find = |tag: &&str| {
+                    let server = self.servers.iter().find(|server| server.tag == *tag);
+                    server.cloned().with_context(|| format!("there is no server {tag}"))
+                };
+                let members = tags.iter().map(find).collect::<Result<Vec<_>>>()?;
+                let at = tags.iter().position(|tag| *tag == used).unwrap_or(0);
+                note!(Info, "new connections go to {}", tags.get(at).context("no server is named")?);
+                self.stand_in(members, at);
                 self.leave_old_ways();
-                note!(Info, "new connections go to {tag}");
             }
             // Servers that nobody needs any more.
             "rmo" => {
@@ -113,6 +127,7 @@ impl Core {
                     let Some(at) = self.servers.iter().position(|server| server.tag == tag) else { continue };
                     let server = self.servers.remove(at);
                     self.leave(&server);
+                    self.never_stand_in(&server);
                     if self.chosen.as_ref().is_some_and(|chosen| Rc::ptr_eq(chosen, &server)) {
                         self.chosen = None;
                     }

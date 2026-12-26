@@ -109,6 +109,7 @@ impl Core {
             self.again.push((crate::core::KCP, token));
         }
         self.recover_conns(&named);
+        self.recover_group();
         for token in self.pipes.tokens() {
             let Some(pipe) = self.pipes.get(token) else { continue };
             pipe.watch_again(&self.epoll, token)?;

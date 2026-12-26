@@ -571,7 +571,7 @@ impl Core {
             // Whoever hears a hello of TLS twice does not mind, nor a DNS server.
             let is_fine = match flow.near {
                 Near::App(_) => count <= FIRST_WORDS.min(first.len()) && first[0] == tls::HANDSHAKE,
-                Near::Question(..) => count == first.len(),
+                Near::Question(..) | Near::Probe => count == first.len(),
                 _ => false,
             };
             flow.sent = flow.sent.take().filter(|sent| sent.is_empty() && is_fine).map(|_| first.to_vec());
@@ -825,7 +825,7 @@ fn pause(http: &Http, flow: &Flow) -> u64 {
     match flow.near {
         Near::App(_) | Near::Bus(_, false) => http.pause,
         Near::Session(_) | Near::Bus(_, true) => http.pause.min(DATAGRAM_PAUSE),
-        Near::Names(_) | Near::Question(..) => 0,
+        Near::Names(_) | Near::Question(..) | Near::Probe => 0,
     }
 }
 

@@ -357,6 +357,9 @@ impl Core {
         flow.down += size as u64;
         if let Some(server) = &flow.server {
             server.counter.add(0, size);
+            if size > 0 {
+                server.good.set(self.now);
+            }
         }
         flow.last = self.now;
         // The rest counts when the app has it.
@@ -374,6 +377,7 @@ impl Core {
         let size = sys::size(rest);
         match flow.near {
             Near::App(_) | Near::Bus(..) => self.give(flow, rest)?,
+            Near::Probe => ensure!(size == 0, "it works"),
             Near::Session(session) => {
                 flow.taken += size as i64;
                 self.datagrams(flow, session, rest)?;

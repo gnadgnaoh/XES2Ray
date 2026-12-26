@@ -18,6 +18,7 @@ mod doh;
 mod download;
 mod ech;
 mod flow;
+mod group;
 mod grpc;
 mod h1;
 mod h2;

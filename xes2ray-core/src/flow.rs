@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::mem;
-use std::net::{IpAddr, Shutdown, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr};
 use std::os::fd::OwnedFd;
 use std::rc::Rc;
 use std::time::Duration;
@@ -52,6 +52,8 @@ pub enum Near {
     Question(usize, u16),
     /// Flows that share this one, and whether that is only for datagrams.
     Bus(Token, bool),
+    /// Nobody. It only finds out whether a server works.
+    Probe,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -240,6 +242,41 @@ impl Flow {
         }
     }
 
+    /// One that only finds out whether a server works. It never shares anything with others.
+    pub fn probe(token: Token, server: Rc<Server>, target: Target, question: &[u8], now: u64) -> Self {
+        let nobody = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0);
+        let mut flow = Self::new(token, Near::Probe, 0, nobody, target, now);
+        (flow.server, flow.alone, flow.queue) = (Some(server), true, question.to_vec());
+        flow
+    }
+
+    pub fn is_probe(&self) -> bool {
+        matches!(self.near, Near::Probe)
+    }
+
+    /// Whether it has no answer yet from this server, which it did not choose itself.
+    pub fn waits_at(&self, server: &Rc<Server>) -> bool {
+        let is_there = self.server.as_ref().is_some_and(|own| Rc::ptr_eq(own, server));
+        let is_free = !self.is_probe() && !matches!(self.way, Some(Way::Server(_)));
+        is_there && is_free && self.stage == Stage::Open && self.down == 0
+    }
+
+    /// As long as it has not begun, it can go to a server that has taken the place of another one.
+    pub fn turn_to(&mut self, old: &Rc<Server>, new: &Rc<Server>) {
+        let is_there = self.server.as_ref().is_some_and(|own| Rc::ptr_eq(own, old));
+        if is_there && self.way == Some(Way::Proxy) && self.stage == Stage::Naming {
+            (self.server, self.sought) = (Some(new.clone()), 0);
+        }
+    }
+
+    /// Words that a server has heard for nothing come before those that still wait.
+    pub fn put_back(&mut self, mut words: Vec<u8>) {
+        if !words.is_empty() {
+            words.append(&mut self.queue);
+            self.queue = words;
+        }
+    }
+
     /// The socket of the app, if there is one.
     pub fn socket(&self) -> Result<&OwnedFd> {
         match &self.near {
@@ -296,9 +333,8 @@ impl Flow {
         if self.downloaded || self.uploaded || !self.sent.as_ref().is_some_and(is_good) {
             return false;
         }
-        if let Some(sent) = self.sent.replace(Vec::new()).filter(|sent| !sent.is_empty()) {
-            self.queue = sent;
-        }
+        let sent = self.sent.replace(Vec::new()).unwrap_or_default();
+        self.put_back(sent);
         (self.started, self.waiting, self.readable) = (false, false, true);
         self.moves += 1;
         true
@@ -891,8 +927,9 @@ impl Core {
 
     /// Has a flow go through its server. Without one of its own that is the one in use.
     pub fn send_to_server(&mut self, flow: &mut Flow, command: u8) -> Result<()> {
-        let server = flow.server.take().or_else(|| self.chosen.clone());
-        flow.server = Some(server.context("there is no server")?);
+        let server = flow.server.take().or_else(|| self.chosen.clone()).context("there is no server")?;
+        self.expect_answer(&server);
+        flow.server = Some(server);
         (flow.stage, flow.command, flow.since) = (Stage::Open, command, self.now);
         if flow.server.as_ref().is_some_and(|server| mux::is_rider(flow, server)) {
             (flow.rides, flow.readable, flow.sent) = (true, true, Some(Vec::new()));
@@ -907,9 +944,7 @@ impl Core {
     pub fn start_again(&mut self, flow: &mut Flow, sent: Vec<u8>) -> Result<()> {
         let server = flow.server.clone().context("there is no server")?;
         flow.head = if flow.is_question() { Vec::new() } else { header(&server, flow.command, &flow.target) };
-        if !sent.is_empty() {
-            flow.queue = sent;
-        }
+        flow.put_back(sent);
         flow.sent = Some(Vec::new());
         flow.session = handshake::random()?;
         // The same as in a random UUID.
@@ -1006,7 +1041,7 @@ impl Core {
         let time = (self.now - flow.since) as f32 / 1000.0;
         let server = flow.server.as_ref().map_or("", |server| &server.tag);
         let through = if server.is_empty() { "" } else { " through " };
-        let level = if flow.is_question() { Level::Debug } else { Level::Info };
+        let level = if flow.is_question() || flow.is_probe() { Level::Debug } else { Level::Info };
         if log::shows(level) {
             let (target, up, down) = (&flow.target, flow.up, flow.down);
             log::write(
@@ -1041,6 +1076,14 @@ impl Core {
                     self.cut_off.push((*server, Some(*id)));
                 }
             }
+            (Near::Probe, _) => self.probed(flow.token, flow.down > 0),
+        }
+        if let Some(server) = &flow.server
+            // If the app has gone away, that says nothing about the server.
+            && !(flow.leaves || flow.hangup)
+            && flow.waits_at(server)
+        {
+            self.doubt(server, flow.since, false);
         }
         self.flows.release(flow.token);
         if !flow.downloaded

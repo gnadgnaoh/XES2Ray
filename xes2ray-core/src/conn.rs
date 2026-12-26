@@ -839,7 +839,7 @@ impl Core {
         if is_split && flow.stream == 0 && (flow.conn == flow.lane || !self.conns.is_known(flow.conn)) {
             self.find_answer(flow)?;
         }
-        flow.lane = self.find_conn(&server, flow.token)?;
+        flow.lane = self.find_conn(&server, flow)?;
         // If it fails, the flow has to hear about that, and the next one has to see that this one is there.
         self.on(flow.lane, |_, conn| {
             if !conn.is_open() {
@@ -857,7 +857,7 @@ impl Core {
     /// Finds a connection for the answer alone, where the flow waits for its turn.
     pub fn find_answer(&mut self, flow: &mut Flow) -> Result<()> {
         let server = flow.server.clone().context("there is no server")?;
-        flow.conn = self.find_conn(server.down.as_ref().unwrap_or(&server), flow.token)?;
+        flow.conn = self.find_conn(server.down.as_ref().unwrap_or(&server), flow)?;
         let (token, rank) = (flow.token, usize::from(!flow.is_urgent()));
         self.on(flow.conn, |_, conn| {
             conn.waiting[rank].push_back(token);
@@ -868,7 +868,11 @@ impl Core {
         Ok(())
     }
 
-    fn find_conn(&mut self, server: &Rc<Server>, flow: Token) -> Result<Token> {
+    fn find_conn(&mut self, server: &Rc<Server>, flow: &Flow) -> Result<Token> {
+        if flow.is_probe() {
+            return self.new_conn(server, flow.token);
+        }
+        let flow = flow.token;
         let mut pool = server.pool.take();
         let found = match server.transport.http() {
             Some(http) => self.pick(server, http, &mut pool),
@@ -878,6 +882,19 @@ impl Core {
         found
     }
 
+    /// Whoever wants to know whether a server works needs a new connection, as the others may be gone.
+    fn new_conn(&mut self, server: &Rc<Server>, flow: Token) -> Result<Token> {
+        let is_shared = server.transport.http().is_some();
+        let token = self.start(server, if is_shared { Token::default() } else { flow })?;
+        if is_shared {
+            server.pool.borrow_mut().push(token);
+            if let Some(conn) = self.conns.get(token) {
+                conn.streams.flows += 1;
+            }
+        }
+        Ok(token)
+    }
+
     /// Whether there is a connection to this server that has nothing to do.
     pub fn has_free(&mut self, server: &Server) -> bool {
         server.pool.borrow().iter().any(|token| self.conns.get(*token).is_some_and(|conn| conn.is_free()))
@@ -885,7 +902,7 @@ impl Core {
 
     /// Has a flow look for a connection again in a moment. It may be that there is no network right now.
     fn pause(&mut self, flow: &mut Flow) -> bool {
-        if flow.started || flow.moves >= MOVES || self.now > flow.since + PATIENCE {
+        if flow.is_probe() || flow.started || flow.moves >= MOVES || self.now > flow.since + PATIENCE {
             return false;
         }
         flow.moves += 1;
@@ -991,12 +1008,32 @@ impl Core {
         }
         // With QUIC nobody else tells us when a server does not know the connection any more.
         let is_strange = conn.is_strange(Instant::now());
-        self.ask_for_sign(conn, is_strange);
+        self.ask_for_sign(conn, is_strange, SILENCE);
     }
 
-    fn ask_for_sign(&mut self, conn: &mut Conn, is_strange: bool) {
+    /// Asks all connections to a server for a sign of life, as it does not answer to others.
+    pub fn check_all(&mut self, server: &Rc<Server>) {
+        self.asleep = sys::asleep();
+        for token in self.conns.tokens() {
+            self.on(token, |core, conn| {
+                let is_its = |one: &Rc<Server>| Rc::ptr_eq(&conn.server, one);
+                let is_one = is_its(server) || server.down.as_ref().is_some_and(is_its);
+                if is_one && matches!(conn.kind, Kind::H2(_) | Kind::H3(_)) {
+                    core.ask_for_sign(conn, false, 0);
+                    if conn.checking {
+                        conn.timer.deadline = conn.timer.deadline.min(core.now + SIGN_OF_LIFE);
+                        core.arm(&mut conn.timer, CONN, token);
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+
+    /// The same if there was nothing for `least`, or if the connection `is_strange`.
+    fn ask_for_sign(&mut self, conn: &mut Conn, is_strange: bool, least: u64) {
         let silence = (self.now + self.asleep).saturating_sub(conn.heard);
-        let is_fine = if is_strange { conn.held } else { conn.checking || silence < SILENCE };
+        let is_fine = if is_strange { conn.held } else { conn.checking || silence < least };
         if is_fine || !matches!(conn.phase, Phase::Open) {
             return;
         }
@@ -1757,6 +1794,11 @@ impl Core {
             // Then it makes no sense to open more of them in advance.
             conn.server.last.set(0);
         }
+        if !conn.has_begun() {
+            self.doubt(&conn.server, conn.since, true);
+        } else if conn.checking {
+            self.doubt(&conn.server, conn.heard.saturating_sub(self.asleep), false);
+        }
         if !matches!(conn.phase, Phase::Ready | Phase::Open) {
             if conn.small {
                 conn.server.small.set(0);
@@ -1778,7 +1820,7 @@ impl Core {
                 self.on(token, |core, other| {
                     let is_same = (other.address, other.server.place().1) == (conn.address, port);
                     if is_same && matches!(other.kind, Kind::H3(_)) && other.heard <= asked {
-                        core.ask_for_sign(other, true);
+                        core.ask_for_sign(other, true, 0);
                     }
                     Ok(())
                 });
