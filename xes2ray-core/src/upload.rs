@@ -225,7 +225,7 @@ impl Core {
 
     /// Whether to wait a moment for the app. What it says will probably follow at once, and can go together
     /// with the header.
-    fn is_too_early(&mut self, flow: &mut Flow) -> bool {
+    pub fn is_too_early(&mut self, flow: &mut Flow) -> bool {
         let end = flow.since + SILENT_APP;
         if self.now < end {
             flow.timer.wake = end;
@@ -544,10 +544,16 @@ impl Core {
 
     /// Notes that an app has said `count` bytes more, which begin with `first`, or that this was all.
     pub fn has_sent(&mut self, flow: &mut Flow, first: &[u8], count: usize) {
-        flow.up += count as u64;
         if let Some(server) = &flow.server {
             server.counter.add(count, 0);
         }
+        self.note_sent(flow, first, count);
+        self.has_left(flow);
+    }
+
+    /// The same for a flow that only shares a connection.
+    pub fn note_sent(&mut self, flow: &mut Flow, first: &[u8], count: usize) {
+        flow.up += count as u64;
         (flow.started, flow.last) = (true, self.now);
         if count > 0 {
             // Whoever hears a hello of TLS twice does not mind, nor a DNS server.
@@ -805,8 +811,8 @@ pub fn upload_role(mode: Mode) -> Role {
 /// How long to wait before the next part of an upload, so that more goes together.
 fn pause(http: &Http, flow: &Flow) -> u64 {
     match flow.near {
-        Near::App(_) => http.pause,
-        Near::Session(_) => http.pause.min(DATAGRAM_PAUSE),
+        Near::App(_) | Near::Bus(_, false) => http.pause,
+        Near::Session(_) | Near::Bus(_, true) => http.pause.min(DATAGRAM_PAUSE),
         Near::Names(_) | Near::Question(..) => 0,
     }
 }

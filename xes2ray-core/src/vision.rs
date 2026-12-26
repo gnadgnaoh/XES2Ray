@@ -143,6 +143,8 @@ pub enum Tail {
 
 pub struct Vision {
     id: [u8; 16],
+    /// How much it fills up, as `config::Vision` says it.
+    seed: [usize; 4],
     filter: Filter,
     /// What we send gets a padding.
     pads: bool,
@@ -163,9 +165,10 @@ pub struct Vision {
 }
 
 impl Vision {
-    pub fn new(id: [u8; 16]) -> Self {
+    pub fn new(id: [u8; 16], seed: [usize; 4]) -> Self {
         Self {
             id,
+            seed,
             filter: Filter { left: PIECES, hello: Vec::new(), is_tls: false, is_new: false, is_enough: false },
             pads: true,
             is_first: true,
@@ -200,8 +203,12 @@ impl Vision {
         if std::mem::take(&mut self.is_first) {
             out.extend_from_slice(&self.id);
         }
-        let padding =
-            if data.len() < 900 && is_long { dice as usize % 500 + 900 - data.len() } else { dice as usize % 256 };
+        let [short, most, least, few] = self.seed;
+        let padding = if data.len() < short && is_long {
+            (dice as usize % most + least).saturating_sub(data.len())
+        } else {
+            dice as usize % few
+        };
         let padding = padding.min(LARGEST - data.len());
         out.push(next);
         out.extend_from_slice(&(data.len() as u16).to_be_bytes());
@@ -337,6 +344,7 @@ mod tests {
     use super::*;
 
     const ID: [u8; 16] = *b"0123456789abcdef";
+    const SEED: [usize; 4] = crate::config::Vision::SEED;
 
     fn record(kind: u8, size: usize) -> Vec<u8> {
         [&[kind, 3, 3, (size >> 8) as u8, size as u8][..], &vec![7; size]].concat()
@@ -359,7 +367,7 @@ mod tests {
 
     /// The other side, which has found out the same.
     fn server(is_enough: bool) -> Vision {
-        let mut vision = Vision::new(ID);
+        let mut vision = Vision::new(ID, SEED);
         vision.filter = Filter { left: 0, hello: Vec::new(), is_tls: true, is_new: true, is_enough };
         vision
     }
@@ -388,7 +396,7 @@ mod tests {
     #[test]
     fn tls_1_3_goes_alone() {
         for size in [21, 100, 9000] {
-            let (mut client, mut server) = (Vision::new(ID), server(true));
+            let (mut client, mut server) = (Vision::new(ID, SEED), server(true));
             let hello = client_hello();
             let (out, done) = write(&mut client, &hello);
             assert_eq!((done, &out[..21]), (605, &b"0123456789abcdef\x00\x02\x5d\x01\x74"[..]));
@@ -418,7 +426,7 @@ mod tests {
     fn others_stay_encrypted() {
         // TLS 1.2, a cipher that is too weak, and something that is no TLS at all.
         for answer in [server_hello(0xc02f, false), server_hello(0x1305, true)] {
-            let (mut client, mut server) = (Vision::new(ID), server(false));
+            let (mut client, mut server) = (Vision::new(ID, SEED), server(false));
             read(&mut server, &write(&mut client, &client_hello()).0, 9000);
             read(&mut client, &write(&mut server, &answer).0, 9000);
             assert!(client.filter.is_new && !client.filter.is_enough);
@@ -427,7 +435,7 @@ mod tests {
             assert_eq!(read(&mut server, &out, 9000), record(23, 10));
             assert!(!server.reads() && !server.is_bare_down);
         }
-        let (mut client, mut server) = (Vision::new(ID), Vision::new(ID));
+        let (mut client, mut server) = (Vision::new(ID, SEED), Vision::new(ID, SEED));
         let mut count = 0;
         while client.pads() {
             let (out, done) = write(&mut client, b"GET / HTTP/1.1");
@@ -440,17 +448,17 @@ mod tests {
 
     #[test]
     fn large_data_is_cut() {
-        let mut client = Vision::new(ID);
+        let mut client = Vision::new(ID, SEED);
         let data = vec![5; 40_000];
         let (out, done) = write(&mut client, &data);
-        assert_eq!((done, read(&mut Vision::new(ID), &out, 5000)), (40_000, data));
+        assert_eq!((done, read(&mut Vision::new(ID, SEED), &out, 5000)), (40_000, data));
         // Nothing yet from the app.
-        let mut client = Vision::new(ID);
+        let mut client = Vision::new(ID, SEED);
         let (out, done) = write(&mut client, b"");
         assert!(done == 0 && out.len() >= 921 && client.pads());
-        assert!(read(&mut Vision::new(ID), &out, 9000).is_empty());
+        assert!(read(&mut Vision::new(ID, SEED), &out, 9000).is_empty());
         // A server that does not take part.
-        assert_eq!(read(&mut Vision::new(ID), b"no blocks here, but long", 9000), b"no blocks here, but long");
+        assert_eq!(read(&mut Vision::new(ID, SEED), b"no blocks here, but long", 9000), b"no blocks here, but long");
     }
 
     #[test]
@@ -468,7 +476,7 @@ mod tests {
 
     #[test]
     fn the_last_record_is_held() {
-        let mut vision = Vision::new(ID);
+        let mut vision = Vision::new(ID, SEED);
         let data = [record(23, 100), record(23, 19)].concat();
         for end in 0..=data.len() {
             vision.next = Some(0);

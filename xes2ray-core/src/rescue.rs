@@ -79,6 +79,7 @@ impl Core {
 
         // Nobody brings back what was taken out.
         self.flows.clean();
+        self.buses.clean();
         self.conns.clean();
         self.pipes.clean();
         self.sessions.clean();
@@ -100,6 +101,7 @@ impl Core {
             }
         }
         self.recover_flows(&named);
+        self.recover_buses();
         self.recover_conns(&named);
         for token in self.pipes.tokens() {
             let Some(pipe) = self.pipes.get(token) else { continue };
@@ -201,6 +203,7 @@ impl Core {
         arm!(flows, FLOW);
         arm!(conns, CONN);
         arm!(sessions, SESSION4);
+        arm!(buses, crate::core::BUS);
         arm!(asks, crate::core::ASK);
         arm!(lookups, LOOKUP);
         self.keep_clean();

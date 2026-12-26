@@ -265,7 +265,10 @@ pub struct Conn {
 impl Conn {
     fn new(token: Token, server: Rc<Server>, kind: Kind, streams: Streams, flow: Token, now: u64) -> Self {
         // With an encryption of its own each flow has that.
-        let vision = server.vision.filter(|_| server.crypt.is_none()).map(|_| Box::new(Vision::new(server.id)));
+        let vision = server
+            .vision
+            .filter(|_| server.crypt.is_none())
+            .map(|vision| Box::new(Vision::new(server.id, vision.seed)));
         Self {
             token,
             server,
@@ -861,9 +864,8 @@ impl Core {
             Some(token) => token,
             None => self.start(server, flow)?,
         };
-        if last != 0
-            && self.now - last < BURST
-            && pool.is_empty()
+        let is_burst = last != 0 && self.now - last < BURST;
+        while pool.len() < server.ready.max(is_burst.into())
             && let Ok(spare) = self.start(server, Token::default())
         {
             pool.push(spare);
@@ -1762,6 +1764,7 @@ impl Core {
 
     /// Ends all connections to a server.
     pub fn leave(&mut self, server: &Rc<Server>) {
+        self.stop_buses(server);
         for token in self.conns.tokens() {
             let is_one = |conn: &mut Conn| {
                 Rc::ptr_eq(&conn.server, server)

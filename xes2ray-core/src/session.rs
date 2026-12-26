@@ -15,6 +15,7 @@ use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
 use crate::core::{self, Core, FLOW, RELAY, SESSION4, SESSION6, Timer};
 use crate::flow::{Flow, Near, SHARED, UDP, read_socks_address, socks_address, write_address};
+use crate::mux;
 use crate::names::Origin;
 use crate::note;
 use crate::rescue::stumble;
@@ -273,7 +274,12 @@ impl Core {
 
     /// Whether the server is not for datagrams to this port.
     fn is_refused(&self, port: u16) -> bool {
-        port == 443 && self.chosen.as_ref().is_some_and(|server| server.vision.is_some_and(|vision| !vision.takes_quic))
+        let Some(server) = self.chosen.as_ref().filter(|_| port == 443) else { return false };
+        match server.mux.as_ref().map(|plan| plan.quic) {
+            Some(mux::Quic::Refused) => true,
+            Some(mux::Quic::Together) => false,
+            _ => server.vision.is_some_and(|vision| !vision.takes_quic),
+        }
     }
 
     fn travel(&mut self, token: Token, session: &mut Session, target: &Target, road: Road, data: &[u8]) {
@@ -346,26 +352,35 @@ impl Core {
 
     fn send_through(&mut self, token: Token, session: &mut Session, target: &Target, data: &[u8]) -> Result<()> {
         let course = session.courses.get_mut(target).context("nobody knows it")?;
-        let (mut flow, mut opens) = (course.flow, false);
+        let (mut flow, mut id) = (course.flow, None);
         if self.flows.get(flow).is_none() {
             let server = self.chosen.clone().context("there is no server")?;
-            if server.vision.is_none() && matches!(target.port, 53 | 443) {
-                flow = self.open_flow(token, session.door, session.client, course.target.clone(), UDP)?;
+            let mut goal = course.target.clone();
+            goal.by_address |= goal.ip.is_some_and(|ip| server.finds.as_ref().is_some_and(|finds| finds.fits(ip)));
+            let is_alone = match &server.mux {
+                Some(plan) => target.port == 443 && plan.quic == mux::Quic::Alone,
+                None => server.vision.is_none() && matches!(target.port, 53 | 443),
+            };
+            flow = if is_alone {
+                // The server must not take it for a part of the session.
+                id = Some([0; 8]);
+                self.open_flow(token, session, goal, if server.vision.is_none() { UDP } else { SHARED }, true)?
             } else if self.flows.get(session.shared).is_some() {
-                flow = session.shared;
+                session.shared
             } else {
-                flow = self.open_flow(token, session.door, session.client, course.target.clone(), SHARED)?;
-                session.shared = flow;
-                opens = true;
-            }
+                id = Some(session.id);
+                session.shared = self.open_flow(token, session, goal, SHARED, false)?;
+                session.shared
+            };
+            let course = session.courses.get_mut(target).context("nobody knows it")?;
             course.flow = flow;
         }
+        let course = session.courses.get_mut(target).context("nobody knows it")?;
         if self.flows.get(flow).is_some_and(|flow| flow.is_shared()) {
             ensure!(data.len() <= LARGEST, "it is too large: {} bytes", data.len());
             // Answers come from an address, so a name would not help the app.
             let name = course.target.name.clone().filter(|_| course.target.ip.is_none());
             let place = Target { name, ..course.target };
-            let id = opens.then_some(session.id);
             self.enqueue(flow, data.len(), |queue| write_frame(queue, &place, id.as_ref(), data))
         } else {
             self.enqueue(flow, data.len(), |queue| {
@@ -375,16 +390,10 @@ impl Core {
         }
     }
 
-    fn open_flow(
-        &mut self,
-        session: Token,
-        door: usize,
-        client: SocketAddr,
-        target: Target,
-        command: u8,
-    ) -> Result<Token> {
+    fn open_flow(&mut self, near: Token, session: &Session, target: Target, command: u8, alone: bool) -> Result<Token> {
         let token = self.flows.reserve();
-        let mut flow = Flow::new(token, Near::Session(session), door, client, target, self.now);
+        let mut flow = Flow::new(token, Near::Session(near), session.door, session.client, target, self.now);
+        flow.alone = alone;
         if let Err(error) = self.send_to_server(&mut flow, command) {
             self.flows.release(token);
             return Err(error);

@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use socket2::SockRef;
 
-use crate::config::{Mode, Server};
+use crate::config::{Finds, Mode, Server};
 use crate::conn::{Conn, MOVES};
 use crate::core::{CONN, Core, FLOW, Timer};
 use crate::crypt::Crypt;
@@ -23,7 +23,7 @@ use crate::sniff::{self, Found, Reader};
 use crate::sys::{self, Epoll, part};
 use crate::upload::AFTER_UPLOAD;
 use crate::vision::Vision;
-use crate::{dns, grpc, handshake, note, vision};
+use crate::{dns, grpc, handshake, mux, note, vision};
 
 /// Milliseconds that an app has to say something from which we learn a name.
 const PATIENCE: u64 = 200;
@@ -48,6 +48,8 @@ pub enum Near {
     Names(usize),
     /// One of them with its number, for a server over HTTPS.
     Question(usize, u16),
+    /// Flows that share this one, and whether that is only for datagrams.
+    Bus(Token, bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -96,11 +98,19 @@ pub struct Flow {
     user: usize,
     pub client: SocketAddr,
     pub target: Target,
-    /// How many kinds of addresses were looked for.
+    /// How many kinds of addresses were looked for, for the rules and for the server.
     looked: usize,
+    sought: usize,
+    /// What the rules say about it, as soon as that is clear.
+    way: Option<Way>,
     pub server: Option<Rc<Server>>,
     /// The connection to another server that this flow carries.
     pub owner: Token,
+    /// It never shares a connection, or it does so right now: which bus it takes, and which seat it has.
+    pub alone: bool,
+    pub rides: bool,
+    pub bus: Token,
+    pub seat: u16,
     /// What VLESS is asked for, and its header until that is sent.
     pub command: u8,
     pub head: Vec<u8>,
@@ -177,8 +187,14 @@ impl Flow {
             target,
             user: 0,
             looked: 0,
+            sought: 0,
+            way: None,
             server: None,
             owner: Token::default(),
+            alone: false,
+            rides: false,
+            bus: Token::default(),
+            seat: 0,
             command: TCP,
             head: Vec::new(),
             queue: Vec::new(),
@@ -264,7 +280,23 @@ impl Flow {
 
     /// Whether it goes before what apps say in their connections: a question, or something in datagrams.
     pub fn is_urgent(&self) -> bool {
-        !matches!(self.near, Near::App(_))
+        !matches!(self.near, Near::App(_) | Near::Bus(_, false))
+    }
+
+    /// Whether it can begin again after what it shared with others has ended. Then it is ready for that. If the server
+    /// has ended it, that may have been because of what was said.
+    pub fn begins_again(&mut self, is_refused: bool) -> bool {
+        let moves = self.moves;
+        let is_good = |sent: &Vec<u8>| moves < if sent.is_empty() { MOVES } else { u8::from(!is_refused) };
+        if self.downloaded || self.uploaded || !self.sent.as_ref().is_some_and(is_good) {
+            return false;
+        }
+        if let Some(sent) = self.sent.replace(Vec::new()).filter(|sent| !sent.is_empty()) {
+            self.queue = sent;
+        }
+        (self.started, self.waiting, self.readable) = (false, false, true);
+        self.moves += 1;
+        true
     }
 
     /// Its datagrams go to several places. The first of them is different.
@@ -306,6 +338,18 @@ impl Flow {
             self.queue.drain(..done);
         }
         Ok(Some(done).filter(|done| *done > 0))
+    }
+
+    /// Everything that was kept.
+    pub fn take_pending(&mut self) -> VecDeque<Vec<u8>> {
+        self.held = 0;
+        mem::take(&mut self.pending)
+    }
+
+    /// Keeps something that has to wait.
+    pub fn keep(&mut self, data: &[u8]) {
+        self.held += data.len();
+        self.pending.push_back(data.to_vec());
     }
 
     /// Writes to the app, and keeps what it does not take.
@@ -480,6 +524,11 @@ impl Core {
             }
         }
         let Some(flow) = self.flows.get(token).filter(|flow| flow.stage == Stage::Open) else { return };
+        if flow.rides {
+            return self.ride(token);
+        }
+        self.load(token);
+        let Some(flow) = self.flows.get(token) else { return };
         flow.queued = false;
         if flow.writable && !flow.pending.is_empty() {
             let conn = flow.conn;
@@ -754,26 +803,58 @@ impl Core {
         false
     }
 
+    /// The same for a server that wants addresses instead of names.
+    fn find_target(&mut self, flow: &mut Flow, finds: &Finds) -> Result<bool> {
+        let Some(name) = flow.target.name.as_deref().map(Rc::<str>::from) else { return Ok(false) };
+        loop {
+            // Perhaps the rules know one already. Later it is what the last search has found.
+            let wanted = finds.kinds[flow.sought.saturating_sub(1)];
+            flow.target.by_address = flow.target.ip.is_some_and(|ip| ip.is_ipv6() == (wanted == dns::AAAA));
+            let Some(kind) = finds.kinds.get(flow.sought).filter(|_| !flow.target.by_address) else { break };
+            flow.sought += 1;
+            match self.look_up(&name, *kind, Reach::All, Waiter::Flow(flow.token)) {
+                Some((_, addresses, _)) => flow.target.ip = addresses.first().copied(),
+                None => {
+                    flow.stage = Stage::Naming;
+                    return Ok(true);
+                }
+            }
+        }
+        ensure!(flow.target.by_address || !finds.must, "its name has no address");
+        Ok(false)
+    }
+
     /// Sends a flow on its way.
     fn place(&mut self, mut flow: Box<Flow>) {
         let token = flow.token;
-        if self.rules.want_address(&flow.target) && self.find_address(&mut flow) {
-            return self.flows.put(token, flow);
+        if flow.way.is_none() {
+            if self.rules.want_address(&flow.target) && self.find_address(&mut flow) {
+                return self.flows.put(token, flow);
+            }
+            let door = &self.doors[flow.door];
+            let user = door.accounts.get(flow.user).map_or("", |(name, _)| name);
+            let way = self.rules.way(&door.tag, user, false, &flow.target);
+            if way == Way::Direct && self.find_address(&mut flow) {
+                return self.flows.put(token, flow);
+            }
+            let server = match way {
+                Way::Proxy => self.chosen.clone(),
+                Way::Server(at) => self.servers.iter().find(|server| server.tag == self.rules.chosen[at]).cloned(),
+                _ => None,
+            };
+            (flow.way, flow.server) = (Some(way), flow.server.or(server));
         }
-        let door = &self.doors[flow.door];
-        let user = door.accounts.get(flow.user).map_or("", |(name, _)| name);
-        let way = self.rules.way(&door.tag, user, false, &flow.target);
-        if way == Way::Direct && self.find_address(&mut flow) {
-            return self.flows.put(token, flow);
+        let way = flow.way.unwrap_or(Way::Block);
+        if let Some(finds) = flow.server.clone().as_ref().and_then(|server| server.finds.as_ref()) {
+            match self.find_target(&mut flow, finds) {
+                Ok(true) => return self.flows.put(token, flow),
+                Ok(false) => {}
+                Err(error) => return self.end(None, *flow, &error),
+            }
         }
         self.tell("tcp", flow.client, &flow.target, flow.door, way);
         let result = match (way, flow.target.ip) {
-            (Way::Proxy, _) => self.send_to_server(&mut flow, TCP),
-            (Way::Server(at), _) => {
-                let tag = &self.rules.chosen[at];
-                flow.server = self.servers.iter().find(|server| server.tag == *tag).cloned();
-                self.send_to_server(&mut flow, TCP)
-            }
+            (Way::Proxy | Way::Server(_), _) => self.send_to_server(&mut flow, TCP),
             (Way::Names, _) => {
                 flow.stage = Stage::Questions;
                 self.take_questions(&mut flow)
@@ -802,6 +883,10 @@ impl Core {
         let server = flow.server.take().or_else(|| self.chosen.clone());
         flow.server = Some(server.context("there is no server")?);
         (flow.stage, flow.command, flow.since) = (Stage::Open, command, self.now);
+        if flow.server.as_ref().is_some_and(|server| mux::is_rider(flow, server)) {
+            (flow.rides, flow.readable, flow.sent) = (true, true, Some(Vec::new()));
+            return self.board(flow);
+        }
         self.start_again(flow, Vec::new())?;
         self.find_lane(flow)
     }
@@ -829,7 +914,7 @@ impl Core {
         }
         flow.crypt = match &server.crypt {
             Some(config) => {
-                let vision = server.vision.map(|_| Box::new(Vision::new(server.id)));
+                let vision = server.vision.map(|vision| Box::new(Vision::new(server.id, vision.seed)));
                 Some(Box::new(Crypt::new(config, vision, || self.dice())?))
             }
             None => None,
@@ -927,6 +1012,7 @@ impl Core {
             conn.forget(&flow, false);
         }
         self.withdraw(&flow, own, false);
+        self.get_off(&flow);
         match (&flow.near, flow.stage) {
             (Near::App(_), Stage::Relay(relay)) => self.close_relay(relay),
             (Near::App(socket), stage) => {
@@ -937,6 +1023,7 @@ impl Core {
             }
             // It finds out when it wants to send something.
             (Near::Session(_), _) => {}
+            (Near::Bus(bus, _), _) => self.break_down(*bus, Some(&flow), why),
             (Near::Names(server), _) => self.cut_off.push((*server, None)),
             (Near::Question(server, id), _) => {
                 if !flow.downloaded {
@@ -959,7 +1046,10 @@ impl Core {
     /// Writes to an app, and counts what it does not take.
     pub fn give(&mut self, flow: &mut Flow, parts: &[libc::iovec]) -> Result<()> {
         let before = flow.held;
-        let result = flow.give(&self.epoll, parts);
+        let result = match flow.near {
+            Near::Bus(bus, _) => self.unload(flow, bus, parts),
+            _ => flow.give(&self.epoll, parts),
+        };
         self.held = self.held + flow.held - before;
         result
     }
@@ -984,14 +1074,20 @@ impl Core {
         Ok(())
     }
 
-    /// Apps leave too much to us. The one that is worst has to go.
-    pub fn relieve(&mut self) {
+    /// Apps leave too much to us. The one that is worst has to go. Returns whether that helps at once.
+    pub fn relieve(&mut self) -> bool {
         let sizes =
             self.flows.tokens().into_iter().map(|token| (self.flows.get(token).map_or(0, |flow| flow.held), token));
         if let Some((size, token)) = sizes.max_by_key(|(size, _)| *size) {
             note!(Warning, "an app does not take {size} bytes, and there is no more room for them");
-            self.abandon(token);
+            let culprit = match self.flows.get(token).map(|flow| &flow.near) {
+                Some(&Near::Bus(bus, _)) => self.culprit(bus),
+                _ => None,
+            };
+            self.abandon(culprit.unwrap_or(token));
+            return culprit.is_none();
         }
+        false
     }
 
     /// Writes an answer to an app that asks over TCP.

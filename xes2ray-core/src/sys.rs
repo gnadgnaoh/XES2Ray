@@ -3,7 +3,7 @@
 use std::io;
 use std::mem::{self, MaybeUninit};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::time::Duration;
 
 pub const IN: u32 = (libc::EPOLLIN | libc::EPOLLRDHUP | libc::EPOLLET) as u32;
@@ -100,6 +100,19 @@ pub fn accept(from: &impl AsRawFd) -> io::Result<Option<OwnedFd>> {
     let nobody = std::ptr::null_mut();
     let socket = check(|| unsafe { libc::accept4(from.as_raw_fd(), nobody, nobody.cast(), flags) as _ })?;
     Ok(socket.map(|fd| unsafe { OwnedFd::from_raw_fd(fd as i32) }))
+}
+
+/// What a socket speaks: `tcp4`, `udp6` and so on.
+pub fn kind(socket: &impl AsRawFd) -> io::Result<&'static str> {
+    let socket = unsafe { BorrowedFd::borrow_raw(socket.as_raw_fd()) };
+    let socket = socket2::SockRef::from(&socket);
+    let is_v6 = socket.domain()? == socket2::Domain::IPV6;
+    Ok(match (socket.r#type()? == socket2::Type::DGRAM, is_v6) {
+        (false, false) => "tcp4",
+        (false, true) => "tcp6",
+        (true, false) => "udp4",
+        (true, true) => "udp6",
+    })
 }
 
 /// Sets an option of a socket.

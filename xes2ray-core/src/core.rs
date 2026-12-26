@@ -26,6 +26,7 @@ use crate::api::Caller;
 use crate::config::{Config, Counter, Inbound, Kind, Options, Place, Server};
 use crate::conn::Conn;
 use crate::flow::{Flow, Near, Stage};
+use crate::mux::Bus;
 use crate::names::{Ask, Lookup, Names, Origin};
 use crate::pipe::Pipe;
 use crate::route::{Rules, Target, Way};
@@ -53,6 +54,7 @@ pub const ASK: u64 = 8;
 pub const CALLER: u64 = 9;
 pub const LOOKUP: u64 = 10;
 const SWEEP: u64 = 11;
+pub const BUS: u64 = 12;
 
 /// Milliseconds between two looks at what nobody uses any more.
 const SWEEP_TIME: u64 = 60_000;
@@ -126,6 +128,7 @@ pub struct Core {
     pub direct_options: Options,
 
     pub flows: Slab<Flow>,
+    pub buses: Slab<Bus>,
     pub conns: Slab<Conn>,
     pub pipes: Slab<Pipe>,
     pub sessions: Slab<Session>,
@@ -281,6 +284,7 @@ impl Core {
             direct: Rc::default(),
             direct_options: config.direct,
             flows: Slab::default(),
+            buses: Slab::default(),
             conns: Slab::default(),
             pipes: Slab::default(),
             sessions: Slab::default(),
@@ -360,9 +364,7 @@ impl Core {
                     self.ask_others(server, question);
                 }
             }
-            while self.held > MOST_HELD {
-                self.relieve();
-            }
+            while self.held > MOST_HELD && self.relieve() {}
             while let Some(token) = self.dirty.pop() {
                 self.flush(token);
             }
@@ -478,6 +480,7 @@ impl Core {
                 SESSION4 => self.sessions.get(token).map(|session| &mut session.timer),
                 ASK => self.asks.get(token).map(|ask| &mut ask.timer),
                 LOOKUP => self.lookups.get(token).map(|lookup| &mut lookup.timer),
+                BUS => self.buses.get(token).map(Bus::timer),
                 _ => None,
             };
             // Something else may have become more urgent since.
@@ -496,6 +499,7 @@ impl Core {
                 (FLOW, true) => self.is_late(token),
                 (CONN, true) => self.on(token, Self::too_late),
                 (ASK, true) => self.asks.release(token),
+                (BUS, _) => self.look_after(token),
                 (FLOW, _) if wakes => self.flow_ready(token),
                 (CONN, _) if wakes => self.on(token, Self::advance),
                 (SESSION4, _) if wakes => self.stop_looking(token),
@@ -691,6 +695,7 @@ pub fn datagram_socket(v6: bool, options: &Options) -> Result<Socket> {
         socket.set_only_v6(true)?;
     }
     options.mark(&socket)?;
+    options.settle(&socket, v6)?;
     Ok(socket)
 }
 
@@ -705,6 +710,7 @@ pub fn connect_fast(address: SocketAddr, options: &Options, is_only: bool) -> Re
     let open = |protocol| -> Result<Socket> {
         let socket = Socket::new(Domain::for_address(address), Type::STREAM.nonblocking().cloexec(), Some(protocol))?;
         options.apply(&socket)?;
+        options.settle(&socket, address.is_ipv6())?;
         Ok(socket)
     };
     let several = if options.several { open(Protocol::from(libc::IPPROTO_MPTCP)).ok() } else { None };

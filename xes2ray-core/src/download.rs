@@ -361,8 +361,19 @@ impl Core {
         flow.last = self.now;
         // The rest counts when the app has it.
         flow.taken += all as i64 - size as i64;
+        self.hand_in(flow, rest)?;
+        if flow.timer.deadline != 0 {
+            flow.timer.deadline = self.now + AFTER_UPLOAD;
+        }
+        conn.credit(flow);
+        Ok(())
+    }
+
+    /// Gives data to those for whom it is.
+    pub fn hand_in(&mut self, flow: &mut Flow, rest: &[libc::iovec]) -> Result<()> {
+        let size = sys::size(rest);
         match flow.near {
-            Near::App(_) => self.give(flow, rest)?,
+            Near::App(_) | Near::Bus(..) => self.give(flow, rest)?,
             Near::Session(session) => {
                 flow.taken += size as i64;
                 self.datagrams(flow, session, rest)?;
@@ -387,10 +398,6 @@ impl Core {
                 }
             }
         }
-        if flow.timer.deadline != 0 {
-            flow.timer.deadline = self.now + AFTER_UPLOAD;
-        }
-        conn.credit(flow);
         Ok(())
     }
 

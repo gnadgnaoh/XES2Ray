@@ -28,6 +28,7 @@ mod keys;
 mod log;
 mod mask;
 mod mimic;
+mod mux;
 mod names;
 mod old;
 mod pipe;

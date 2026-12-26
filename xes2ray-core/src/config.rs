@@ -4,7 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::fmt::Write as _;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -29,7 +29,7 @@ use crate::quic::LEAST_ROOM;
 use crate::route::{self, Names, Nets, Rule, Rules, Way};
 use crate::security::{protocols, reality, tls};
 use crate::slab::Token;
-use crate::{crypt, handshake};
+use crate::{crypt, dns, handshake, mux};
 use crate::{h2, qpack, sys};
 
 /// Where the settings of QUIC are.
@@ -99,8 +99,10 @@ pub struct Options {
     idle: Option<u32>,
     interval: Option<u32>,
     patience: Option<u32>,
-    /// Level, name and value, just as the config has them.
-    more: Vec<(i32, i32, Vec<u8>)>,
+    /// The addresses that it may have at our end: one, or all with these bits in front.
+    from: Option<(IpAddr, u8)>,
+    /// The kind of socket, level, name and value, just as the config has them.
+    more: Vec<(String, i32, i32, Vec<u8>)>,
 }
 
 impl Options {
@@ -113,11 +115,24 @@ impl Options {
             sys::set_bytes(socket, libc::SOL_SOCKET, libc::SO_BINDTODEVICE, name.as_bytes())
                 .with_context(|| format!("using the interface {name}"))?;
         }
-        for (level, name, value) in &self.more {
-            sys::set_bytes(socket, *level, *name, value)
-                .with_context(|| format!("setting the option {name} of a socket"))?;
+        if !self.more.is_empty() {
+            let kind = sys::kind(socket)?;
+            for (_, level, name, value) in self.more.iter().filter(|(wanted, ..)| kind.starts_with(&**wanted)) {
+                sys::set_bytes(socket, *level, *name, value)
+                    .with_context(|| format!("setting the option {name} of a socket"))?;
+            }
         }
         Ok(())
+    }
+
+    /// Gives a socket the address that it has to have at our end, if there is one.
+    pub fn settle(&self, socket: &Socket, v6: bool) -> Result<()> {
+        let Some((ip, bits)) = self.from else { return Ok(()) };
+        ensure!(ip.is_ipv6() == v6, "it may only be sent from {ip}");
+        let ip = if bits == 0 { ip } else { any_of(ip, bits, u128::from_ne_bytes(crate::handshake::random()?)) };
+        // The kernel chooses the port when it knows where the connection goes.
+        let _ = sys::set(socket, libc::SOL_IP, libc::IP_BIND_ADDRESS_NO_PORT, &1i32);
+        socket.bind(&SocketAddr::new(ip, 0).into()).with_context(|| format!("sending from {ip}"))
     }
 
     /// For connections that we open.
@@ -268,6 +283,48 @@ impl Transport {
 pub struct Vision {
     /// Whether datagrams for HTTPS may go through it.
     pub takes_quic: bool,
+    /// What is shorter than the first number is filled up to between the third and that plus the second, and
+    /// everything else gets less than the last.
+    pub seed: [usize; 4],
+}
+
+impl Vision {
+    pub const SEED: [usize; 4] = [900, 500, 900, 256];
+}
+
+/// How names become addresses before the server hears of them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Finds {
+    /// Kinds of addresses in the order in which they are tried.
+    pub kinds: Vec<u16>,
+    /// Without an address the server does not get the name instead.
+    pub must: bool,
+}
+
+impl Finds {
+    /// Reads a strategy like `UseIPv4`. None if names stay names.
+    fn read(text: &str) -> Result<Option<Self>> {
+        let text = text.to_lowercase();
+        let (must, families) = match (text.strip_prefix("forceip"), text.strip_prefix("useip")) {
+            (Some(rest), _) => (true, rest),
+            (_, Some(rest)) => (false, rest),
+            _ if text.is_empty() || text == "asis" => return Ok(None),
+            _ => bail!("nobody knows what {text} is"),
+        };
+        let kinds = match families {
+            "" | "v4v6" => vec![dns::A, dns::AAAA],
+            "v6v4" => vec![dns::AAAA, dns::A],
+            "v4" => vec![dns::A],
+            "v6" => vec![dns::AAAA],
+            _ => bail!("nobody knows what {text} is"),
+        };
+        Ok(Some(Self { kinds, must }))
+    }
+
+    /// Whether this is an address that somebody wants.
+    pub fn fits(&self, ip: IpAddr) -> bool {
+        self.kinds.contains(&if ip.is_ipv6() { dns::AAAA } else { dns::A })
+    }
 }
 
 /// Who carries the connections to a server.
@@ -290,6 +347,12 @@ pub struct Server {
     pub vision: Option<Vision>,
     /// The encryption of VLESS itself.
     pub crypt: Option<Rc<crypt::Config>>,
+    /// Which flows share a connection.
+    pub mux: Option<mux::Plan>,
+    /// Whether it gets addresses instead of names.
+    pub finds: Option<Finds>,
+    /// How many connections are ready for new flows as long as there are some.
+    pub ready: usize,
     pub transport: Transport,
     /// What connections of TCP look like from outside.
     pub masks: Rc<[Mask]>,
@@ -427,7 +490,7 @@ pub fn text<'a>(value: &'a Value, or: &'a str) -> &'a str {
     value.as_str().filter(|text| !text.is_empty()).unwrap_or(or)
 }
 
-fn number(value: &Value, or: u64) -> Result<u64> {
+pub fn number(value: &Value, or: u64) -> Result<u64> {
     match value {
         Value::Null => Ok(or),
         Value::String(text) => text.trim().parse().with_context(|| format!("{text} is no number")),
@@ -665,10 +728,10 @@ pub fn options(value: &Value, place: &str) -> Result<Options> {
     let mut more = Vec::new();
     for option in list(&value["customSockopt"]) {
         only(option, "customSockopt", &["system", "network", "level", "opt", "type", "value"])?;
-        // Some are only for other systems, or for datagrams.
-        if ["android", "linux"].contains(&text(&option["system"], "android")) && option["network"] != "udp" {
-            usual(option, "customSockopt", "network", &["tcp"])?;
-            more.push(one(option)?);
+        // Some are only for other systems.
+        if ["android", "linux"].contains(&text(&option["system"], "android")) {
+            let (level, name, value) = one(option)?;
+            more.push((text(&option["network"], "").to_owned(), level, name, value));
         }
     }
     Ok(Options {
@@ -682,6 +745,7 @@ pub fn options(value: &Value, place: &str) -> Result<Options> {
         idle: amount("tcpKeepAliveIdle"),
         interval: amount("tcpKeepAliveInterval"),
         patience: amount("tcpUserTimeout"),
+        from: None,
         more,
     })
 }
@@ -693,9 +757,10 @@ pub fn servers(config: &Value) -> Result<Vec<Server>> {
 }
 
 fn server(outbound: &Value) -> Result<Server> {
-    only(outbound, "outbound", &["tag", "protocol", "settings", "streamSettings"])?;
+    only(outbound, "outbound", &["tag", "protocol", "settings", "streamSettings", "sendThrough", "targetStrategy"])?;
     let (settings, stream) = (&outbound["settings"], &outbound["streamSettings"]);
-    only(settings, "settings", &["address", "port", "id", "encryption", "flow", "level", "email"])?;
+    let known = ["address", "port", "id", "encryption", "flow", "level", "email", "multiplex", "testpre", "testseed"];
+    only(settings, "settings", &known)?;
     let crypt = match text(&settings["encryption"], "none") {
         "none" => None,
         text => Some(Rc::new(crypt::Config::read(text).context("settings.encryption")?)),
@@ -781,10 +846,19 @@ fn server(outbound: &Value) -> Result<Server> {
         ("xtls-rprx-vision" | "xtls-rprx-vision-udp443", transport)
             if crypt.is_some() || is_secure && matches!(transport, Transport::Raw) =>
         {
-            Some(Vision { takes_quic: flow.ends_with("-udp443") })
+            let seed: Vec<_> = list(&settings["testseed"])
+                .map(|one| number(one, 0).map(|one| one as usize))
+                .collect::<Result<_>>()
+                .context("settings.testseed")?;
+            let seed = seed.first_chunk().copied().unwrap_or(Vision::SEED);
+            ensure!(seed[1] > 0 && seed[3] > 0, "settings.testseed: the second and the last number cannot be 0");
+            Some(Vision { takes_quic: flow.ends_with("-udp443"), seed })
         }
         _ => bail!("settings.flow {flow} over {network} needs Xray"),
     };
+    let mux = mux::Plan::read(&settings["multiplex"]).context("settings")?;
+    let is_too_much = vision.is_some() && mux.as_ref().is_some_and(mux::Plan::takes_streams);
+    ensure!(!is_too_much, "settings.multiplex.maxInnerConns: with Vision only datagrams can go together");
     let tls = is_secure.then(|| if is_real { reality(own, name) } else { tls(own, name, &transport) }).transpose()?;
 
     // It may be different, which shows when the first connection is there.
@@ -805,10 +879,11 @@ fn server(outbound: &Value) -> Result<Server> {
     let masks = if is_quic { Rc::default() } else { Mask::read(&stream["finalmask"]["tcp"])? };
     ensure!(!is_quic || list(&stream["finalmask"]["udp"]).next().is_none(), "finalmask.udp needs Xray");
     ensure!(!is_quic || via == Via::Net, "sockopt.dialerProxy with HTTP/3 needs Xray");
-    ensure!(
-        !is_quic || list(&sockets["customSockopt"]).next().is_none(),
-        "sockopt.customSockopt over HTTP/3 needs Xray"
-    );
+    let mut options = options(sockets, "sockopt")?;
+    options.from = match text(&outbound["sendThrough"], "") {
+        "" => None,
+        text => Some(own_addresses(text).with_context(|| format!("sendThrough {text}"))?),
+    };
     Ok(Server {
         tag: outbound["tag"].as_str().unwrap_or_default().to_owned(),
         host,
@@ -816,13 +891,16 @@ fn server(outbound: &Value) -> Result<Server> {
         id: user(settings["id"].as_str().context("there is no id")?).context("settings.id")?,
         vision,
         crypt,
+        mux,
+        finds: Finds::read(text(&outbound["targetStrategy"], "")).context("targetStrategy")?,
+        ready: number(&settings["testpre"], 0)?.min(32) as usize,
         transport,
         masks,
         down,
         old_web: Cell::new(old_web),
         tls: tls.map(Rc::new),
         seek: if security == "tls" { Seek::read(own, name)? } else { None },
-        options: options(sockets, "sockopt")?,
+        options,
         is_far: via != Via::Net && families == "asis",
         via,
         v4: !families.ends_with("ipv6"),
@@ -834,6 +912,30 @@ fn server(outbound: &Value) -> Result<Server> {
         small: Cell::default(),
         last: Cell::default(),
     })
+}
+
+/// Reads an address of this phone, or a range of them.
+fn own_addresses(text: &str) -> Result<(IpAddr, u8)> {
+    let (address, bits) = text.split_once('/').unwrap_or((text, "0"));
+    // Those of the app that asks would be `origin` and `srcip`, but a phone has only its own ones.
+    let (ip, bits): (IpAddr, u8) = (address.parse().context("this is no address")?, bits.parse()?);
+    ensure!(bits <= if ip.is_ipv6() { 128 } else { 32 }, "there are not so many bits");
+    Ok((ip, bits))
+}
+
+/// An address with the same first `bits` as `ip`. The others come from `dice`.
+fn any_of(ip: IpAddr, bits: u8, dice: u128) -> IpAddr {
+    let mask = |all: u32| u128::MAX.checked_shl(all - u32::from(bits)).unwrap_or(0);
+    match ip {
+        IpAddr::V4(ip) => {
+            let mask = mask(32) as u32;
+            Ipv4Addr::from_bits(ip.to_bits() & mask | dice as u32 & !mask).into()
+        }
+        IpAddr::V6(ip) => {
+            let mask = mask(128);
+            Ipv6Addr::from_bits(ip.to_bits() & mask | dice & !mask).into()
+        }
+    }
 }
 
 /// The server from which answers come if it is another one.
@@ -1480,7 +1582,6 @@ mod tests {
             json!({ "network": "ws", "security": "reality" }),
             json!({ "network": "raw", "rawSettings": { "header": { "type": "srtp" } } }),
             json!({ "network": "raw", "finalmask": { "tcp": [{ "type": "xmc" }] } }),
-            json!({ "network": "raw", "sockopt": { "customSockopt": [{ "opt": "1", "network": "tcp4" }] } }),
             tls(json!({ "echConfigList": "quic://1.1.1.1" })),
         ] {
             let error = server(&with(stream.clone())).err().map(|error| format!("{error:#}")).unwrap_or_default();
@@ -1489,6 +1590,61 @@ mod tests {
         // What is switched off does not matter.
         let stream = json!({ "network": "raw", "sockopt": { "dialerProxy": "", "acceptProxyProtocol": false } });
         assert!(server(&with(stream)).is_ok());
+    }
+
+    #[test]
+    fn a_server_can_have_wishes_of_its_own() {
+        let made = |part: &str, value: Value| {
+            let mut outbound = with(json!({ "network": "raw", "security": "tls" }));
+            let place = part.split('.').fold(&mut outbound, |place, name| &mut place[name]);
+            *place = value;
+            server(&outbound)
+        };
+        let finds = |text: &str| made("targetStrategy", json!(text)).unwrap().finds.map(|it| (it.kinds, it.must));
+        assert_eq!((finds(""), finds("AsIs")), (None, None));
+        assert_eq!(finds("UseIP"), Some((vec![dns::A, dns::AAAA], false)));
+        assert_eq!(finds("ForceIPv6v4"), Some((vec![dns::AAAA, dns::A], true)));
+        assert_eq!(finds("useipv6"), Some((vec![dns::AAAA], false)));
+        assert!(made("targetStrategy", json!("UseIPv5")).is_err());
+
+        let from = |text: &str| made("sendThrough", json!(text)).map(|server| server.options.from);
+        assert_eq!(from("").unwrap(), None);
+        assert_eq!(from("10.1.2.3").unwrap(), Some(("10.1.2.3".parse().unwrap(), 0)));
+        assert_eq!(from("2001:db8::/64").unwrap(), Some(("2001:db8::".parse().unwrap(), 64)));
+        assert!(from("10.1.2.3/33").is_err() && from("a.test").is_err());
+
+        assert_eq!(made("settings.testpre", json!(3)).unwrap().ready, 3);
+        assert!(made("settings.multiplex", json!({ "maxInnerConns": 8 })).unwrap().mux.is_some());
+        assert!(made("settings.multiplex", json!({ "xudpProxyUDP443": "skip" })).unwrap().mux.is_none());
+    }
+
+    #[test]
+    fn vision_fills_up_as_somebody_wants() {
+        let made = |settings: Value| {
+            let mut outbound = with(json!({ "network": "raw", "security": "tls" }));
+            outbound["settings"]["flow"] = json!("xtls-rprx-vision");
+            for (name, value) in settings.as_object().unwrap() {
+                outbound["settings"][name] = value.clone();
+            }
+            server(&outbound).map(|server| (server.vision.unwrap().seed, server.mux.is_some()))
+        };
+        assert_eq!(made(json!({})).unwrap(), (Vision::SEED, false));
+        // Without all four they do not count.
+        assert_eq!(made(json!({ "testseed": [1, 2, 3] })).unwrap().0, Vision::SEED);
+        assert_eq!(made(json!({ "testseed": [1, 2, 3, 4] })).unwrap().0, [1, 2, 3, 4]);
+        assert!(made(json!({ "testseed": [1, 0, 3, 4] })).is_err());
+        // Its server takes only datagrams that go together.
+        assert!(made(json!({ "multiplex": { "xudpMaxInnerConns": 8 } })).unwrap().1);
+        assert!(made(json!({ "multiplex": { "maxInnerConns": 8 } })).is_err());
+    }
+
+    #[test]
+    fn an_address_can_come_from_a_range() {
+        let any = |text: &str, bits, dice| any_of(text.parse().unwrap(), bits, dice).to_string();
+        assert_eq!(any("10.1.2.3", 24, 0xffff_ff09), "10.1.2.9");
+        assert_eq!(any("10.1.2.3", 32, 9), "10.1.2.3");
+        assert_eq!(any("2001:db8::1", 64, u128::MAX), "2001:db8::ffff:ffff:ffff:ffff");
+        assert_eq!(any("2001:db8::1", 128, 9), "2001:db8::1");
     }
 
     #[test]
@@ -1574,7 +1730,9 @@ mod tests {
             { "opt": "5", "network": "udp" },
         ]);
         let options = options(&json!({ "customSockopt": custom }), "sockopt").unwrap();
-        assert_eq!(options.more, [(6, 1, 2i32.to_ne_bytes().to_vec()), (1, 3, b"abc".to_vec())]);
+        let of = |network: &str, level, name, value: &[u8]| (network.to_owned(), level, name, value.to_vec());
+        let wanted = [of("", 6, 1, &2i32.to_ne_bytes()), of("tcp", 1, 3, b"abc"), of("udp", 6, 5, b"")];
+        assert_eq!(options.more, wanted);
         assert!(super::options(&json!({ "customSockopt": [{ "level": "1" }] }), "sockopt").is_err());
     }
 }

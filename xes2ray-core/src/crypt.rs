@@ -695,7 +695,8 @@ mod tests {
         // Also with Vision, whatever it does with something that looks like TLS or not.
         for start in [&b"GET /"[..], &[DATA, 3, 3, 0x40, 0], &[22, 3, 1, 2, 0, 1]] {
             for room in [2000, 8000, 17_000, 17_300, 250_000] {
-                let mut crypt = Crypt { vision: Some(Box::new(Vision::new([7; 16]))), ..ready() };
+                let mut crypt =
+                    Crypt { vision: Some(Box::new(Vision::new([7; 16], crate::config::Vision::SEED))), ..ready() };
                 let mut data = vec![0; crypt.fit(room, 30)];
                 let count = data.len().min(start.len());
                 data[..count].copy_from_slice(&start[..count]);
