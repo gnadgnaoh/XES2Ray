@@ -1,5 +1,17 @@
 # Thay đổi
 
+## 0.4.0
+
+- **Mọi thứ chạy bằng XES2Ray Core.** App không còn tự chuyển sang Xray. Xray chỉ còn là đường lùi trong Cài đặt → Lõi, và sẽ được bỏ khi lõi mới đã ổn định trên máy thật.
+- Lõi dùng được thêm: mKCP, Hysteria (kể cả Brutal), mã hóa VLESS, ECH, TLS 1.2, chứng chỉ gốc riêng, REALITY với ML-DSA-65, lời chào giống mọi trình duyệt, mux, máy chủ nối qua máy chủ khác, XHTTP không có TLS và đường tải xuống riêng, header HTTP của TCP, các lớp ngụy trang cho TCP và UDP kể cả nhảy cổng, máy chủ ghi trong bản ghi DNS SRV hoặc TXT, DNS qua HTTPS.
+- Trình sửa máy chủ bỏ những thứ rất hiếm mà lõi không làm: XDRIVE, ngụy trang Minecraft, đường hầm DNS và ICMP, TURN, `realm`, script Lua. Máy chủ dùng chúng sẽ được báo rõ.
+- Sửa lỗi kết nối bị treo khi có rất nhiều kết nối cùng lúc qua HTTP/1.1.
+- Sửa `?ed=` của HTTPUpgrade.
+- HTTP/3 nhận ra ngay khi máy chủ đã tắt hoặc khởi động lại.
+- Máy chủ DNS ngoài proxy ghi bằng tên (ví dụ `https://dns.google/dns-query`) giờ chạy đúng.
+- Chế độ VPN tự chạy tiếp sau khi cập nhật app hoặc sau khi app bị đóng đột ngột.
+- Trang chính nói đúng khi nhà cung cấp DNS riêng tư không trả lời.
+
 ## 0.3.0
 
 - **XES2Ray Core:** lõi mới, viết riêng cho điện thoại bằng Rust, giờ là lõi mặc định của cả sáu chế độ và của mục Thử máy chủ. Nó ít tốn RAM và CPU hơn, và ít đánh thức máy hơn. Xray vẫn chọn được trong Cài đặt → Lõi.

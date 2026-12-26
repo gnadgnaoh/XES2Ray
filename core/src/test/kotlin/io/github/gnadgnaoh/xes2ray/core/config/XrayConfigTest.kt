@@ -118,6 +118,27 @@ class XrayConfigTest {
     }
 
     @Test
+    fun `somebody knows where a dns server with a name is`() {
+        val server = links.getValue("ws")
+        fun whoKnows(servers: List<JsonObject>, name: String) =
+            servers.filter { "\"full:$name\"" in it["domains"].toString() }.map { it.text("address") }
+        for (place in listOf("https://dns.google/dns-query", "tcp://dns.google:53", "h2c://dns.google:80/a")) {
+            val config = config(Settings(dns = Dns(direct = place)))
+            val whole = config.of(server)
+            assertEquals(place, listOf("localhost"), whoKnows(whole.list("dns.servers"), "dns.google"))
+            assertNull(place, complaint(whole))
+            val checks = config.forChecks(listOf(server), "@door", listOf("192.0.2.53"))
+            assertEquals(listOf("192.0.2.53", "192.0.2.53"), whoKnows(checks.list("dns.servers"), "dns.google"))
+            assertEquals(place, checks.list("dns.servers").last().text("address"))
+        }
+        for (place in listOf("https://[2001:db8::1]:444/a", "tcp://1.1.1.1:53", "9.9.9.9", "")) {
+            val config = config(Settings(dns = Dns(direct = place)))
+            assertTrue(config.of(server).list("dns.servers")[1].getValue("domains").jsonArray.none { "full:" in it.toString() })
+            assertTrue(config.forChecks(listOf(server), "@door", listOf("192.0.2.53")).list("dns.servers").none { "domains" in it })
+        }
+    }
+
+    @Test
     fun `blocked udp stays blocked`() {
         val rules = listOf(Rule(Route.Block, domains = listOf("domain:example.com")), Rule(Route.Block, ports = "81", network = "udp"))
         val routes = config(Settings(rules = rules, pushDirect = false)).of(links.getValue("ws")).list("routing.rules").takeLast(4)

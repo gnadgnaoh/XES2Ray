@@ -179,4 +179,12 @@ mod tests {
         assert_eq!((read(b"\x80"), read(b"\x10"), read(b"\x40\x01x"), read(b"\x00\x01x")), (None, None, None, None));
         assert_eq!((status(b"\x02\x00\xd9").ok(), read(b"\xff\x24"), read(b"\x5f")), (None, None, None));
     }
+
+    #[test]
+    fn nonsense_is_no_problem() {
+        let long = b"\0\0\x2d\xb8\x84\x8d\x36\xa3\x82\x64\x01\x24speed\x0299\xd9\x56\x03abc";
+        crate::nonsense::feed(20_000, &[long, b"\0\0\xd9\x27\x01speed-up\x0212\x25speed\x0299"], |data| {
+            let _ = (status(data), find(data, "speed-up"));
+        });
+    }
 }

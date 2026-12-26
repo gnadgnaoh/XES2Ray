@@ -336,6 +336,7 @@ fn expand<const SIZE: usize>(secret: &Prk, label: &str) -> Option<[u8; SIZE]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nonsense::feed;
 
     fn named(name: &str) -> Found {
         Found::Name(name.into())
@@ -381,16 +382,8 @@ mod tests {
         digits.chunks(2).map(|pair| pair[0] << 4 | pair[1]).collect()
     }
 
-    /// The packet of a client in RFC 9001, A.2.
-    #[test]
-    fn quic_says_the_name() {
-        let mut plain = hex(
-            "060040f1010000ed0303ebf8fa56f12939b9584a3896472ec40bb863cfd3e86804fe3a47f06a2b69484c00000413011302010000c000000010000e00000b6578
-             616d706c652e636f6dff01000100000a00080006001d0017001800100007000504616c706e000500050100000000003300260024001d00209370b2c9caa47fbabaf4559fedba753de171fa71f5
-             0f1ce15d43e994ec74d748002b0003020304000d0010000e0403050306030203080408050806002d00020101001c00024001003900320408ffffffffffffffff05048000ffff07048000ffff0801
-             10010480007530090110 0f088394c8f03e51570806048000ffff",
-        );
-        plain.resize(1162, 0);
+    /// What a client says first, packed as in RFC 9001, A.2.
+    fn packed(mut plain: Vec<u8>) -> Vec<u8> {
         let head = hex("c300000001088394c8f03e5157080000449e00000002");
         let secret =
             Salt::new(HKDF_SHA256, &hex("38762cf7f55934b34d179ae6a4c80cadccbb7f0a")).extract(&hex("8394c8f03e515708"));
@@ -401,10 +394,24 @@ mod tests {
         let key = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &expand::<16>(&client, "quic key").unwrap()).unwrap());
         key.seal_in_place_append_tag(Nonce::assume_unique_for_key(iv), Aad::from(&head), &mut plain).unwrap();
         let mut packet = [head, plain].concat();
-        assert_eq!(packet[22..38], hex("d1b1c98dd7689fb8ec11d242b123dc9b"));
         let mask = hex("437b9aec36");
         packet[0] ^= mask[0] & 15;
         packet[18..22].iter_mut().zip(&mask[1..]).for_each(|(byte, mask)| *byte ^= mask);
+        packet
+    }
+
+    /// The packet of a client in RFC 9001, A.2.
+    #[test]
+    fn quic_says_the_name() {
+        let mut plain = hex(
+            "060040f1010000ed0303ebf8fa56f12939b9584a3896472ec40bb863cfd3e86804fe3a47f06a2b69484c00000413011302010000c000000010000e00000b6578
+             616d706c652e636f6dff01000100000a00080006001d0017001800100007000504616c706e000500050100000000003300260024001d00209370b2c9caa47fbabaf4559fedba753de171fa71f5
+             0f1ce15d43e994ec74d748002b0003020304000d0010000e0403050306030203080408050806002d00020101001c00024001003900320408ffffffffffffffff05048000ffff07048000ffff0801
+             10010480007530090110 0f088394c8f03e51570806048000ffff",
+        );
+        plain.resize(1162, 0);
+        let packet = packed(plain);
+        assert_eq!(packet[22..38], hex("d1b1c98dd7689fb8ec11d242b123dc9b"));
         assert_eq!(Quic::default().add(&packet), named("example.com"));
         assert_eq!(Quic::default().add(&packet[..500]), Found::Nothing);
         assert_eq!(Quic::default().add(b"something else"), Found::Nothing);
@@ -459,5 +466,25 @@ mod tests {
         assert_eq!(refuse(&hex("e300000001088394c8f03e5157080000"), [7; 8]), None);
         assert_eq!(refuse(b"hello", [7; 8]), None);
         assert_eq!(refuse(b"", [7; 8]), None);
+    }
+
+    #[test]
+    fn nonsense_is_no_problem() {
+        let hello = hello_for("www.example.com");
+        let record = [&[22, 3, 1, 0, hello.len() as u8], &hello[..]].concat();
+        let start = hex("c300000001088394c8f03e515708 03a1b2c3 00449e00000002");
+        feed(20_000, &[&record, b"POST /x HTTP/1.1\r\nA: b\r\nHost: a.test:80\r\n\r\n", &start], |data| {
+            stream(data);
+            is_quic(data);
+            refuse(data, [7; 8]);
+            Quic::default().add(data);
+        });
+        // The same words, but in the right cover.
+        let frames = [&[1, 0, 6, 0, 0x40, hello.len() as u8][..], &hello, &[2, 1, 2, 0, 1, 6, 5, 3, 1, 2, 3]].concat();
+        feed(1000, &[&frames], |data| {
+            let mut plain = data.to_vec();
+            plain.resize(1162, 0);
+            Quic::default().add(&packed(plain));
+        });
     }
 }

@@ -149,10 +149,16 @@ def tap_again(name):
     shell("input tap %d %d" % places[name])
 
 
+def turn_to(page, *entries):
+    """Opens one of the pages that have a button at the bottom, on which there is one of the `entries`. A phone
+    that is busy does not notice every touch."""
+    if page not in places:
+        tap(page)
+    until(lambda: tap_again(page) or until(lambda: any(named(nodes(), entry) for entry in entries), 5))
+
+
 def choose(setting, value):
-    # A phone that is busy does not notice every touch.
-    is_open = lambda: any(named(nodes(), entry) for entry in ("Mode", "QUIC in apps", "About"))
-    until(lambda: tap_again("Settings") or until(is_open, 5))
+    turn_to("Settings", "Mode", "QUIC in apps", "About")
     tap(setting)
     tap(value)
     if value == "VPN":
@@ -898,7 +904,7 @@ def profile(link):
             back()
 
     def settings():
-        tap("Settings")
+        turn_to("Settings", "Mode", "QUIC in apps", "About")
         look("Apps")
         look("Rules", "Add a rule")
         look("About", "All licences")
@@ -909,7 +915,7 @@ def profile(link):
             back()
 
     def servers():
-        tap("Servers")
+        turn_to("Servers", "Test all")
         tap("Test all")
         tap("Options for Test server")
         look("Edit")

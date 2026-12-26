@@ -500,4 +500,23 @@ mod tests {
         assert_eq!(vision.tail(b"hello, world", None), Tail::Hold(0));
         assert_eq!(vision.next, None);
     }
+
+    #[test]
+    fn nonsense_is_no_problem() {
+        let (mut other, hello) = (server(true), server_hello(0x1301, true));
+        let mut all = write(&mut other, &hello).0;
+        all.extend(write(&mut other, &record(23, 40)).0);
+        crate::nonsense::feed(20_000, &[&all, &hello], |data| {
+            for size in [1, 30, 1000] {
+                let mut vision = Vision::new(ID, SEED);
+                for piece in data.chunks(size) {
+                    let mut out = Vec::new();
+                    if unsafe { vision.read(&[part(piece)], &mut out) }.is_err() {
+                        break;
+                    }
+                }
+                write(&mut Vision::new(ID, SEED), data);
+            }
+        });
+    }
 }

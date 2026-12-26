@@ -691,6 +691,7 @@ impl Veils {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nonsense::feed;
     use serde_json::json;
 
     fn veils(plan: &Value) -> Veils {
@@ -866,5 +867,67 @@ mod tests {
         // Later it is said again, but nobody has to wait for that.
         veils.hide(b"more".to_vec(), now + GREETED);
         assert_eq!(all(&mut veils).len(), 2);
+    }
+
+    #[test]
+    fn nonsense_is_no_problem() {
+        let greeting =
+            json!({"mode": "standalone", "client": [{"packet": [1, 2]}], "server": [{"rand": 3, "capture": "id"}]});
+        let plans = [
+            mask("mkcp-legacy", json!({})),
+            mask("mkcp-legacy", json!({"value": "a password"})),
+            mask("mkcp-legacy", json!({"header": "dns", "value": "example.com"})),
+            mask("salamander", json!({"password": "a password"})),
+            mask("salamander", json!({"password": "a password", "packetSize": "100-200"})),
+            mask("sudoku", json!({"password": "a password"})),
+            mask("header-custom", greeting),
+        ];
+        let now = Instant::now();
+        for plan in plans {
+            let (mut one, mut other) = (veils(&plan), veils(&plan));
+            one.hide(vec![0xc3; 300], now);
+            let made = all(&mut one);
+            let made: Vec<_> = made.iter().map(|made| &made[..]).collect();
+            if !made.is_empty() {
+                feed(3000, &made, |data| drop(other.show(BytesMut::from(data), now)));
+            }
+        }
+    }
+
+    #[test]
+    fn wrong_settings_are_refused_politely() {
+        let head = json!({"client": [{"rand": 2, "randRange": "1-9", "capture": "id"}, {"packet": [1, 0]}, {"type": "hex", "packet": "00ff"}],
+            "server": [{"reuse": "id"}, {"transform": {"op": "be16", "args": [{"metadata": "local_port"}]}}]});
+        let noise = json!({"reset": "1-9", "noise": [{"rand": "5-9", "randRange": "1-2", "delay": 7},
+            {"type": "exp", "packet": "<b 0x01 02> <c><rd 3-3><rc 2><t><n>"}]});
+        let hop = json!({"mode": "perConnRemote,intervalLocal", "remoteIPs": ["10.1.0.0/16", "::1"], "remotePorts": "5,7-8", "interval": "5-9"});
+        let sudoku = json!({"password": "a", "ascii": "prefer_entropy", "customTables": ["xpxvvpvv"], "paddingMin": 1, "paddingMax": 5});
+        let kinds = [
+            ("header-custom", head),
+            ("noise", noise),
+            ("udphop", hop),
+            ("sudoku", sudoku),
+            ("salamander", json!({"password": "a password", "packetSize": "512-1200"})),
+            ("mkcp-legacy", json!({"header": "dns", "value": "a.b"})),
+        ];
+        let kinds: Vec<_> = kinds.into_iter().map(|(kind, settings)| mask(kind, settings)).collect();
+        for kind in &kinds {
+            Plan::read(kind).unwrap();
+        }
+        let place = "127.0.0.1:1".parse().unwrap();
+        let try_it = |kind: &Value| {
+            if let Ok(Some(plan)) = Plan::read(kind) {
+                plan.growth();
+                let mut veils = Veils::new(&plan, place, place, 7);
+                veils.hide(vec![0xc3; 1200], Instant::now());
+                for data in all(&mut veils) {
+                    veils.show(BytesMut::from(&data[..]), Instant::now());
+                }
+            }
+        };
+        // Tables for a sudoku take a while.
+        let (slow, fast): (Vec<_>, Vec<_>) = kinds.into_iter().partition(|kind| kind[0]["type"] == "sudoku");
+        crate::nonsense::feed_settings(40, &slow, try_it);
+        crate::nonsense::feed_settings(4000, &fast, try_it);
     }
 }

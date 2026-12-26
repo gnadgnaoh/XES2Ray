@@ -41,7 +41,8 @@ impl Dice {
     }
 
     pub fn between(&mut self, (from, to): (u64, u64)) -> u64 {
-        from + self.roll() % (to.max(from) - from + 1)
+        // Nobody can choose from everything there is, but somebody may write that down.
+        from + self.roll() % (to.max(from) - from).saturating_add(1)
     }
 
     pub fn fill(&mut self, data: &mut [u8]) {

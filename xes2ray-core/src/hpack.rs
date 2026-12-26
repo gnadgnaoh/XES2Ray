@@ -327,6 +327,7 @@ fn huffman_decode(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nonsense::feed;
 
     fn hex(text: &str) -> Vec<u8> {
         let digits: Vec<u8> = text.bytes().filter(u8::is_ascii_hexdigit).collect();
@@ -391,5 +392,18 @@ mod tests {
         // The same again from the table, and with another value.
         assert_eq!(decoder.read(&[0x88, 0xbe]).unwrap(), outcome);
         assert_eq!(decoder.read(&[0x0f, 47, 1, b'0']).unwrap(), Outcome { status: 0, code: Some(0) });
+    }
+
+    #[test]
+    fn nonsense_is_no_problem() {
+        let first =
+            hex("4882 6402 5885 aec3 771a 4b61 96d0 7abe 9410 54d4 44a8 2005 9504 0b81 66e0 82a6 2d1b ff6e 919d 29ad");
+        let second = hex("3fe1 1f88 400b 6772 7063 2d73 7461 7475 7302 3132 0f2f 0130 be");
+        let mut decoder = Decoder::default();
+        feed(20_000, &[&first, &second], |data| {
+            if decoder.read(data).is_err() {
+                decoder = Decoder::default();
+            }
+        });
     }
 }

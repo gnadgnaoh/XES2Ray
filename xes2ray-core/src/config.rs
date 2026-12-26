@@ -915,7 +915,8 @@ fn server(outbound: &Value) -> Result<Server> {
     only(eyes, "sockopt.happyEyeballs", &["prioritizeIPv6", "interleave", "tryDelayMs", "maxConcurrentTry"])?;
     let is_quic = transport.http().is_some_and(|http| http.carrier.is_some());
     let is_tcp = !is_quic && kcp.is_none();
-    let masks = Some(Mask::read(&stream["finalmask"]["tcp"])?).filter(|_| is_tcp).unwrap_or_default();
+    let masks = Mask::read(&stream["finalmask"]["tcp"])?;
+    let masks = if is_tcp { masks } else { Rc::default() };
     let mut options = options(sockets, "sockopt")?;
     options.from = match text(&outbound["sendThrough"], "") {
         "" => None,
@@ -1887,5 +1888,53 @@ mod tests {
         let wanted = [of("", 6, 1, &2i32.to_ne_bytes()), of("tcp", 1, 3, b"abc"), of("udp", 6, 5, b"")];
         assert_eq!(options.more, wanted);
         assert!(super::options(&json!({ "customSockopt": [{ "level": "1" }] }), "sockopt").is_err());
+    }
+
+    #[test]
+    fn wrong_settings_are_refused_politely() {
+        let tls = json!({"serverName": "a.test", "alpn": ["h2"], "fingerprint": "chrome", "pinnedPeerCertSha256": "ab".repeat(32),
+            "verifyPeerCertByName": "b.test", "minVersion": "1.2", "echConfigList": "udp://1.1.1.1"});
+        let real =
+            json!({"serverName": "a.test", "password": "A".repeat(43), "shortId": "0123", "fingerprint": "firefox"});
+        let xhttp = json!({"path": "/a?b=c", "host": "a.test", "mode": "packet-up", "headers": {"A": "b"}, "xPaddingBytes": "10-20",
+            "scMaxEachPostBytes": "1000-2000", "scMinPostsIntervalMs": 30, "xmux": {"maxConnections": "1-3", "cMaxReuseTimes": 9, "hMaxRequestTimes": "600-900", "hKeepAlivePeriod": -1},
+            "xPaddingObfsMode": true, "xPaddingPlacement": "cookie", "xPaddingMethod": "tokenish", "sessionIDPlacement": "query", "sessionIDTable": "HEX", "sessionIDLength": "20-30",
+            "seqPlacement": "header", "uplinkDataPlacement": "cookie", "uplinkChunkSize": "100-200", "uplinkHTTPMethod": "GET",
+            "downloadSettings": {"address": "b.test", "port": 443, "network": "xhttp", "security": "tls", "tlsSettings": {"alpn": ["h3"]}, "xhttpSettings": {"path": "/a"}}});
+        let quic = json!({"congestion": "force-brutal", "brutalUp": "10 mbps", "maxIdleTimeout": 30, "initStreamReceiveWindow": 1_000_000});
+        let sockets = json!({"mark": 1, "tcpFastOpen": 5, "tcpCongestion": "bbr", "tcpKeepAliveIdle": 240, "domainStrategy": "ForceIP", "addressPortStrategy": "SrvPortOnly",
+            "happyEyeballs": {"tryDelayMs": 250, "interleave": 1}, "customSockopt": [{"type": "str", "level": "6", "opt": "13", "value": "bbr"}], "tcpMaxSeg": 1300});
+        let mask =
+            json!([{"type": "fragment", "settings": {"packets": "tlshello", "length": "10-20", "delay": "1-2"}}]);
+        let settings = json!({ "address": "example.com", "port": 443, "id": "a", "encryption": "none", "flow": "xtls-rprx-vision", "testseed": [1, 2, 3, 4], "testpre": 2 });
+        let login = json!({ "version": 2, "auth": "secret" });
+        let mut all: Vec<_> = [
+            json!({"network": "xhttp", "security": "tls", "tlsSettings": tls, "xhttpSettings": xhttp, "sockopt": sockets, "finalmask": {"tcp": mask}}),
+            json!({"network": "raw", "security": "reality", "realitySettings": real, "rawSettings": {"header": {"type": "http", "request": {"path": ["/"], "headers": {"Host": ["a", "b"]}}}}}),
+            json!({"network": "ws", "wsSettings": {"path": "/a?ed=2048", "host": "a", "headers": {"A": "b"}, "heartbeatPeriod": 5}}),
+            json!({"network": "httpupgrade", "httpupgradeSettings": {"path": "/é", "headers": {"A": "b"}}}),
+            json!({"network": "grpc", "grpcSettings": {"serviceName": "/a/b|c", "authority": "a", "multiMode": true, "initial_windows_size": 9}}),
+            json!({"network": "kcp", "kcpSettings": {"mtu": 1000, "tti": 20, "uplinkCapacity": 5, "maxSendingWindow": 100_000}}),
+            json!({"network": "hysteria", "security": "tls", "tlsSettings": {"alpn": ["h3"]}, "hysteriaSettings": login, "finalmask": {"quicParams": quic}}),
+        ]
+        .into_iter()
+        .map(with)
+        .collect();
+        assert!(
+            all.iter().all(|one| server(one).is_ok()),
+            "{:?}",
+            all.iter().filter_map(|one| server(one).err()).collect::<Vec<_>>()
+        );
+        all[1]["settings"] = settings;
+        all[2]["settings"]["multiplex"] =
+            json!({ "maxInnerConns": 8, "maxReuseTimes": "1-9", "xudpProxyUDP443": "skip" });
+        crate::nonsense::feed_settings(5000, &all, |one| drop(server(one)));
+        // And everything around that, as the app writes it.
+        let plans: Value = serde_json::from_str(include_str!("../../daemon/tests/plans/tproxy.json")).unwrap();
+        let whole = plans["a"]["config"].clone();
+        if let Err(error) = read(whole.to_string().as_bytes()) {
+            panic!("{error:#}");
+        }
+        crate::nonsense::feed_settings(2000, &[whole], |whole| drop(read(whole.to_string().as_bytes())));
     }
 }

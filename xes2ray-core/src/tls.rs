@@ -528,4 +528,26 @@ mod tests {
         assert!(server.kept.is_empty());
         assert!(server.handshake(&[8, 0, 0, 0], &mut Vec::new()).is_err());
     }
+
+    #[test]
+    fn nonsense_is_no_problem() {
+        let ticket = [&[4, 0, 0, 23, 0, 0, 1, 0, 1, 2, 3, 4, 2, 0, 1][..], &[0, 4, 9, 9, 9, 9, 0, 2, 0, 1]].concat();
+        crate::nonsense::feed(5000, &[&ticket, &[24, 0, 0, 1, 1, 24, 0, 0, 1, 0]], |data| {
+            for size in [1, 7, 100] {
+                let (mut client, _) = pair();
+                let _ = data.chunks(size).try_for_each(|part| client.handshake(part, &mut Vec::new()));
+            }
+            let (mut client, mut server) = pair();
+            let mut record = data.to_vec();
+            alert(data);
+            if data.len() >= HEAD && size(data).is_ok_and(|size| size == data.len()) {
+                let _ = client.open(&mut record);
+            }
+            // Also if somebody packs it as it should be.
+            let mut out = Vec::new();
+            server.put(HANDSHAKE, data, &mut out);
+            let (kind, length) = client.open(&mut out).unwrap();
+            assert_eq!((kind, &out[HEAD..HEAD + length]), (HANDSHAKE, data));
+        });
+    }
 }

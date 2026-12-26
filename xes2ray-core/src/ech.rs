@@ -239,4 +239,9 @@ pub mod tests {
             assert_eq!(size(&hello), before - 32);
         }
     }
+
+    #[test]
+    fn nonsense_is_no_problem() {
+        crate::nonsense::feed(20_000, &[&published([5; 32], "company.example")], |data| drop(Key::find(data)));
+    }
 }

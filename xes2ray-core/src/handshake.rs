@@ -976,11 +976,12 @@ impl Exchange {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::browsers::SCHEMES;
     use crate::hello::SERVER_NAME;
     use crate::hello::public;
+    use crate::nonsense::feed;
 
     fn hex(text: &str) -> Vec<u8> {
         let digits: Vec<u8> =
@@ -992,12 +993,12 @@ mod tests {
         Look::find("", false).unwrap()
     }
 
-    fn config(trust: Trust, protocols: &[&str]) -> Rc<Config> {
+    pub fn config(trust: Trust, protocols: &[&str]) -> Rc<Config> {
         let protocols = protocols.iter().map(|name| (*name).to_owned()).collect();
         Rc::new(Config::new("www.example.com", trust, protocols, chrome()))
     }
 
-    fn names() -> Trust {
+    pub fn names() -> Trust {
         Trust::Names { names: vec!["www.example.com".into()], pins: Vec::new(), own: Vec::new(), only_own: false }
     }
 
@@ -1112,5 +1113,88 @@ mod tests {
         let key = suite.proof(&suite.derive(&early, "res binder", suite.hash(&[]).as_ref()));
         let made = hmac::sign(&key, &hex("63224b2e4573f2d3454ca84b9d009a04f6be9e05711a8396473aefa01e924a14"));
         assert_eq!(made.as_ref(), hex("3add4fb2d8fdf822a0ca3cf7678ef5e88dae990141c5924d57bb6fa31b9e5f9d"));
+    }
+
+    /// For www.example.com, signed by itself.
+    pub fn certificate() -> CertificateDer<'static> {
+        CertificateDer::from(hex(
+            "308201883082012ea0030201020214109ec11e1995d794e31230bff0a4d75adf816a67300a06082a8648ce3d040302300c31
+             0a300806035504030c01613020170d3236313232363139323735315a180f32313236313230323139323735315a300c310a30
+             0806035504030c01613059301306072a8648ce3d020106082a8648ce3d030107034200042cdb8fb7b8d10d50fb5843611d12
+             2ee5c592eed9064a3df8f284d000341ab597c9dec085c2a79c69ecdf6ad1ec506650e0c6b05ecbf93014a41a30335afee229
+             a36c306a301d0603551d0e04160414813461d99fbdaaf92889110871cf4083c03f1165301f0603551d230418301680148134
+             61d99fbdaaf92889110871cf4083c03f1165301a0603551d1104133011820f7777772e6578616d706c652e636f6d300c0603
+             551d130101ff04023000300a06082a8648ce3d04030203480030450220051d6ab4776a4ed1695d9fc4cbffc4c071b61f4ca7
+             9da4abc6038eb6bf4e120d022100d4afb63b2a4d5bf0ff0a8e995e995e3ad25115a068acc1ced066633b71f2f56e",
+        ))
+    }
+
+    #[test]
+    fn nonsense_is_no_problem() {
+        let certificate = certificate();
+        let pins = vec![digest::digest(&digest::SHA256, &certificate).as_ref().try_into().unwrap()];
+        let trust = Trust::Names { names: vec!["www.example.com".into()], pins, own: Vec::new(), only_own: false };
+        let config = config(trust, &["h2"]);
+        let whole = |kind: u8, body: &[u8]| [&[kind, 0, (body.len() >> 8) as u8, body.len() as u8], body].concat();
+        let hello = |start: &[u8], group: &[u8], key: &[u8], suite: [u8; 2]| {
+            let more =
+                [&[0, 43, 0, 2, 3, 4, 0, 51][..], &sized(&[group, key].concat()), &[0, 44, 0, 3, 0, 1, 9]].concat();
+            whole(2, &[&[3, 3][..], start, &[32], &[5; 32], &suite, &[0], &sized(&more)].concat())
+        };
+        let usual = hello(&[7; 32], &[0, 29], &sized(&public([9; 32])), [0x13, 1]);
+        let other = hello(&AGAIN, &[0, 23], &[], [0x13, 2]);
+        let old =
+            whole(2, &[&[3, 3][..], &[7; 32], &[0, 0xc0, 0x2b, 0], &sized(&[0, 23, 0, 0, 0, 11, 0, 2, 1, 0])].concat());
+        let begin = |wait| {
+            let mut made = Handshake::new(&config, true, None).unwrap().0;
+            (made.hello.session, made.wait) = (vec![5; 32], wait);
+            made
+        };
+        assert!(matches!(begin(Wait::Hello).take(&usual), Ok(Progress::Secrets(..))));
+        assert!(matches!(begin(Wait::Hello).take(&other), Ok(Progress::Again(..))));
+        assert!(matches!(begin(Wait::Hello).take(&old), Ok(Progress::Old(..))));
+        // Everything after the hello, from someone who has said it.
+        let list = [&[0, (certificate.len() >> 8) as u8, certificate.len() as u8], &certificate[..], &[0, 0]].concat();
+        let extensions = b"\0\x10\0\x05\0\x03\x02h2\x44\xcd\0\x01\0\0\x39\0\x02\x01\x02\xfe\x0d\0\x01\0";
+        let messages = [
+            (Wait::Hello, usual),
+            (Wait::Hello, other),
+            (Wait::Hello, old),
+            (Wait::Extensions, whole(ENCRYPTED_EXTENSIONS, &sized(extensions))),
+            (Wait::Certificate, whole(CERTIFICATE_REQUEST, &[0, 0, 6, 0, 13, 0, 2, 4, 3])),
+            (
+                Wait::Certificate,
+                whole(CERTIFICATE, &[&[0, 0, (list.len() >> 8) as u8, list.len() as u8], &list[..]].concat()),
+            ),
+            (Wait::Proof, whole(CERTIFICATE_VERIFY, &[&[4, 3][..], &sized(&[0x30; 70])].concat())),
+            (Wait::Finished, whole(FINISHED, &[1; 32])),
+        ];
+        for (wait, message) in messages {
+            let _ = begin(wait).take(&message);
+            feed(300, &[&message], |data| {
+                // Whoever reads records hands over only complete messages.
+                if data.len() >= 4 {
+                    let mut made = begin(wait);
+                    (made.found, made.certificate) = (Some(false), certificate.to_vec());
+                    let _ = made.take(data);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn packed_nonsense_is_no_problem() {
+        for (way, packed) in [
+            (1, "789c4b4e2d2ac94ccb4c4e2c49d55148c6c15148cc4b513030343236313533b7b00400fea711a2"),
+            (2, "1b3300f8c50dc6e6258d04261881b201842c728a65180794d3d97b"),
+            (3, "28b52ffd2034150100e063657274696669636174652c2020616e642030313233343536373839010000ce2f"),
+        ] {
+            let packed = hex(packed);
+            assert_eq!(unpack(way, 52, &packed).unwrap(), b"certificate, certificate, certificate and 0123456789");
+            assert!(unpack(way, 52 - 1, &packed).is_err() && unpack(way, LONGEST + 1, &packed).is_err());
+            feed(20_000, &[&packed], |data| {
+                let _ = (unpack(way, 52, data), unpack(way, LONGEST, data));
+            });
+        }
     }
 }

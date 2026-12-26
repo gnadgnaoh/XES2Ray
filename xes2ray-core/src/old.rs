@@ -218,3 +218,40 @@ impl Old {
         out
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::handshake::tests::{certificate, config, names};
+    use crate::hello::sized;
+
+    #[test]
+    fn nonsense_is_no_problem() {
+        let (config, certificate) = (config(names(), &["h2"]), certificate());
+        let whole = |kind: u8, body: &[u8]| [&[kind, 0, (body.len() >> 8) as u8, body.len() as u8], body].concat();
+        let one = [&[0, (certificate.len() >> 8) as u8, certificate.len() as u8], &certificate[..]].concat();
+        let key = [&[3, 0, 29, 32][..], &crate::hello::public([9; 32]), &[4, 3], &sized(&[0x30; 70])].concat();
+        let messages = [
+            (
+                Wait::Certificate,
+                whole(CERTIFICATE, &[&[0, (one.len() >> 8) as u8, one.len() as u8], &one[..]].concat()),
+            ),
+            (Wait::Key, whole(KEY, &key)),
+            (Wait::Done, whole(REQUEST, &[1, 64, 0, 2, 4, 3, 0, 0])),
+            (Wait::Done, whole(DONE, &[])),
+            (Wait::Finished, whole(TICKET, &[0, 0, 1, 0, 0, 2, 7, 7])),
+            (Wait::Finished, whole(FINISHED, &[1; 12])),
+        ];
+        for (wait, message) in messages {
+            crate::nonsense::feed(500, &[&message], |data| {
+                if data.len() < 4 {
+                    return;
+                }
+                let mut old = Old::new(config.clone(), Suite::old(0xc02b).unwrap(), [7; 64], [b"one", b"two"], true);
+                (old.wait, old.certificate) = (wait, certificate.to_vec());
+                old.share = (X25519, data[..data.len().min(32)].to_vec());
+                let _ = old.take(data, &mut Vec::new());
+            });
+        }
+    }
+}

@@ -217,4 +217,28 @@ mod tests {
             assert_eq!(others, [(SETTINGS, vec![1; 12]), (PING, vec![7; 8])], "{size}");
         }
     }
+
+    #[test]
+    fn nonsense_is_no_problem() {
+        let mut all = Vec::new();
+        put(&mut all, SETTINGS, 0, 0, &[0, 3, 0, 0, 0, 9]);
+        put(&mut all, 1, PADDED | 0x24, 1, b"\x02\0\0\0\x03\x10\x88ab");
+        put(&mut all, DATA, PADDED, 1, b"\x03the ...");
+        put(&mut all, DATA, END_STREAM, 1, b"end");
+        crate::nonsense::feed(20_000, &[&all], |data| {
+            for size in [1, 7, 100] {
+                let mut frames = Frames::default();
+                'all: for mut input in data.chunks(size) {
+                    loop {
+                        match frames.next(&mut input) {
+                            Ok(Some(Frame::Other { flags, body, .. })) => drop(fields(flags, body)),
+                            Ok(Some(_)) => {}
+                            Ok(None) => break,
+                            Err(_) => break 'all,
+                        }
+                    }
+                }
+            }
+        });
+    }
 }

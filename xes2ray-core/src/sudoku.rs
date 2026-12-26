@@ -510,4 +510,15 @@ mod tests {
             assert!(Sudoku::read(&wrong).is_err(), "{wrong}");
         }
     }
+
+    #[test]
+    fn nonsense_is_no_problem() {
+        let (sudoku, mut dice) = (sudoku(json!({ "paddingMin": 5, "paddingMax": 30 })), Dice::new(3));
+        let hidden = sudoku.hide(b"hello, world", &mut dice);
+        crate::nonsense::feed(5000, &[&hidden], |data| {
+            sudoku.show(data);
+            let mut coder = Coder::new(&sudoku, &mut dice);
+            data.chunks(7).for_each(|part| drop(coder.read(part)));
+        });
+    }
 }

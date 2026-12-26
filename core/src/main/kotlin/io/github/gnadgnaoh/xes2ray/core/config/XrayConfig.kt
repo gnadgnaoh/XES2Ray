@@ -66,7 +66,7 @@ class XrayConfig(
      */
     fun forChecks(servers: List<Server>, door: String, resolvers: List<String> = emptyList()): JsonObject = json(
         "log" to json("access" to "none", "loglevel" to "info"),
-        "dns" to json("servers" to twice(resolvers.take(3).filter { settings.dns.direct.isEmpty() }).ifEmpty { listOf(asksNetwork(dnsOfNetwork)) }),
+        "dns" to json("servers" to dnsForChecks(resolvers.take(3).ifEmpty { listOf(ANDROID) })),
         "inbounds" to listOf(
             json(
                 "listen" to "$door,0600", "protocol" to "http",
@@ -174,7 +174,7 @@ class XrayConfig(
     private fun dns(names: List<String>): JsonObject = json(
         "tag" to DNS_REMOTE,
         "hosts" to settings.dns.hosts.takeIf { it.isNotEmpty() },
-        "servers" to listOf(dnsOfNetwork to names, ANDROID to LOCAL_NAMES).map { (server, names) ->
+        "servers" to listOf(dnsOfNetwork to names, ANDROID to nameOf(dnsOfNetwork) + LOCAL_NAMES).map { (server, names) ->
             JsonObject(asksNetwork(server) + json("domains" to names, "skipFallback" to true, "finalQuery" to true))
         } +
             remoteDns.map { json("address" to it, "timeoutMs" to 3000, "queryStrategy" to "UseIPv4".takeIf { !ipv6 }) },
@@ -188,6 +188,20 @@ class XrayConfig(
     /** The address of a DNS server, if it can be asked in the usual way. */
     private fun addressOf(server: String) = server.removePrefix("tcp://").removePrefix("udp://").takeIf(Checks::isIp)
 
+    /** What [server] is called, if somebody has to look that up before it can be asked. */
+    private fun nameOf(server: String): List<String> {
+        val place = server.substringAfter("://").substringBefore('/')
+        val host = if (place.startsWith("[")) place.substring(1).substringBefore(']') else place.substringBefore(':')
+        return if (addressOf(server) != null || server == ANDROID || Checks.isIp(host)) emptyList() else listOf("full:$host")
+    }
+
+    private fun dnsForChecks(resolvers: List<String>): List<JsonObject> {
+        if (settings.dns.direct.isEmpty()) return twice(resolvers)
+        val names = nameOf(dnsOfNetwork)
+        val others = twice(resolvers.filter { names.isNotEmpty() }).map { JsonObject(it + json("domains" to names, "skipFallback" to true)) }
+        return others + asksNetwork(dnsOfNetwork)
+    }
+
     /** The DNS server that is asked without the proxy. */
     private val dnsOfNetwork get() = settings.dns.direct.ifEmpty { ANDROID }
 
@@ -197,7 +211,9 @@ class XrayConfig(
     )
 
     /** Xray sends each question only once, and answers may get lost. Who waits for them does so for ten seconds. */
-    private fun twice(servers: List<String>) = (servers + servers).map { JsonObject(asksNetwork(it) + json("timeoutMs" to 1500)) }
+    private fun twice(servers: List<String>) =
+        if (servers == listOf(ANDROID)) servers.map(::asksNetwork)
+        else (servers + servers).map { JsonObject(asksNetwork(it) + json("timeoutMs" to 1500)) }
 
     private val vpn get() = settings.mode == Mode.Vpn
 

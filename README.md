@@ -1,6 +1,6 @@
 # XES2Ray
 
-App proxy VLESS cho Android, viết mới hoàn toàn bằng Kotlin và Rust. App chạy bằng **XES2Ray Core**, lõi riêng viết bằng Rust. [Xray-core](https://github.com/XTLS/Xray-core) nguyên bản, không fork và không vá, cũng có sẵn trong app.
+App proxy VLESS cho Android, viết mới hoàn toàn bằng Kotlin và Rust. App chạy bằng **XES2Ray Core**, lõi riêng viết bằng Rust, nói chuyện được với máy chủ [Xray-core](https://github.com/XTLS/Xray-core) nguyên bản.
 
 > Dự án chưa phát hành bản chính thức. Cả sáu chế độ dưới đây đã chạy được trên máy ảo Android và đang được thử trên máy thật.
 
@@ -10,31 +10,34 @@ App proxy VLESS cho Android, viết mới hoàn toàn bằng Kotlin và Rust. Ap
 | --- | --- | --- |
 | **TPROXY** (mặc định) | Nhân Linux giao thẳng kết nối của app cho lõi, không qua card ảo và không đổi địa chỉ | Hầu hết máy đã root, nhân 3.18 trở lên |
 | **REDIRECT + TPROXY** | TCP được đổi đích đến bằng luật `REDIRECT`, phần còn lại dùng TPROXY | TPROXY làm rớt kết nối TCP |
-| **TUN** | Gói tin đi qua một card mạng ảo. Xray tự đọc card này, còn với XES2Ray Core thì hev-socks5-tunnel đọc | Nhân không có TPROXY |
+| **TUN** | Gói tin đi qua một card mạng ảo, hev-socks5-tunnel đọc card này rồi chuyển cho lõi | Nhân không có TPROXY |
 | **TUN2SOCKS** | Như TUN, nhưng [hev-socks5-tunnel](https://github.com/heiher/hev-socks5-tunnel) luôn là chương trình đọc card ảo rồi chuyển cho lõi qua SOCKS5 | Nhân không có TPROXY và hay tải nhiều |
 | **BPF2SOCKS** | Chương trình eBPF của [bpf2socks](https://github.com/Asterisk4Magisk/bpf2socks) đổi hướng ngay lúc app mở kết nối | Nhân 5.2 trở lên, hoặc nhân cũ đã được thêm các hook cgroup này |
 | **VPN** | `VpnService` của Android, rồi như chế độ TUN | Máy không root |
 
 Năm chế độ đầu cần root bằng Magisk, KernelSU, KernelSU-Next hoặc APatch. Cả sáu chế độ dùng chung một cấu hình, nên đổi qua lại không phải thiết lập lại.
 
-## Hai lõi
+## XES2Ray Core
 
-**XES2Ray Core** là lõi mặc định. Nó chỉ làm phần việc của một chiếc điện thoại, nên ít tốn RAM và CPU hơn, và ít đánh thức máy hơn. Nó chạy được:
+Lõi này viết mới từ đầu và chỉ làm phần việc của một chiếc điện thoại, nên ít tốn RAM và CPU hơn, và ít đánh thức máy hơn. Nó dùng được mọi thứ mà trình sửa máy chủ của app có:
 
-- XHTTP (cả HTTP/3), WebSocket, gRPC, HTTPUpgrade và TCP;
-- TLS 1.3 với lời chào giống Chrome, REALITY và XTLS Vision;
-- UDP qua XUDP, DNS qua UDP và TCP, có nhớ câu trả lời.
+- **Đường truyền:** TCP, WebSocket, HTTPUpgrade, gRPC, XHTTP (qua HTTP/1.1, HTTP/2 và HTTP/3, đủ các kiểu, kể cả đường tải xuống riêng), mKCP và Hysteria.
+- **Bảo mật:** TLS 1.3 và 1.2 với lời chào giống trình duyệt thật, ECH, chứng chỉ gốc riêng, REALITY (kể cả ML-DSA-65), XTLS Vision và mã hóa VLESS `mlkem768x25519plus`.
+- **Ngụy trang và tắc nghẽn:** các lớp `finalmask` cho TCP và UDP (`fragment`, `sudoku`, `header-custom`, `salamander`, `noise`, nhảy cổng…), BBR, Cubic, Reno và Brutal.
+- **Còn lại:** mux và XUDP, máy chủ nối qua máy chủ khác, máy chủ ghi trong bản ghi DNS SRV hoặc TXT, DNS qua UDP, TCP và HTTPS, có nhớ câu trả lời.
 
-**Xray** chọn được trong **Cài đặt → Lõi**. Máy chủ cần thứ mà XES2Ray Core chưa có thì tự chạy bằng Xray, và trang chính nói rõ vì sao. Đó là mã hóa VLESS, mKCP, Hysteria, các lớp `finalmask`, mux, chuỗi máy chủ, ECH, XHTTP không có TLS và máy chủ DNS kiểu `https://`. Riêng máy chủ chỉ biết TLS 1.2 thì phải đến lúc kết nối mới lộ ra; khi đó app báo lý do và bạn tự chọn Xray.
+Vài thứ rất hiếm gặp của Xray không có trong lõi: XDRIVE, ngụy trang Minecraft, đường hầm qua DNS và ICMP, TURN, `realm`, script Lua, giao thức khác VLESS. Máy chủ dùng những thứ đó sẽ được báo rõ khi thêm hoặc khi thử.
 
-Mỗi lõi ghi nhật ký vào trang riêng. Nếu XES2Ray Core gặp lỗi, app báo ngay trên trang chính và có nút **Dùng tạm Xray**; app không âm thầm đổi lõi.
+Lõi ghi nhật ký vào trang riêng. Nếu nó gặp lỗi, app báo ngay trên trang chính và không giấu đi.
+
+Xray-core nguyên bản, không fork và không vá, tạm thời vẫn có trong **Cài đặt → Lõi** để lùi về khi cần. App không tự chuyển sang Xray. Khi XES2Ray Core đã ổn định trên máy thật, Xray sẽ được bỏ khỏi app.
 
 ## Đặc điểm
 
 - **Đỡ pin:** mọi thứ chạy theo sự kiện. Khi tắt màn hình, app không tự đánh thức máy.
 - **Chạy cùng DNS riêng tư của Android,** kể cả khi bạn điền tên nhà cung cấp như `one.one.one.one`. Câu hỏi tên miền vẫn mã hóa và đi qua proxy.
 - **Chọn app, chọn mạng:** loại trừ từng app hoặc chỉ cho vài app đi qua proxy; chạy trên mọi mạng, chỉ Wi-Fi hoặc chỉ mạng di động. Các chế độ root còn bỏ qua được từng mạng Wi-Fi theo tên, và cho máy khác dùng chung proxy qua điểm phát sóng và USB.
-- **Tùy chỉnh đủ mọi trường của server VLESS**, có giải thích và kiểm lỗi. Bộ test so kết quả kiểm lỗi của app với cả hai lõi.
+- **Tùy chỉnh mọi trường của server VLESS** mà lõi hiểu, có giải thích và kiểm lỗi. Bộ test đối chiếu từng trường với cả XES2Ray Core lẫn Xray.
 - **Thử máy chủ có lý do rõ ràng:** đo độ trễ từng máy, chọn máy nhanh nhất, và nói bằng tiếng Việt vì sao một máy không dùng được.
 - **Sao lưu và khôi phục** máy chủ cùng cài đặt bằng một tệp.
 - Android 8.0 trở lên, đủ 4 kiến trúc: `arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`.
@@ -109,7 +112,6 @@ Mỗi ngày một lần, GitHub Actions xem [Xray-core](https://github.com/XTLS/
 - App tải gói đăng ký và thử máy chủ bằng kết nối thẳng. SIM hết dung lượng thì cần Wi-Fi để cập nhật gói đăng ký.
 - Wi-Fi có trang đăng nhập: hãy đăng nhập trước. Android tự kiểm tra Wi-Fi bằng kết nối thẳng, nên trang đó vẫn hiện ra được.
 - Từ Android 17, app chỉ kết nối được tới server nằm trong mạng nội bộ khi có thêm quyền. Server trên Internet không bị ảnh hưởng.
-- Khi dùng Xray trong chế độ BPF2SOCKS hoặc VPN, app mất khoảng 3 giây để chuyển từ QUIC bị chặn sang TCP. XES2Ray Core báo cho app ngay trong mọi chế độ.
 - Vài ROM của OPPO, OnePlus và realme tự chặn mạng của app Google bằng luật riêng. Proxy không gỡ được luật đó.
 
 ## Giấy phép

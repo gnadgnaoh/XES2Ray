@@ -1262,4 +1262,37 @@ mod tests {
         talk.taken(2);
         assert!(talk.has_ended().is_err());
     }
+
+    #[test]
+    fn nonsense_is_no_problem() {
+        let plan = Rc::new(Plan::read(&json!({})).unwrap());
+        // What a server says after it has got something.
+        let mut pair = Pair::new(json!({}), 0, (1, 1));
+        pair.sides[0].push(some(9000).into());
+        pair.sides[1].push(some(5000).into());
+        let mut usual = Vec::new();
+        for _ in 0..12 {
+            pair.step();
+            usual.extend(pair.ways[1].iter().map(|(_, data)| data.clone()));
+        }
+        assert!(usual.len() > 3);
+        let usual: Vec<_> = usual.iter().map(|data| &data[..]).collect();
+        let fresh = || {
+            let mut talk = Talk::new(&plan, 7);
+            talk.push(some(9000).into());
+            talk
+        };
+        let (mut talk, mut now) = (fresh(), 0);
+        crate::nonsense::feed(20_000, &usual, |data| {
+            now += 7;
+            talk.hear(BytesMut::from(data), now);
+            talk.speak(now, Vec::new(), &mut |_, _| true);
+            talk.deadline(now, true);
+            let count = talk.ready().map(|data| data.len()).sum();
+            talk.taken(count);
+            if now % 700 == 0 {
+                (talk, now) = (fresh(), 0);
+            }
+        });
+    }
 }

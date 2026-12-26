@@ -753,4 +753,30 @@ mod tests {
             assert_eq!(all, data);
         }
     }
+
+    #[test]
+    fn nonsense_is_no_problem() {
+        let config = |way: &str| {
+            let text = format!("mlkem768x25519plus.{way}.0rtt.{}", crate::conn::base64(&public([5; 32]), true));
+            Rc::new(Config::read(&text).unwrap())
+        };
+        // What a server says comes with keys. Only the heads of its records can be changed unnoticed.
+        for config in [config("native"), config("random")] {
+            let mut half = Half::new(b"1", b"2");
+            let mut all = Vec::new();
+            for text in [&b"hello"[..], b"world"] {
+                let start = all.len();
+                let head = [&[DATA, 3, 3][..], &number(text.len() + TAG)].concat();
+                all.extend_from_slice(&head);
+                all.extend_from_slice(text);
+                half.seal(&head, &mut all, start + HEAD);
+            }
+            crate::nonsense::feed(300, &[&all], |data| {
+                let mut crypt = Crypt::new(&config, None, || 3).unwrap();
+                (crypt.stage, crypt.open) = (Stage::Head, Some(Half::new(b"1", b"2")));
+                let mut data = data;
+                while let Ok(Some(_)) = crypt.read(&mut data) {}
+            });
+        }
+    }
 }

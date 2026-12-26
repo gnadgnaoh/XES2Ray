@@ -690,4 +690,26 @@ mod tests {
         assert_eq!((stream(1).index(), number_of(stream(1)), number_of(stream(7))), (0, Some(1), Some(7)));
         assert_eq!(number_of(StreamId::new(Side::Server, Dir::Uni, 0)), None);
     }
+
+    #[test]
+    fn nonsense_is_no_problem() {
+        let mut all = Vec::new();
+        for (kind, body) in
+            [(SETTINGS, &b"\x06\x05"[..]), (0x21, b"grease"), (HEADERS, b"\x00\x00\xd9"), (DATA, b"abcde")]
+        {
+            head(&mut all, kind, body.len());
+            all.extend_from_slice(body);
+        }
+        head(&mut all, GOAWAY, 2);
+        number(&mut all, 400);
+        crate::nonsense::feed(20_000, &[&all], |data| {
+            for size in [1, 7, 1000] {
+                let mut frames = Frames::default();
+                let _ = data.chunks(size).try_for_each(|mut part| {
+                    while frames.next(&mut part)?.is_some() {}
+                    anyhow::Ok(())
+                });
+            }
+        });
+    }
 }

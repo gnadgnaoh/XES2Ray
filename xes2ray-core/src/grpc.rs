@@ -134,4 +134,17 @@ mod tests {
         head(&mut out, 262_144);
         assert!(out.len() <= HEAD);
     }
+
+    #[test]
+    fn nonsense_is_no_problem() {
+        let mut all = b"\0\0\0\0\x07\x0a\x02ab\x0a\x01c\0\0\0\0\0".to_vec();
+        head(&mut all, 300);
+        all.extend_from_slice(&[7; 300]);
+        crate::nonsense::feed(20_000, &[&all], |data| {
+            for size in [1, 7, 1000] {
+                let mut messages = Messages::default();
+                let _ = data.chunks(size).try_for_each(|piece| super::tests::read(&mut messages, piece).map(drop));
+            }
+        });
+    }
 }

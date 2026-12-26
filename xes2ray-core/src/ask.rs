@@ -228,8 +228,9 @@ impl Ask {
 pub fn letters(text: &str, (from, to): (u64, u64)) -> Result<Vec<u8>> {
     let letters = TABLES.iter().find(|(name, _)| *name == text).map_or(text, |(_, letters)| letters);
     ensure!(letters.bytes().all(is_free), "sessionIDTable has letters that cannot be everywhere");
-    let count: f64 = (from..=to.min(from + 64)).map(|length| (letters.len() as f64).powi(length as i32)).sum();
-    ensure!(from > 0 && to <= 200 && count >= (2u64 << 30) as f64, "sessionIDTable or sessionIDLength is too small");
+    ensure!(from > 0 && to <= 200, "sessionIDLength is not between 1 and 200");
+    let count: f64 = (from..=to).map(|length| (letters.len() as f64).powi(length as i32)).sum();
+    ensure!(count >= (2u64 << 30) as f64, "sessionIDTable or sessionIDLength is too small");
     Ok(letters.into())
 }
 

@@ -1734,9 +1734,10 @@ impl Core {
         if (conn.users() > 0 || is_refused) && conn.has_begun() && matches!(conn.kind, Kind::H3(_)) {
             // Nobody else may have noticed yet that the server is not there, or does not know us any more.
             let asked = if is_refused { u64::MAX } else { conn.asked + self.asleep };
+            let port = conn.server.place().1;
             for token in self.conns.tokens() {
                 self.on(token, |core, other| {
-                    let is_same = (other.address, other.server.port) == (conn.address, conn.server.port);
+                    let is_same = (other.address, other.server.place().1) == (conn.address, port);
                     if is_same && matches!(other.kind, Kind::H3(_)) && other.heard <= asked {
                         core.ask_for_sign(other, true);
                     }

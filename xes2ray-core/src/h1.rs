@@ -433,4 +433,15 @@ mod tests {
         chunk(&mut out, b"");
         assert_eq!(out, b"POST /x HTTP/1.1\r\nHost: a.test\r\nA: b\r\n\r\n12\r\nzzzzzzzzzzzzzzzzzz\r\n0\r\n\r\n");
     }
+
+    #[test]
+    fn nonsense_is_no_problem() {
+        let several = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nb;x=1\r\n0123456789a\r\n0\r\nA: b\r\n\r\n";
+        let other = b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\nConnection: close\r\n\r\nabcHTTP/1.1 204\r\n\r\n";
+        crate::nonsense::feed(20_000, &[several, other], |data| {
+            for size in [1, 9, 1000] {
+                let _ = read(data, size);
+            }
+        });
+    }
 }

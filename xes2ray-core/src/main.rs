@@ -33,6 +33,8 @@ mod mask;
 mod mimic;
 mod mux;
 mod names;
+#[cfg(test)]
+mod nonsense;
 mod old;
 mod pace;
 mod pipe;

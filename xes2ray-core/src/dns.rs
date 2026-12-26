@@ -254,6 +254,7 @@ pub fn read(message: &[u8], asked: &str, kind: u16) -> Result<Answer> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nonsense::feed;
 
     #[test]
     fn questions_get_answers() {
@@ -348,5 +349,36 @@ mod tests {
         message.extend_from_slice(&[192, 12, 0, 6, 0, 1, 0, 0, 1, 0, 0, body.len() as u8]);
         message.extend_from_slice(&body);
         assert_eq!(super::read(&message, "a.b", AAAA).unwrap().seconds, 20);
+    }
+
+    #[test]
+    fn nonsense_is_no_problem() {
+        let asked = question(&ask(7, "a.b", A, None).unwrap()).unwrap();
+        let usual = answer(&ask(7, "a.b", A, None).unwrap(), &asked, 0, &[[1, 2, 3, 4].into(), [5; 4].into()], 33);
+        let other = |kind: u8, body: &[u8]| {
+            let mut message = ask(1, "a.b", kind.into(), None).unwrap();
+            message.truncate(message.len() - 11);
+            (message[2], message[3], message[7], message[11]) = (0x81, 0x80, 2, 0);
+            message.extend_from_slice(&[192, 12, 0, 5, 0, 1, 0, 0, 0, 9, 0, 4, 1, b'c', 192, 14]);
+            message.extend_from_slice(&[1, b'c', 192, 14, 0, kind, 0, 1, 0, 0, 0, 90, 0, body.len() as u8]);
+            [&message, body].concat()
+        };
+        let all = [
+            (A, usual),
+            (AAAA, other(28, &[7; 16])),
+            (HTTPS, other(65, &[0, 1, 0, 0, 1, 0, 3, 2, b'h', b'2', 0, 5, 0, 4, 9, 8, 7, 6])),
+            (SRV, other(33, &[0, 1, 0, 2, 1, 187, 1, b'C', 192, 14])),
+            (TXT, other(16, b"\x05hello\x07c.d:443")),
+        ];
+        for (kind, message) in all {
+            assert!(read(&message, "a.b", kind).is_ok());
+            feed(5000, &[&message, &ask(7, "a.b", kind, Some(20)).unwrap()], |data| {
+                let _ = read(data, "a.b", kind);
+                id(data);
+                if let Some(asked) = question(data) {
+                    answer(data, &asked, 2, &[[1; 4].into(), [2; 16].into()], 60);
+                }
+            });
+        }
     }
 }

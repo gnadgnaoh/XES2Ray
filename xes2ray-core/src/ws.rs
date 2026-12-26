@@ -155,4 +155,20 @@ mod tests {
             assert!(data.iter().zip(&plain).enumerate().all(|(at, (a, b))| a ^ b == key[at % 4]));
         }
     }
+
+    #[test]
+    fn nonsense_is_no_problem() {
+        let mut all = vec![LAST | BINARY, 3, 1, 2, 3, LAST | 9, 2, 5, 6, BINARY, 0, LAST, 126, 0, 9];
+        all.extend_from_slice(&[4; 9]);
+        all.extend_from_slice(&[LAST | BINARY, 127, 0, 0, 0, 0, 0, 0, 0, 2, 7, 7, LAST | 8, 2, 3, 0xe8]);
+        crate::nonsense::feed(20_000, &[&all], |data| {
+            for size in [1, 5, 100] {
+                let mut frames = Frames::default();
+                let _ = data.chunks(size).try_for_each(|mut input| {
+                    while frames.next(&mut input)?.is_some() {}
+                    anyhow::Ok(())
+                });
+            }
+        });
+    }
 }

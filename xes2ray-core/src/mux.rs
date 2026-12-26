@@ -736,4 +736,20 @@ mod tests {
         number_frames(&mut out, 0x1234);
         assert_eq!(out, *b"\x00\x04\x12\x34\x02\x01\x00\x03abc\x00\x05\x12\x34\x02\x01x\x00\x00");
     }
+
+    #[test]
+    fn nonsense_is_no_problem() {
+        let mut all = Vec::new();
+        write_data(&mut all, 7, None, b"one");
+        write_head(&mut all, 9, ALIVE, DATA, None);
+        all.extend_from_slice(b"\0\x02xx");
+        write_head(&mut all, 7, END, FAILED, None);
+        // An answer to a datagram with the place it comes from.
+        all.extend_from_slice(b"\0\x0c\0\x07\x02\x01\x02\0\x35\x01\x01\x01\x01\x01\0\x03abc");
+        crate::nonsense::feed(20_000, &[&all], |data| {
+            for size in [1, 7, 1000] {
+                let _ = read(&data.chunks(size).collect::<Vec<_>>());
+            }
+        });
+    }
 }
