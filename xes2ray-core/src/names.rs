@@ -20,6 +20,7 @@ use crate::note;
 use crate::rescue::stumble;
 use crate::route::{self, Rules, Target, Way};
 use crate::session::Back;
+use crate::signs;
 use crate::slab::Token;
 use crate::sys::{self, Epoll, part};
 use crate::{doh, log};
@@ -63,6 +64,8 @@ pub enum Waiter {
     Names(usize),
     /// A server, for the key that is published at the name.
     Key(Rc<Server>),
+    /// The same for the place where it is.
+    Sign(Rc<Server>),
 }
 
 /// Who may be asked.
@@ -97,7 +100,7 @@ impl Lookup {
     pub fn waiting(&self) -> impl Iterator<Item = Token> {
         self.waiters.iter().filter_map(|waiter| match waiter {
             Waiter::Flow(token) | Waiter::Conn(token) => Some(*token),
-            Waiter::Question(..) | Waiter::Names(_) | Waiter::Key(_) => None,
+            Waiter::Question(..) | Waiter::Names(_) | Waiter::Key(_) | Waiter::Sign(_) => None,
         })
     }
 
@@ -324,6 +327,8 @@ impl Names {
         let kind = match kind {
             dns::AAAA => "AAAA",
             dns::HTTPS => "HTTPS",
+            dns::SRV => "SRV",
+            dns::TXT => "TXT",
             _ => "A",
         };
         let problem = if code == 0 { String::new() } else { format!(" <code {code}>") };
@@ -448,6 +453,17 @@ impl Core {
         }
         let order = self.names.order(&name, reach);
         self.begin_search(key, order, waiter);
+    }
+
+    /// The same for the place of a server.
+    pub fn search_place(&mut self, name: &Rc<str>, kind: u16, waiter: Waiter) {
+        let Waiter::Sign(server) = &waiter else { return };
+        let key = (name.clone(), kind, Reach::Direct);
+        let running = self.names.running.get(&key).and_then(|token| self.lookups.get(*token));
+        let is_same = |other: &Waiter| matches!(other, Waiter::Sign(other) if Rc::ptr_eq(other, server));
+        if !running.is_some_and(|lookup| lookup.waiters.iter().any(is_same)) {
+            self.search(name.clone(), kind, Reach::Direct, Some(waiter));
+        }
     }
 
     /// The same for the key of a server, which is `seek`.
@@ -766,8 +782,10 @@ impl Core {
                 let Some(lookup) = self.lookups.take(token) else { return };
                 let addresses: Rc<[IpAddr]> = answer.addresses.into();
                 for waiter in &lookup.waiters {
-                    if let Waiter::Key(server) = waiter {
-                        keys::learn(server, answer.keys.as_deref(), answer.seconds);
+                    match waiter {
+                        Waiter::Key(server) => keys::learn(server, answer.keys.as_deref(), answer.seconds),
+                        Waiter::Sign(server) => signs::learn(server, &answer.places, answer.seconds, self.dice()),
+                        _ => {}
                     }
                 }
                 let ready = &self.names.servers[server];
@@ -831,6 +849,7 @@ impl Core {
                 Waiter::Conn(token) => self.conn_named(token, known),
                 Waiter::Names(server) => self.name_server_named(server, known),
                 Waiter::Key(server) => self.key_searched(&server),
+                Waiter::Sign(server) => self.sign_is_read(&server),
             }
         }
     }

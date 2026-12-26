@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::io;
 use std::mem;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,19 +23,15 @@ use quinn_proto::{
 use ring::aead::quic::{AES_128, AES_256, CHACHA20, HeaderProtectionKey};
 use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::hmac::{self, HMAC_SHA256};
-use socket2::{Domain, Socket, Type};
 
-use crate::config::{Carrier, Options};
+use crate::config::Carrier;
 use crate::handshake::{self, Handshake, Progress};
+use crate::line::{self, Line};
+use crate::pace::Pace;
 use crate::sniff::{self, Reader};
-use crate::sys::{self, BATCH, Batch, Epoll, SLOT};
+use crate::sys::{Batch, Epoll};
 use crate::tls::{self, Secret, Suite, TAG};
 
-/// What the kernel keeps until we read it.
-const ROOM: i32 = 2 << 20;
-/// Datagrams that the kernel hands over as one, or takes as one.
-const JOINED: usize = 64 << 10;
-const CUT: usize = 32;
 /// How often something is sent before others have their turn.
 const ROUNDS: usize = 8;
 /// What is on its way or waits for that: twice as much as the network takes, but at least this and at most that.
@@ -286,6 +282,12 @@ impl Talk {
     }
 }
 
+/// The library wants to know whom it talks to, even if only the server in front finds that out.
+fn known(address: SocketAddr) -> SocketAddr {
+    let example = Ipv4Addr::new(192, 0, 2, 1);
+    if address.ip().is_unspecified() { SocketAddr::new(example.into(), address.port()) } else { address }
+}
+
 /// How long a server waits for a sign of life, as its parameters say it.
 fn patience(parameters: &[u8]) -> u64 {
     let mut rest = Reader(parameters);
@@ -387,20 +389,14 @@ pub struct Heard {
     pub is_more: bool,
 }
 
-/// A connection over QUIC, which has a socket of its own.
+/// A connection over QUIC, which has a line of its own.
 pub struct Quic {
-    pub address: SocketAddr,
-    socket: Socket,
+    pub line: Line,
     endpoint: Endpoint,
     handle: ConnectionHandle,
     connection: Connection,
-    /// Whether the kernel hands over several datagrams as one, and takes them like that.
-    joins: bool,
-    cuts: bool,
-    /// What it had no room for, and how large each datagram of it is.
-    kept: Option<(Vec<u8>, usize)>,
-    /// What epoll tells us about.
-    events: u32,
+    /// How fast it sends, if somebody has said that.
+    pub pace: Option<Pace>,
     /// Something was done that may lead to something for the server.
     pub changed: bool,
     /// When the server has said something the last time, and since when it should confirm something.
@@ -413,24 +409,7 @@ pub struct Quic {
 
 impl Quic {
     /// Says the first words to a server. Whether it takes the connection shows later.
-    pub fn open(
-        address: SocketAddr,
-        options: &Options,
-        config: &Rc<handshake::Config>,
-        carrier: &Carrier,
-        now: Instant,
-    ) -> Result<Self> {
-        let socket = crate::core::datagram_socket(address.is_ipv6(), options)?;
-        // The library tries out how large a datagram may be, so none is cut on its way.
-        if address.is_ipv6() {
-            let _ = sys::set(&socket, libc::SOL_IPV6, libc::IPV6_MTU_DISCOVER, &libc::IPV6_PMTUDISC_PROBE);
-            let _ = sys::set(&socket, libc::SOL_IPV6, libc::IPV6_DONTFRAG, &1i32);
-        } else {
-            let _ = sys::set(&socket, libc::SOL_IP, libc::IP_MTU_DISCOVER, &libc::IP_PMTUDISC_PROBE);
-        }
-        sys::keep_more(&socket, ROOM);
-        socket.connect(&address.into())?;
-
+    pub fn open(line: Line, config: &Rc<handshake::Config>, carrier: &Carrier, now: Instant) -> Result<Self> {
         let news = Rc::<News>::default();
         let mut own = EndpointConfig::new(Arc::new(Unused(hmac::Key::new(HMAC_SHA256, &[]))));
         // The socket is only for this connection, so what comes in needs no number.
@@ -442,19 +421,14 @@ impl Quic {
             .transport_config(carrier.transport.clone())
             .token_store(Arc::new(NoneTokenStore))
             .initial_dst_cid_provider(Arc::new(|| RandomConnectionIdGenerator::new(8).generate_cid()));
-        let made = endpoint.connect(now, client, address, "server");
+        let made = endpoint.connect(now, client, known(line.address), "server");
         let (handle, connection) = made.map_err(|error| news.why.take().unwrap_or_else(|| error.into()))?;
-        let (joins, cuts) = (sys::joins_datagrams(&socket), sys::cuts_datagrams(&socket));
         let mut made = Self {
-            address,
-            socket,
+            line,
             endpoint,
             handle,
+            pace: Pace::of(&connection, now),
             connection,
-            joins,
-            cuts,
-            kept: None,
-            events: 0,
             changed: true,
             heard: now,
             owed: None,
@@ -465,17 +439,9 @@ impl Quic {
         Ok(made)
     }
 
-    /// Has epoll tell when something comes in, and only if the kernel had no room, when there is some.
-    /// Otherwise it would tell that after each datagram. What is there already is told once more if `again`.
+    /// Has epoll tell when something comes in.
     pub fn watch(&mut self, epoll: &Epoll, data: u64, again: bool) -> io::Result<()> {
-        let events = if self.kept.is_some() { sys::IN | sys::OUT } else { sys::IN };
-        if self.events == 0 {
-            epoll.add(&self.socket, events, data)?;
-        } else if self.events != events || again {
-            epoll.change(&self.socket, events, data)?;
-        }
-        self.events = events;
-        Ok(())
+        self.line.watch(epoll, data, again)
     }
 
     /// How many milliseconds the server waits for a sign of life. 0 means that it does not mind.
@@ -485,35 +451,29 @@ impl Quic {
 
     /// Reads what has come in.
     pub fn receive(&mut self, batch: &mut Batch, inbox: &mut [u8], now: Instant) -> Result<Heard> {
-        let slot = if self.joins { JOINED } else { SLOT };
-        let count = match batch.receive(&self.socket, inbox, slot) {
-            Ok(count) => count,
+        let (before, address) = (self.news.read.get(), known(self.line.address));
+        let (endpoint, connection) = (&mut self.endpoint, &mut self.connection);
+        let heard = self.line.receive(batch, inbox, now, |datagram| {
+            // Whoever it comes from, the keys tell whether it is from the server.
+            let event = endpoint.handle(now, address, None, None, datagram, &mut Vec::new());
+            if let Some(DatagramEvent::ConnectionEvent(_, event)) = event {
+                connection.handle_event(event);
+            }
+        });
+        let (size, is_more) = match heard {
+            Ok(heard) => heard,
             Err(error) => {
                 // The kernel says it only once. Something may be behind it.
                 self.judge(error)?;
                 return Ok(Heard { size: 0, is_real: false, is_more: true });
             }
         };
-        let (mut all, before) = (0, self.news.read.get());
-        for at in 0..count {
-            let Some(about) = batch.get(at) else { continue };
-            all += about.size;
-            let mut rest = BytesMut::from(&inbox[at * slot..][..about.size]);
-            while !rest.is_empty() {
-                let one = rest.split_to(about.each.min(rest.len()));
-                // The socket is connected, so everything comes from the server.
-                let event = self.endpoint.handle(now, self.address, None, None, one, &mut Vec::new());
-                if let Some(DatagramEvent::ConnectionEvent(_, event)) = event {
-                    self.connection.handle_event(event);
-                }
-            }
-        }
         self.arrange();
         let is_real = self.news.read.get() != before;
         if is_real {
             (self.heard, self.owed) = (now, None);
         }
-        Ok(Heard { size: all, is_real, is_more: count == (inbox.len() / slot).min(BATCH) })
+        Ok(Heard { size, is_real, is_more })
     }
 
     /// Has both parts of the library tell each other what is new.
@@ -528,12 +488,14 @@ impl Quic {
 
     /// When there is something to do again.
     pub fn deadline(&mut self) -> Option<Instant> {
-        self.connection.poll_timeout()
+        let pace = self.pace.as_ref().and_then(|pace| pace.until);
+        [self.connection.poll_timeout(), self.line.deadline(), pace].into_iter().flatten().min()
     }
 
     /// Does what is due.
     pub fn tick(&mut self, now: Instant) {
-        if self.deadline().is_some_and(|time| time <= now) {
+        self.line.tick(now);
+        if self.connection.poll_timeout().is_some_and(|time| time <= now) {
             self.connection.handle_timeout(now);
             self.arrange();
         }
@@ -557,15 +519,12 @@ impl Quic {
         let theirs = self.news.idle.get();
         let idle = if theirs == 0 { self.idle } else { self.idle.min(Duration::from_millis(theirs)) };
         // A packet that comes twice counts here, but not there.
-        self.deadline().is_some_and(|at| at + Duration::from_secs(1) < self.heard + idle)
+        self.connection.poll_timeout().is_some_and(|at| at + Duration::from_secs(1) < self.heard + idle)
     }
 
     fn send_ready(&mut self, now: Instant, room: &mut Vec<u8>) -> Result<bool> {
         self.changed = false;
-        if let Some((data, each)) = self.kept.take()
-            && !self.send(&data, each)?
-        {
-            self.kept = Some((data, each));
+        if !self.line.flush(now).or_else(|error| self.judge(error).map(|()| true))? {
             return Ok(false);
         }
         // What was sent stays here until the server has confirmed it.
@@ -573,59 +532,35 @@ impl Quic {
         self.connection.set_send_window((2 * window).clamp(LEAST_ROOM, MOST_ROOM));
         for _ in 0..ROUNDS {
             room.clear();
-            let most = if self.cuts { CUT } else { 1 };
+            let mut most = self.line.joined();
+            if let Some(pace) = &mut self.pace {
+                most = most.min(pace.count(now, self.connection.current_mtu().into()));
+                if most == 0 {
+                    return Ok(false);
+                }
+            }
             let Some(made) = self.connection.poll_transmit(now, most, room) else { return Ok(false) };
+            if let Some(pace) = &mut self.pace {
+                pace.sent(made.size);
+            }
             let each = made.segment_size.unwrap_or(made.size);
-            if !self.send(&room[..made.size], each)? {
-                self.kept = Some((room[..made.size].to_vec(), each));
+            let sent = self.line.send(&room[..made.size], each, now);
+            if !sent.or_else(|error| self.judge(error).map(|()| true))? {
                 return Ok(false);
             }
         }
         Ok(true)
     }
 
-    /// Returns whether there was room for these datagrams.
-    fn send(&mut self, data: &[u8], each: usize) -> Result<bool> {
-        match sys::send_cut(&self.socket, data, each) {
-            Ok(sent) => return Ok(sent.is_some()),
-            // Not every network can do that.
-            Err(error) if each < data.len() && matches!(error.raw_os_error(), Some(libc::EIO | libc::EINVAL)) => {
-                self.cuts = false;
-            }
-            Err(error) => return self.judge(error).map(|()| true),
-        }
-        for datagram in data.chunks(each) {
-            if let Err(error) = sys::send_cut(&self.socket, datagram, each) {
-                self.judge(error)?;
-            }
-        }
-        Ok(true)
-    }
-
-    /// Whether the connection can go on after this error of its socket. Then something is lost, but nothing more.
+    /// Whether the connection can go on after this error of its line. Then something is lost, but nothing more.
     fn judge(&self, error: io::Error) -> Result<()> {
-        let is_harmless = match error.raw_os_error() {
-            Some(libc::EMSGSIZE | libc::ENOBUFS | libc::ENOMEM) => true,
-            // There is no way to the server right now.
-            Some(
-                libc::ENETUNREACH | libc::EHOSTUNREACH | libc::ENETDOWN | libc::EHOSTDOWN | libc::EPERM | libc::EACCES,
-            ) => !self.connection.is_handshaking() && self.has_place(),
-            _ => false,
-        };
+        let is_harmless = line::is_harmless(&error, &self.line, !self.connection.is_handshaking());
         if is_harmless { Ok(()) } else { Err(error.into()) }
-    }
-
-    /// Whether this phone still has the address from which the connection comes.
-    fn has_place(&self) -> bool {
-        let Some(mut own) = self.socket.local_addr().ok().and_then(|own| own.as_socket()) else { return false };
-        own.set_port(0);
-        Socket::new(Domain::for_address(own), Type::DGRAM.cloexec(), None)
-            .is_ok_and(|socket| socket.bind(&own.into()).is_ok())
     }
 
     /// The error that the kernel has kept for this socket, unless the connection can go on after it.
     pub fn check(&self) -> Result<()> {
-        self.socket.take_error()?.map_or(Ok(()), |error| self.judge(error))
+        self.line.check().or_else(|error| self.judge(error))
     }
 
     /// Why the connection has ended.
@@ -676,7 +611,7 @@ impl Quic {
             return self.answer().max(400);
         }
         // What is lost may be in the way of anything new until the library sends it again.
-        let next = self.deadline().map_or(Duration::ZERO, |at| at.saturating_duration_since(now));
+        let next = self.connection.poll_timeout().map_or(Duration::ZERO, |at| at.saturating_duration_since(now));
         (next.as_millis() as u64 + self.answer()).max(1500)
     }
 

@@ -19,6 +19,7 @@ use crate::h1::Web;
 use crate::h3::H3;
 use crate::handshake::{self, Exchange};
 use crate::hpack::{Decoder, Kept};
+use crate::line::Line;
 use crate::mask::{Dice, Masks};
 use crate::names::{Known, Reach, Waiter};
 use crate::quic::{CANCELLED, Quic};
@@ -67,6 +68,8 @@ const TOO_LONG: u64 = 600_000;
 const SLOWEST_SIGN: u64 = 30_000;
 /// How much the kernel takes that it cannot send yet. What is urgent waits behind that.
 const UNSENT: u32 = 128 << 10;
+/// How many streams a server of Hysteria usually allows.
+const PLAIN_STREAMS: usize = 1024;
 /// So many servers may carry each other.
 const LONGEST_CHAIN: usize = 8;
 /// How often a flow may look for another connection, how long it waits before that, and how long it tries.
@@ -91,6 +94,8 @@ pub enum Phase {
     /// Someone looks for the key that hides the name of the server.
     Seeking,
     Handshake(Box<Exchange>),
+    /// The server looks whether it knows our password.
+    Login,
     /// There is no flow for it yet.
     Ready,
     Open,
@@ -371,6 +376,13 @@ impl Conn {
         stream
     }
 
+    /// The same for a request that belongs to nobody.
+    pub fn open_own(&mut self) -> u32 {
+        let stream = self.streams.open(Token::default(), Role::Upload);
+        self.h3().open(stream, true);
+        stream
+    }
+
     /// The server has said everything about a request.
     pub fn remove(&mut self, stream: u32) -> Option<(Token, Role)> {
         if let Kind::H3(h3) = &mut self.kind {
@@ -626,7 +638,7 @@ impl Conn {
         match self.phase {
             Phase::Open if self.held => 3,
             Phase::Open => u8::from(time.saturating_sub(self.heard) > LONG_SILENCE),
-            Phase::Disguise | Phase::Seeking | Phase::Handshake(_) | Phase::Ready => 1,
+            Phase::Disguise | Phase::Seeking | Phase::Handshake(_) | Phase::Login | Phase::Ready => 1,
             Phase::Naming | Phase::Connecting(_) => 2,
         }
     }
@@ -658,6 +670,7 @@ impl Conn {
                 anyhow!("the key that hides the name of the server (echConfigList) was not found in time")
             }
             Phase::Handshake(_) => anyhow!("the server has stopped to answer during the handshake"),
+            Phase::Login => anyhow!("the server does not answer to our password"),
             Phase::Ready => anyhow!("nobody has needed it"),
             Phase::Open if self.awaits => anyhow!("the server does not answer the first request"),
             Phase::Open if self.checking => anyhow!("the server does not answer any more"),
@@ -698,6 +711,14 @@ impl Conn {
         } else if let Some(socket) = self.socket.as_ref().filter(|_| !last.is_empty()) {
             let _ = unsafe { sys::send(socket, &[part(&last)], 0) };
         }
+    }
+}
+
+/// What did not work, for a message.
+fn connecting(server: &Server, address: SocketAddr) -> String {
+    match server.place() {
+        (Host::Name(name), port) if server.is_far => format!("connecting to {name}:{port}"),
+        _ => format!("connecting to {address}"),
     }
 }
 
@@ -788,15 +809,13 @@ impl Core {
             self.find_answer(flow)?;
         }
         flow.lane = self.find_conn(&server, flow.token)?;
-        if server.old_web.get() {
-            // It takes only one request at a time, so the next flow has to see that this one is there.
-            self.on(flow.lane, |_, conn| {
-                if !conn.is_open() {
-                    conn.wait(flow);
-                }
-                Ok(())
-            });
-        }
+        // If it fails, the flow has to hear about that, and the next one has to see that this one is there.
+        self.on(flow.lane, |_, conn| {
+            if !conn.is_open() {
+                conn.wait(flow);
+            }
+            Ok(())
+        });
         // Once something was sent, the answer comes where that went.
         if !is_split && (flow.conn == Token::default() || !flow.started) {
             flow.conn = flow.lane;
@@ -1088,7 +1107,14 @@ impl Core {
                     |(from, to): (u64, u64)| if to == u64::MAX { to } else { from + self.dice() % (to - from + 1) };
                 let limits = (between(http.requests), between(http.flows), between(http.age));
                 match &http.carrier {
-                    Some(carrier) => (Kind::H3(Box::new(H3::new(carrier.beat))), Streams::new(1, limits)),
+                    Some(carrier) => {
+                        let mut streams = Streams::new(1, limits);
+                        if carrier.login.is_some() {
+                            // One connection is for everything, as the speed counts for all together.
+                            streams.most = PLAIN_STREAMS;
+                        }
+                        (Kind::H3(Box::new(H3::new(carrier))), streams)
+                    }
                     None if server.old_web.get() => (Kind::H1(Box::default()), Streams::new(1, limits)),
                     None => (Kind::H2(Box::new(H2::new())), Streams::new(2, limits)),
                 }
@@ -1104,26 +1130,10 @@ impl Core {
         let is_quic = matches!(conn.kind, Kind::H3(_));
         // Over QUIC the key is needed right away, otherwise there is some time to look for it.
         conn.needs_key = !self.find_key(server, if is_quic { token } else { Token::default() }) && is_quic;
-        match &server.host {
-            Host::Address(ip) => conn.addresses.push_back(*ip),
-            // It is looked up at the other end.
-            Host::Name(_) if server.is_far => conn.addresses.push_back(Ipv4Addr::UNSPECIFIED.into()),
-            Host::Name(name) => {
-                // What leads to the server must not need it.
-                let is_question = server.transport.http().is_some_and(|http| http.is_question);
-                let reach = if is_question { Reach::Known } else { Reach::Direct };
-                for (kind, wanted) in [(dns::A, server.v4), (dns::AAAA, server.v6)] {
-                    if wanted {
-                        match self.look_up(name, kind, reach, Waiter::Conn(token)) {
-                            Some((code, addresses, _)) => {
-                                conn.unknown |= code == dns::FAILED;
-                                conn.add_addresses(&addresses);
-                            }
-                            None => conn.questions += 1,
-                        }
-                    }
-                }
-            }
+        if self.read_sign(server, token) {
+            self.find_addresses(&mut conn);
+        } else {
+            conn.questions += 1;
         }
         if let Err(error) = self.next_try(&mut conn) {
             self.conns.release(token);
@@ -1135,6 +1145,38 @@ impl Core {
     }
 
     /// There are addresses of a server, or none.
+    fn find_addresses(&mut self, conn: &mut Conn) {
+        let server = conn.server.clone();
+        match server.place().0 {
+            Host::Address(ip) => conn.addresses.push_back(ip),
+            // It is looked up at the other end.
+            Host::Name(_) if server.is_far => conn.addresses.push_back(Ipv4Addr::UNSPECIFIED.into()),
+            Host::Name(name) => {
+                // What leads to the server must not need it.
+                let is_question = server.transport.http().is_some_and(|http| http.is_question);
+                let reach = if is_question { Reach::Known } else { Reach::Direct };
+                for (kind, wanted) in [(dns::A, server.v4), (dns::AAAA, server.v6)] {
+                    if wanted {
+                        match self.look_up(&name, kind, reach, Waiter::Conn(conn.token)) {
+                            Some((code, addresses, _)) => {
+                                conn.unknown |= code == dns::FAILED;
+                                conn.add_addresses(&addresses);
+                            }
+                            None => conn.questions += 1,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Somebody has said where the server is, or nobody will.
+    pub fn conn_placed(&mut self, conn: &mut Conn) -> Result<()> {
+        conn.questions = conn.questions.saturating_sub(1);
+        self.find_addresses(conn);
+        self.next_try(conn)
+    }
+
     pub fn conn_named(&mut self, token: Token, (code, addresses, _): &Known) {
         self.on(token, |core, conn| {
             conn.questions = conn.questions.saturating_sub(1);
@@ -1158,14 +1200,14 @@ impl Core {
                 break;
             }
             let Some(ip) = conn.addresses.pop_front() else { break };
-            let address = SocketAddr::new(ip, conn.server.port);
+            let address = SocketAddr::new(ip, conn.server.place().1);
             let is_only = tries.is_empty() && conn.addresses.is_empty() && conn.questions == 0;
             match self.try_address(&conn.server, address, conn.token, is_only) {
                 Ok(new) => {
                     tries.push(new);
                     conn.then = self.now + conn.server.delay;
                 }
-                Err(error) => problem = Some(error.context(format!("connecting to {address}"))),
+                Err(error) => problem = Some(error.context(connecting(&conn.server, address))),
             }
         }
         let is_trying = matches!(&conn.phase, Phase::Connecting(tries) if !tries.is_empty());
@@ -1192,15 +1234,21 @@ impl Core {
     }
 
     fn try_address(&mut self, server: &Server, address: SocketAddr, token: Token, is_only: bool) -> Result<Try> {
-        if server.via != Via::Net {
-            return self.go_through(server, address, token);
-        }
         let data = token.pack(CONN);
         if let Some(carrier) = server.transport.http().and_then(|http| http.carrier.as_ref()) {
             let config = server.tls.as_ref().context("there is no HTTP/3 without TLS")?;
-            let mut quic = Quic::open(address, &server.options, config, carrier, Instant::now())?;
+            let line = self.open_line(server, address, true)?;
+            let mut quic = Quic::open(line, config, carrier, Instant::now())?;
             quic.watch(&self.epoll, data, false)?;
             return Ok(Try::Quic(Box::new(quic)));
+        }
+        if let Some(plan) = &server.kcp {
+            let socket = self.open_kcp(server, plan, address, token)?;
+            self.epoll.add(&socket, sys::IN | sys::OUT, data)?;
+            return Ok(Try::Tcp(socket, address, true));
+        }
+        if server.via != Via::Net {
+            return self.go_through(server, address, token);
         }
         let (socket, is_there) = core::connect_fast(address, &server.options, is_only)?;
         self.epoll.add(&socket, sys::IN | sys::OUT, data)?;
@@ -1219,9 +1267,8 @@ impl Core {
         }
     }
 
-    /// Has another server carry a connection. It has one end of a pair of sockets, and a flow the other one, for
-    /// which that looks like an app.
-    fn go_through(&mut self, server: &Server, address: SocketAddr, owner: Token) -> Result<Try> {
+    /// The server that carries what goes to another one, and where that goes.
+    fn way_through(&self, server: &Server, address: SocketAddr) -> Result<(Rc<Server>, Target)> {
         let next = self.next_way(server)?.context("there is no other server")?;
         let mut end = next.clone();
         for step in 0.. {
@@ -1229,8 +1276,8 @@ impl Core {
             ensure!(step < LONGEST_CHAIN, "there are too many servers one behind the other");
             end = next;
         }
-        let target = match &server.host {
-            Host::Name(name) if server.is_far => Target::named(name, server.port),
+        let target = match server.place() {
+            (Host::Name(name), port) if server.is_far => Target::named(&name, port),
             _ => Target::at(address.ip(), address.port()),
         };
         if log::shows_access() && server.via == Via::Chosen {
@@ -1238,6 +1285,23 @@ impl Core {
         } else {
             note!(Debug, "{} goes through {} to {target}", server.tag, next.tag);
         }
+        Ok((next, target))
+    }
+
+    /// Opens a way for datagrams to a server.
+    pub fn open_line(&mut self, server: &Server, address: SocketAddr, is_quic: bool) -> Result<Line> {
+        let (plan, seed) = (server.veils.as_ref(), self.dice());
+        if server.via == Via::Net {
+            return Line::open(address, &server.options, plan, is_quic, seed, Instant::now());
+        }
+        let (next, target) = self.way_through(server, address)?;
+        Ok(Line::inside(address, self.carry_datagrams(next, target)?, plan, seed))
+    }
+
+    /// Has another server carry a connection. It has one end of a pair of sockets, and a flow the other one, for
+    /// which that looks like an app.
+    fn go_through(&mut self, server: &Server, address: SocketAddr, owner: Token) -> Result<Try> {
+        let (next, target) = self.way_through(server, address)?;
         let (own, other) = Socket::pair(Domain::UNIX, Type::STREAM.nonblocking().cloexec(), None)?;
         let token = self.flows.reserve();
         let nobody = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0);
@@ -1289,7 +1353,7 @@ impl Core {
                     Some(error) => (*address, Err(error.into())),
                     None => (*address, Ok(*is_there || socket.peer_addr().is_ok())),
                 },
-                Try::Quic(quic) => (quic.address, self.meet(quic, conn.token)),
+                Try::Quic(quic) => (quic.line.address, self.meet(quic, conn.token)),
             };
             match is_there {
                 Ok(false) => at += 1,
@@ -1310,14 +1374,19 @@ impl Core {
                         }
                         Try::Quic(quic) => {
                             conn.h3().begin(quic)?;
-                            return self.secured(conn);
+                            let server = conn.server.clone();
+                            let carrier = server.transport.http().and_then(|http| http.carrier.as_ref());
+                            return match carrier.and_then(|carrier| carrier.login.as_ref()) {
+                                Some(login) => self.log_in(conn, login),
+                                None => self.secured(conn),
+                            };
                         }
                     }
                 }
                 Err(error) => {
                     // The words of the server speak for themselves.
                     let is_ours = error.is::<std::io::Error>();
-                    problem = Some(if is_ours { error.context(format!("connecting to {address}")) } else { error });
+                    problem = Some(if is_ours { error.context(connecting(&conn.server, address)) } else { error });
                     tries.remove(at);
                     conn.then = self.now;
                 }
@@ -1339,7 +1408,7 @@ impl Core {
         // Through another server it has no address of its own.
         let own = conn.socket()?.local_addr()?.as_socket();
         let own = own.unwrap_or(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0));
-        let peer = SocketAddr::new(conn.address.context("the server has no address")?, server.port);
+        let peer = SocketAddr::new(conn.address.context("the server has no address")?, server.place().1);
         conn.masks = Some(Box::new(Masks::new(&server.masks, own, peer, self.dice())));
         conn.phase = Phase::Disguise;
         self.disguise(conn)
@@ -1437,7 +1506,7 @@ impl Core {
     }
 
     /// From now on nobody else can read what we send.
-    fn secured(&mut self, conn: &mut Conn) -> Result<()> {
+    pub fn secured(&mut self, conn: &mut Conn) -> Result<()> {
         (conn.phase, conn.then, conn.timer.wake) = (Phase::Ready, 0, 0);
         conn.heard = self.now + self.asleep;
         if conn.is_shared() {

@@ -380,7 +380,7 @@ impl Core {
             flow.uploaded = count == Some(0);
             let count = count.unwrap_or(0);
             let bus = self.buses.get(flow.bus).context(GONE)?;
-            let first = Some(&flow.target).filter(|_| !flow.started);
+            let first = (!flow.started).then_some(&flow.target);
             write_data(&mut bus.queue, flow.seat, first, &self.wire[..count]);
             self.depart(flow.bus);
             let wire = mem::take(&mut self.wire);

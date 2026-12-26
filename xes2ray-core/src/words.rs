@@ -31,7 +31,7 @@ impl Value {
 }
 
 /// What was said before under a name, and who talks with whom.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Memory {
     saved: HashMap<Rc<str>, Vec<u8>>,
     places: Vec<(&'static str, u64)>,
@@ -61,6 +61,15 @@ impl Memory {
     fn save(&mut self, name: &Option<Rc<str>>, data: &[u8]) {
         if let Some(name) = name {
             self.saved.insert(name.clone(), data.to_vec());
+        }
+    }
+
+    /// Takes over what `items` have saved in another one.
+    pub fn learn(&mut self, other: &Self, items: &[Item]) {
+        for item in items {
+            if let Some(data) = item.save.as_ref().and_then(|name| other.saved.get(name)) {
+                self.save(&item.save, data);
+            }
         }
     }
 }
@@ -225,7 +234,7 @@ pub struct Item {
 }
 
 /// Bytes in one of the ways in which they can be written.
-fn bytes(value: &Json, kind: &Json) -> Result<Vec<u8>> {
+pub fn bytes(value: &Json, kind: &Json) -> Result<Vec<u8>> {
     let kind = text(kind, "array").to_lowercase();
     let made = match (kind.as_str(), value) {
         (_, Json::Null) => Some(Vec::new()),
@@ -314,6 +323,17 @@ impl Item {
 pub fn say(items: &[Item], memory: &mut Memory, dice: &mut Dice) -> Result<Vec<u8>> {
     let parts: Vec<_> = items.iter().map(|item| item.make(memory, dice)).collect::<Result<_>>()?;
     Ok(parts.concat())
+}
+
+/// How much `items` say. None if that is not always the same.
+pub fn length(items: &[Item]) -> Option<usize> {
+    let memory = Memory::default();
+    items.iter().map(|item| item.size(&memory).ok()).sum()
+}
+
+/// Whether something of what `items` say can be used again.
+pub fn remembers(items: &[Item]) -> bool {
+    items.iter().any(|item| item.save.is_some())
 }
 
 /// How much of `data` was said by `items`. None if it is something else.

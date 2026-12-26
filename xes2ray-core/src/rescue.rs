@@ -80,6 +80,7 @@ impl Core {
         // Nobody brings back what was taken out.
         self.flows.clean();
         self.buses.clean();
+        self.kcps.clean();
         self.conns.clean();
         self.pipes.clean();
         self.sessions.clean();
@@ -102,6 +103,11 @@ impl Core {
         }
         self.recover_flows(&named);
         self.recover_buses();
+        for token in self.kcps.tokens() {
+            let Some(kcp) = self.kcps.get(token) else { continue };
+            kcp.watch_again(&self.epoll, token)?;
+            self.again.push((crate::core::KCP, token));
+        }
         self.recover_conns(&named);
         for token in self.pipes.tokens() {
             let Some(pipe) = self.pipes.get(token) else { continue };
@@ -154,7 +160,8 @@ impl Core {
             }
         }
         for relay in self.relays.tokens() {
-            if !relays.contains(&relay) {
+            let is_inside = self.relays.get(relay).is_some_and(|relay| relay.line.is_some());
+            if !is_inside && !relays.contains(&relay) {
                 self.close_relay(relay);
             }
         }
@@ -162,6 +169,8 @@ impl Core {
 
     /// The connections that are left. Some have lost their flows.
     fn recover_conns(&mut self, named: &HashSet<Token>) {
+        let streams = self.kcps.tokens();
+        let owners: HashSet<_> = streams.into_iter().filter_map(|token| Some(self.kcps.get(token)?.owner)).collect();
         for token in self.conns.tokens() {
             let Some(conn) = self.conns.get(token) else { continue };
             for list in &mut conn.waiting {
@@ -174,6 +183,13 @@ impl Core {
             }
             if conn.flow != Token::default() && !self.flows.is_known(conn.flow) {
                 conn.broken.get_or_insert_with(|| anyhow!("its flow is lost"));
+            }
+            if conn.server.kcp.is_some()
+                && matches!(conn.phase, Phase::Connecting(_)) | conn.socket.is_some()
+                && !owners.contains(&token)
+            {
+                // An end would look as if the server had said everything.
+                conn.broken.get_or_insert_with(|| anyhow!("its stream is lost"));
             }
             if matches!(conn.phase, Phase::Naming) && !named.contains(&token) {
                 conn.broken.get_or_insert_with(|| anyhow!("nobody looks for its addresses"));
@@ -204,6 +220,7 @@ impl Core {
         arm!(conns, CONN);
         arm!(sessions, SESSION4);
         arm!(buses, crate::core::BUS);
+        arm!(kcps, crate::core::KCP);
         arm!(asks, crate::core::ASK);
         arm!(lookups, LOOKUP);
         self.keep_clean();

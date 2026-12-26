@@ -1,6 +1,8 @@
 //! What HTTP/3 needs of QPACK (RFC 9204). Neither side keeps a table of fields, so nothing has to wait for
 //! something else that was lost on the way.
 
+use std::str::FromStr;
+
 use anyhow::{Result, bail, ensure};
 
 use crate::hpack::{integer, number, string, text};
@@ -77,34 +79,67 @@ pub fn fields(fields: &[(&str, &str)]) -> Vec<u8> {
     out
 }
 
-/// What the fields of an answer say about its success. 0 means nothing.
-pub fn status(mut block: &[u8]) -> Result<u16> {
-    let answer = |index| ANSWERS.iter().find(|(known, _)| *known == index).map(|(_, status)| *status);
+/// A field of an answer: its number in the table, or its name.
+enum Name<'a> {
+    Known(usize),
+    Own(&'a [u8]),
+}
+
+/// Goes through the fields of an answer. They have no value if the table has that, too.
+fn walk(mut block: &[u8], mut hear: impl FnMut(Name, Option<&[u8]>)) -> Result<()> {
     ensure!(number(&mut block, 8)? == 0, UNKNOWN);
     number(&mut block, 7)?;
-    let (mut status, mut room) = (0, Vec::new());
+    let (mut names, mut values) = (Vec::new(), Vec::new());
     while let Some(&first) = block.first() {
-        let is_status = match first >> 4 {
+        let name = match first >> 4 {
             0b1100..=0b1111 => {
                 let index = number(&mut block, 6)?;
                 ensure!(index < ALL, UNKNOWN);
-                status = answer(index).unwrap_or(status);
+                hear(Name::Known(index), None);
                 continue;
             }
             0b0101 | 0b0111 => {
                 let index = number(&mut block, 4)?;
                 ensure!(index < ALL, UNKNOWN);
-                answer(index).is_some()
+                Name::Known(index)
             }
-            0b0010 | 0b0011 => text(&mut block, 3, &mut room)? == b":status",
+            0b0010 | 0b0011 => Name::Own(text(&mut block, 3, &mut names)?),
             _ => bail!(UNKNOWN),
         };
-        let value = text(&mut block, 7, &mut room)?;
-        if is_status {
-            status = std::str::from_utf8(value).ok().and_then(|value| value.parse().ok()).unwrap_or(0);
-        }
+        hear(name, Some(text(&mut block, 7, &mut values)?));
     }
+    Ok(())
+}
+
+/// Reads the number that a field has as its value.
+fn amount<T: FromStr>(value: &[u8]) -> Option<T> {
+    std::str::from_utf8(value).ok()?.parse().ok()
+}
+
+/// What the fields of an answer say about its success. 0 means nothing.
+pub fn status(block: &[u8]) -> Result<u16> {
+    let answer = |index| ANSWERS.iter().find(|(known, _)| *known == index).map(|(_, status)| *status);
+    let mut status = 0;
+    walk(block, |name, value| match (name, value) {
+        (Name::Known(index), None) => status = answer(index).unwrap_or(status),
+        (Name::Known(index), Some(value)) if answer(index).is_some() => status = amount(value).unwrap_or(0),
+        (Name::Own(b":status"), Some(value)) => status = amount(value).unwrap_or(0),
+        _ => {}
+    })?;
     Ok(status)
+}
+
+/// The number in a field that the table does not have. 0 if there is none.
+pub fn find(block: &[u8], wanted: &str) -> Result<u64> {
+    let mut found = 0;
+    walk(block, |name, value| {
+        if let (Name::Own(name), Some(value)) = (name, value)
+            && name == wanted.as_bytes()
+        {
+            found = amount(value).unwrap_or(0);
+        }
+    })?;
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -135,6 +170,9 @@ mod tests {
         assert_eq!(read(b"\x5f\x09\x03502"), Some(502));
         assert_eq!(read(b"\x27\x00:status\x03301"), Some(301));
         assert_eq!(read(b"\x2d\xb8\x84\x8d\x36\xa3\x82\x64\x01"), Some(301));
+        assert_eq!(find(b"\0\0\xd9\x27\x05speed-up\x0212\x24speed\x0299", "speed-up").ok(), None);
+        assert_eq!(find(b"\0\0\xd9\x27\x01speed-up\x0212\x25speed\x0299", "speed-up").unwrap(), 12);
+        assert_eq!(find(b"\0\0\xd9\x25speed\x0299", "speed-up").unwrap(), 0);
         // At the end there may be fields without a status.
         assert_eq!(read(b"\x23abc\x01x"), Some(0));
         // Neither of the tables that change exists.

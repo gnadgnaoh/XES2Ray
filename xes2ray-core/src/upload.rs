@@ -431,6 +431,12 @@ impl Core {
     fn send_over_quic(&mut self, conn: &mut Conn, flow: &mut Flow, http: &Http, carrier: &Carrier) -> Result<bool> {
         let packets = http.mode == Mode::Packets;
         let is_new = packets || flow.upload == 0;
+        if is_new && carrier.login.is_some() && !conn.may_open() {
+            // There may be a new stream only when one of the others ends, and nobody knows when that is.
+            conn.streams.most = conn.streams.list.len();
+            self.look_elsewhere(flow)?;
+            return Ok(false);
+        }
         if is_full(conn, flow) || packets && flow.posts.len() >= UPLOADS || is_new && !conn.may_open() {
             conn.wait(flow);
             return Ok(false);
@@ -477,9 +483,11 @@ impl Core {
         if is_new {
             let role = upload_role(http.mode);
             stream = conn.open(flow, role);
-            // Only then somebody wants to have it as a whole.
-            let body = if http.is_usual { Vec::new() } else { parts.concat() };
-            fields = self.fields(http, carrier, flow, role, packets.then_some(Upload { size, body: &body }));
+            if carrier.login.is_none() {
+                // Only then somebody wants to have it as a whole.
+                let body = if http.is_usual { Vec::new() } else { parts.concat() };
+                fields = self.fields(http, carrier, flow, role, packets.then_some(Upload { size, body: &body }));
+            }
             if packets {
                 flow.number += 1;
                 flow.posts.push_back(Some((conn.token, stream)));
@@ -491,12 +499,16 @@ impl Core {
             }
         }
         let mut out = Vec::with_capacity(fields.len() + all + 16);
-        if is_new {
+        if is_new && carrier.login.is_some() {
+            out.extend_from_slice(&h3::PLAIN);
+        } else if is_new {
             h3::head(&mut out, h3::HEADERS, fields.len());
             out.extend_from_slice(&fields);
         }
         if all > 0 {
-            h3::head(&mut out, h3::DATA, all);
+            if carrier.login.is_none() {
+                h3::head(&mut out, h3::DATA, all);
+            }
             parts.iter().for_each(|part| out.extend_from_slice(part));
         }
         conn.h3().write(stream, out, packets || flow.uploaded);

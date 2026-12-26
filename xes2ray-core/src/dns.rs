@@ -8,6 +8,9 @@ pub const A: u16 = 1;
 pub const AAAA: u16 = 28;
 /// What clients of a web server need to know before they connect (RFC 9460).
 pub const HTTPS: u16 = 65;
+/// Records that say where something is.
+pub const SRV: u16 = 33;
+pub const TXT: u16 = 16;
 const SOA: u16 = 6;
 const OPT: u16 = 41;
 /// An option without a meaning (RFC 7830).
@@ -130,7 +133,41 @@ pub struct Answer {
     pub addresses: Vec<IpAddr>,
     /// The keys that hide the name, if the question was about that.
     pub keys: Option<Vec<u8>>,
+    /// The same for places.
+    pub places: Vec<Place>,
     pub seconds: u32,
+}
+
+/// Where something is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    /// The smallest one comes first. Several with the same rank share the work.
+    pub rank: u16,
+    pub share: u16,
+    pub port: u16,
+    pub name: String,
+}
+
+/// The place in a record of the kind SRV, which begins at `at`.
+fn service(message: &[u8], at: usize) -> Option<Place> {
+    let number = |at| number(message, at);
+    Some(Place { rank: number(at)?, share: number(at + 2)?, port: number(at + 4)?, name: name(message, at + 6)?.0 })
+}
+
+/// The place in a record of the kind TXT, like `example.com:443`.
+fn written(mut body: &[u8]) -> Option<Place> {
+    let mut text = Vec::new();
+    while let Some((size, rest)) = body.split_first() {
+        let (part, rest) = rest.split_at_checked(usize::from(*size))?;
+        text.extend_from_slice(part);
+        body = rest;
+    }
+    let text = String::from_utf8(text).ok()?;
+    let (name, port) = text.trim().rsplit_once(':')?;
+    let inner = name.strip_prefix('[').and_then(|name| name.strip_suffix(']'));
+    let is_clear = inner.is_some() || !name.contains(':');
+    let port = port.parse().ok().filter(|port| *port > 0 && is_clear)?;
+    Some(Place { rank: 0, share: 0, port, name: inner.unwrap_or(name).to_lowercase() })
 }
 
 /// The keys in a record of the kind HTTPS.
@@ -165,7 +202,7 @@ pub fn read(message: &[u8], asked: &str, kind: u16) -> Result<Answer> {
         at = end + 4;
     }
     let (answers, authorities) = (number(message, 6).context(cut)?, number(message, 8).context(cut)?);
-    let (mut addresses, mut seconds, mut found_keys) = (Vec::new(), u32::MAX, None);
+    let (mut addresses, mut seconds, mut found_keys, mut places) = (Vec::new(), u32::MAX, None, Vec::new());
     let mut nothing = NOTHING;
     for number_ in 0..answers.saturating_add(authorities) {
         let read = || {
@@ -173,14 +210,14 @@ pub fn read(message: &[u8], asked: &str, kind: u16) -> Result<Answer> {
             let life = message.get(end + 4..end + 8)?;
             let size = usize::from(number(message, end + 8)?);
             let body = message.get(end + 10..end + 10 + size)?;
-            Some((number(message, end)?, u32::from_be_bytes(life.try_into().ok()?), body, end + 10 + size))
+            Some((number(message, end)?, u32::from_be_bytes(life.try_into().ok()?), body, end + 10))
         };
-        let Some((found, life, body, end)) = read() else {
+        let Some((found, life, body, begin)) = read() else {
             // It is enough to know some of the addresses.
-            ensure!(!addresses.is_empty() || found_keys.is_some(), cut);
+            ensure!(!addresses.is_empty() || found_keys.is_some() || !places.is_empty(), cut);
             break;
         };
-        at = end;
+        at = begin + body.len();
         if number_ < answers {
             let address = match (found, body.len()) {
                 _ if found != kind => None,
@@ -188,6 +225,14 @@ pub fn read(message: &[u8], asked: &str, kind: u16) -> Result<Answer> {
                 (AAAA, 16) => <[u8; 16]>::try_from(body).ok().map(IpAddr::from),
                 (HTTPS, _) => {
                     found_keys = found_keys.or_else(|| keys(body));
+                    None
+                }
+                (SRV, _) => {
+                    places.extend(service(message, begin));
+                    None
+                }
+                (TXT, _) => {
+                    places.extend(written(body));
                     None
                 }
                 _ => None,
@@ -200,10 +245,10 @@ pub fn read(message: &[u8], asked: &str, kind: u16) -> Result<Answer> {
         }
     }
     // Whoever says that there was no room for more may have found something.
-    let is_nothing = addresses.is_empty() && found_keys.is_none();
+    let is_nothing = addresses.is_empty() && found_keys.is_none() && places.is_empty();
     ensure!(!is_nothing || message[2] & 2 == 0, "there was no room for the answer");
     let seconds = if is_nothing { nothing } else { seconds };
-    Ok(Answer { code, addresses, keys: found_keys, seconds })
+    Ok(Answer { code, addresses, keys: found_keys, places, seconds })
 }
 
 #[cfg(test)]
@@ -245,6 +290,26 @@ mod tests {
         message.truncate(message.len() - 6);
         assert!(read(&message, "a.b", HTTPS).is_err());
         assert_eq!(keys(&body[..10]), None);
+    }
+
+    #[test]
+    fn records_say_where_something_is() {
+        let made = |kind: u16, bodies: &[&[u8]]| {
+            let mut message = ask(1, "a.b", kind, None).unwrap();
+            message.truncate(message.len() - 11);
+            (message[2], message[3], message[7], message[11]) = (0x81, 0x80, bodies.len() as u8, 0);
+            for body in bodies {
+                message.extend_from_slice(&[192, 12, 0, kind as u8, 0, 1, 0, 0, 0, 90, 0, body.len() as u8]);
+                message.extend_from_slice(body);
+            }
+            read(&message, "a.b", kind).unwrap()
+        };
+        let answer = made(SRV, &[&[0, 1, 0, 2, 1, 187, 1, b'C', 192, 14], &[0, 3, 0, 4, 0, 53, 0]]);
+        let place = |rank, share, port, name: &str| Place { rank, share, port, name: name.into() };
+        assert_eq!((answer.places, answer.seconds), (vec![place(1, 2, 443, "c.b"), place(3, 4, 53, "")], 90));
+        let answer =
+            made(TXT, &[b"\x05hello", b"\x07c.d:443", b"\x05[::1]\x03:53", b"\x05::1:5", b"\x04:444", b"\x09a"]);
+        assert_eq!(answer.places, [place(0, 0, 443, "c.d"), place(0, 0, 53, "::1"), place(0, 0, 444, "")]);
     }
 
     #[test]

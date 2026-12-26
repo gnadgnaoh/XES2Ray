@@ -26,6 +26,7 @@ use crate::api::Caller;
 use crate::config::{Config, Counter, Inbound, Kind, Options, Place, Server};
 use crate::conn::Conn;
 use crate::flow::{Flow, Near, Stage};
+use crate::kcp::Kcp;
 use crate::mux::Bus;
 use crate::names::{Ask, Lookup, Names, Origin};
 use crate::pipe::Pipe;
@@ -55,6 +56,8 @@ pub const CALLER: u64 = 9;
 pub const LOOKUP: u64 = 10;
 const SWEEP: u64 = 11;
 pub const BUS: u64 = 12;
+pub const KCP: u64 = 13;
+pub const KCP_END: u64 = 14;
 
 /// Milliseconds between two looks at what nobody uses any more.
 const SWEEP_TIME: u64 = 60_000;
@@ -129,6 +132,7 @@ pub struct Core {
 
     pub flows: Slab<Flow>,
     pub buses: Slab<Bus>,
+    pub kcps: Slab<Kcp>,
     pub conns: Slab<Conn>,
     pub pipes: Slab<Pipe>,
     pub sessions: Slab<Session>,
@@ -285,6 +289,7 @@ impl Core {
             direct_options: config.direct,
             flows: Slab::default(),
             buses: Slab::default(),
+            kcps: Slab::default(),
             conns: Slab::default(),
             pipes: Slab::default(),
             sessions: Slab::default(),
@@ -397,6 +402,10 @@ impl Core {
                 let Some(pipe) = self.pipes.get(token) else { return };
                 pipe.notice(kind == PEER, readable, writable, hangup);
             }
+            KCP | KCP_END => {
+                let Some(kcp) = self.kcps.get(token) else { return };
+                kcp.notice(kind == KCP_END, events);
+            }
             _ => {}
         }
         self.ready(kind, token);
@@ -412,6 +421,7 @@ impl Core {
             ASK => self.ask_ready(token),
             CALLER => self.serve_caller(token),
             LOOKUP => self.ask_next(token),
+            KCP | KCP_END => self.carry_on(token),
             _ => {}
         }
     }
@@ -481,6 +491,7 @@ impl Core {
                 ASK => self.asks.get(token).map(|ask| &mut ask.timer),
                 LOOKUP => self.lookups.get(token).map(|lookup| &mut lookup.timer),
                 BUS => self.buses.get(token).map(Bus::timer),
+                KCP => self.kcps.get(token).map(|kcp| &mut kcp.timer),
                 _ => None,
             };
             // Something else may have become more urgent since.
@@ -500,6 +511,7 @@ impl Core {
                 (CONN, true) => self.on(token, Self::too_late),
                 (ASK, true) => self.asks.release(token),
                 (BUS, _) => self.look_after(token),
+                (KCP, _) => self.carry_on(token),
                 (FLOW, _) if wakes => self.flow_ready(token),
                 (CONN, _) if wakes => self.on(token, Self::advance),
                 (SESSION4, _) if wakes => self.stop_looking(token),

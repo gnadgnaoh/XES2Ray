@@ -53,7 +53,7 @@ pub fn tls(settings: &Value, name: &str, transport: &Transport) -> Result<Config
     let wanted = protocols(settings);
     let is_quic = transport.http().is_some_and(|http| http.carrier.is_some());
     let protocols = match transport {
-        _ if is_quic => wanted,
+        _ if is_quic => vec!["h3"],
         Transport::Raw if !wanted.is_empty() => wanted,
         Transport::WebSocket(_) | Transport::Upgrade(_) => vec!["http/1.1"],
         // A browser always says the same, and then the server chooses.

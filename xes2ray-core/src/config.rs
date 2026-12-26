@@ -3,7 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use quinn_proto::congestion::{BbrConfig, NewRenoConfig};
-use quinn_proto::{TransportConfig, VarInt};
+use quinn_proto::congestion::{BbrConfig, ControllerFactory, NewRenoConfig};
+use quinn_proto::{MtuDiscoveryConfig, TransportConfig, VarInt};
 use ring::digest::{self, SHA1_FOR_LEGACY_USE_ONLY};
 use serde_json::{Value, json};
 use socket2::{Socket, TcpKeepalive};
@@ -28,9 +28,10 @@ use crate::mimic::Mimic;
 use crate::quic::LEAST_ROOM;
 use crate::route::{self, Names, Nets, Rule, Rules, Way};
 use crate::security::{protocols, reality, tls};
+use crate::signs::Sign;
 use crate::slab::Token;
 use crate::{crypt, dns, handshake, mux};
-use crate::{h2, qpack, sys};
+use crate::{h2, kcp, pace, qpack, sys, veil};
 
 /// Where the settings of QUIC are.
 const QUIC: &str = "finalmask.quicParams";
@@ -180,9 +181,20 @@ impl Counter {
     }
 }
 
+#[derive(Clone)]
 pub enum Host {
     Address(IpAddr),
     Name(Rc<str>),
+}
+
+impl fmt::Display for Host {
+    fn fmt(&self, out: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Address(IpAddr::V6(ip)) => write!(out, "[{ip}]"),
+            Self::Address(ip) => ip.fmt(out),
+            Self::Name(name) => name.fmt(out),
+        }
+    }
 }
 
 /// How an app's data gets into requests of HTTP/2 or HTTP/3.
@@ -205,9 +217,21 @@ pub struct Carrier {
     pub idle: Duration,
     /// Milliseconds for which a connection with requests may be quiet.
     pub beat: u64,
+    /// How much the server may send on all streams and on one of them before somebody takes it.
+    pub windows: (u64, u64),
     /// The name of the host, and the fields that are the same in all requests.
     pub authority: Vec<u8>,
     pub constant: Vec<u8>,
+    /// Only for a server of Hysteria, which has streams instead of requests.
+    pub login: Option<Login>,
+}
+
+/// What a server of Hysteria hears first.
+pub struct Login {
+    pub auth: String,
+    /// How many bytes we want to send and to receive in a second. 0 leaves it to the network.
+    pub up: u64,
+    pub down: u64,
 }
 
 /// XHTTP and gRPC.
@@ -341,8 +365,10 @@ pub enum Via {
 /// An outbound that leads to a server.
 pub struct Server {
     pub tag: String,
+    /// Where it is, unless DNS says something else.
     pub host: Host,
     pub port: u16,
+    pub sign: Option<Sign>,
     pub id: [u8; 16],
     pub vision: Option<Vision>,
     /// The encryption of VLESS itself.
@@ -354,8 +380,11 @@ pub struct Server {
     /// How many connections are ready for new flows as long as there are some.
     pub ready: usize,
     pub transport: Transport,
-    /// What connections of TCP look like from outside.
+    /// How streams over datagrams work, if TCP is not used.
+    pub kcp: Option<Rc<kcp::Plan>>,
+    /// What connections of TCP look like from outside, and what datagrams do.
     pub masks: Rc<[Mask]>,
+    pub veils: Option<Rc<veil::Plan>>,
     /// Where answers come from, if that is another server.
     pub down: Option<Rc<Server>>,
     /// The server speaks only HTTP/1.1.
@@ -467,13 +496,6 @@ pub fn only(value: &Value, place: &str, known: &[&str]) -> Result<()> {
         };
         ensure!(is_off || known.contains(&name.as_str()), "{place}.{name} needs Xray");
     }
-    Ok(())
-}
-
-/// Refuses a setting that is none of the usual ones.
-fn usual(value: &Value, place: &str, name: &str, known: &[&str]) -> Result<()> {
-    let found = text(&value[name], known[0]);
-    ensure!(known.iter().any(|known| found.eq_ignore_ascii_case(known)), "{place}.{name} {found} needs Xray");
     Ok(())
 }
 
@@ -778,6 +800,8 @@ fn server(outbound: &Value) -> Result<Server> {
         "grpcSettings",
         "xhttpSettings",
         "splithttpSettings",
+        "kcpSettings",
+        "hysteriaSettings",
         "finalmask",
         "sockopt",
     ];
@@ -797,6 +821,18 @@ fn server(outbound: &Value) -> Result<Server> {
     };
     let is_secure = security != "none";
     let name = text(&own["serverName"], address);
+    let mut sockets = stream["sockopt"].clone();
+    let via = match sockets.as_object_mut().and_then(|parts| parts.remove("dialerProxy")) {
+        Some(Value::String(tag)) if !tag.is_empty() => Via::Tag(tag),
+        _ => Via::Net,
+    };
+    let wanted = sockets.as_object_mut().and_then(|parts| parts.remove("addressPortStrategy")).unwrap_or_default();
+    let sign = Sign::read(text(&wanted, ""), &host)?;
+    let sockets = &sockets;
+    // Those for the other protocol do not matter, but wrong ones are wrong.
+    let veils = veil::Plan::read(&stream["finalmask"]["udp"])?;
+    // How much longer datagrams get, if somebody can find out how long they may be.
+    let growth = veils.as_ref().map_or(Some(0), |plan| plan.growth()).filter(|_| via == Via::Net);
     let network = text(&stream["network"], text(&stream["method"], "raw"));
     let mut down = None;
     let transport = match network {
@@ -809,6 +845,7 @@ fn server(outbound: &Value) -> Result<Server> {
                 other => bail!("rawSettings.header.type {other} needs Xray"),
             }
         }
+        "kcp" | "mkcp" if !is_real => Transport::Raw,
         "ws" | "websocket" if !is_real => {
             let own = &stream["wsSettings"];
             only(own, "wsSettings", &["path", "host", "headers", "heartbeatPeriod"])?;
@@ -826,7 +863,7 @@ fn server(outbound: &Value) -> Result<Server> {
         "xhttp" | "splithttp" => {
             // Only then Xray takes HTTP/3, too.
             let is_quic = !is_real && protocols(own) == ["h3"];
-            let params = is_quic.then(|| &stream["finalmask"]["quicParams"]);
+            let params = is_quic.then_some((&stream["finalmask"]["quicParams"], growth));
             let own = if stream["xhttpSettings"].is_object() {
                 &stream["xhttpSettings"]
             } else {
@@ -838,13 +875,18 @@ fn server(outbound: &Value) -> Result<Server> {
             }
             Transport::Http(Box::new(http(&own, name, is_real, params)?))
         }
+        "hysteria" if security == "tls" => {
+            let params = (&stream["finalmask"]["quicParams"], growth);
+            Transport::Http(Box::new(hysteria(&stream["hysteriaSettings"], params)?))
+        }
         _ => bail!("streamSettings.network {network} with the security {security} needs Xray"),
     };
+    let kcp = matches!(network, "kcp" | "mkcp").then(|| kcp::Plan::read(&stream["kcpSettings"])).transpose()?;
     let flow = text(&settings["flow"], "");
     let vision = match (flow, &transport) {
         ("", _) => None,
         ("xtls-rprx-vision" | "xtls-rprx-vision-udp443", transport)
-            if crypt.is_some() || is_secure && matches!(transport, Transport::Raw) =>
+            if crypt.is_some() || is_secure && kcp.is_none() && matches!(transport, Transport::Raw) =>
         {
             let seed: Vec<_> = list(&settings["testseed"])
                 .map(|one| number(one, 0).map(|one| one as usize))
@@ -863,22 +905,14 @@ fn server(outbound: &Value) -> Result<Server> {
 
     // It may be different, which shows when the first connection is there.
     let is_old = !is_secure || protocols(own) == ["http/1.1"] && text(&own["fingerprint"], "") == "unsafe";
-    let old_web = is_old && transport.http().is_some_and(|http| http.mode != Mode::Grpc);
+    let old_web = is_old && transport.http().is_some_and(|http| http.mode != Mode::Grpc && http.carrier.is_none());
 
-    let mut sockets = stream["sockopt"].clone();
-    let via = match sockets.as_object_mut().and_then(|parts| parts.remove("dialerProxy")) {
-        Some(Value::String(tag)) if !tag.is_empty() => Via::Tag(tag),
-        _ => Via::Net,
-    };
-    let sockets = &sockets;
     let families = text(&sockets["domainStrategy"], "AsIs").to_lowercase();
     let eyes = &sockets["happyEyeballs"];
     only(eyes, "sockopt.happyEyeballs", &["prioritizeIPv6", "interleave", "tryDelayMs", "maxConcurrentTry"])?;
     let is_quic = transport.http().is_some_and(|http| http.carrier.is_some());
-    // Those for the other protocol do not matter.
-    let masks = if is_quic { Rc::default() } else { Mask::read(&stream["finalmask"]["tcp"])? };
-    ensure!(!is_quic || list(&stream["finalmask"]["udp"]).next().is_none(), "finalmask.udp needs Xray");
-    ensure!(!is_quic || via == Via::Net, "sockopt.dialerProxy with HTTP/3 needs Xray");
+    let is_tcp = !is_quic && kcp.is_none();
+    let masks = if is_tcp { Mask::read(&stream["finalmask"]["tcp"])? } else { Rc::default() };
     let mut options = options(sockets, "sockopt")?;
     options.from = match text(&outbound["sendThrough"], "") {
         "" => None,
@@ -888,6 +922,7 @@ fn server(outbound: &Value) -> Result<Server> {
         tag: outbound["tag"].as_str().unwrap_or_default().to_owned(),
         host,
         port,
+        sign,
         id: user(settings["id"].as_str().context("there is no id")?).context("settings.id")?,
         vision,
         crypt,
@@ -895,7 +930,9 @@ fn server(outbound: &Value) -> Result<Server> {
         finds: Finds::read(text(&outbound["targetStrategy"], "")).context("targetStrategy")?,
         ready: number(&settings["testpre"], 0)?.min(32) as usize,
         transport,
+        kcp: kcp.map(Rc::new),
         masks,
+        veils,
         down,
         old_web: Cell::new(old_web),
         tls: tls.map(Rc::new),
@@ -924,7 +961,7 @@ fn own_addresses(text: &str) -> Result<(IpAddr, u8)> {
 }
 
 /// An address with the same first `bits` as `ip`. The others come from `dice`.
-fn any_of(ip: IpAddr, bits: u8, dice: u128) -> IpAddr {
+pub fn any_of(ip: IpAddr, bits: u8, dice: u128) -> IpAddr {
     let mask = |all: u32| u128::MAX.checked_shl(all - u32::from(bits)).unwrap_or(0);
     match ip {
         IpAddr::V4(ip) => {
@@ -1127,10 +1164,14 @@ fn grpc(settings: &Value, name: &str) -> Result<Http> {
     })
 }
 
-/// How connections over QUIC work, with what the user wants to have otherwise.
-fn quic(params: &Value) -> Result<(TransportConfig, Duration, u64)> {
+/// How connections over QUIC work, with what the user wants to have otherwise. Datagrams get longer by `growth`
+/// on their way, if that is known.
+fn quic((params, growth): (&Value, Option<usize>), auth: Option<&str>) -> Result<Carrier> {
     let known = [
         "congestion",
+        "brutalUp",
+        "brutalDown",
+        "brutalDisableLossCompensation",
         "bbrProfile",
         "debug",
         "initStreamReceiveWindow",
@@ -1148,19 +1189,36 @@ fn quic(params: &Value) -> Result<(TransportConfig, Duration, u64)> {
         "disableStatelessReset",
     ];
     only(params, QUIC, &known)?;
-    usual(params, QUIC, "congestion", &["bbr", "reno"])?;
+    let (up, down) = (speed(&params["brutalUp"], "brutalUp")?, speed(&params["brutalDown"], "brutalDown")?);
+    let is_plain = auth.is_some();
+    let way = text(&params["congestion"], "").to_lowercase();
+    // How fast it is from the beginning, and how fast it gets if the server agrees.
+    let (first, then) = match way.as_str() {
+        "bbr" | "reno" => (0, 0),
+        "" | "brutal" if is_plain => (0, up),
+        "" => (0, 0),
+        "force-brutal" => {
+            ensure!(up > 0, "{QUIC}: force-brutal needs brutalUp");
+            (up, 0)
+        }
+        "brutal" => bail!("{QUIC}.congestion: brutal is only for hysteria. Here it is force-brutal, bbr or reno"),
+        other => bail!("{QUIC}.congestion {other} does not exist"),
+    };
     // Zero leaves it to us.
     let amount = |name: &str, or: u64| number(&params[name], 0).map(|number| if number == 0 { or } else { number });
-    let window = |first: &str, last: &str, or: u32| -> Result<VarInt> {
-        let size = amount(last, amount(first, or.into())?)?.clamp(16 << 10, 1 << 30);
-        Ok(VarInt::from_u32(size as u32))
+    let window = |first: &str, last: &str, or: u32| -> Result<u32> {
+        Ok(amount(last, amount(first, or.into())?)?.clamp(16 << 10, 1 << 30) as u32)
     };
-    let idle = Duration::from_secs(amount("maxIdleTimeout", 300)?.clamp(4, 600));
+    let usual = if is_plain { (20 << 20, 8 << 20) } else { (h2::CONNECTION_WINDOW, h2::STREAM_WINDOW) };
+    let all = window("initConnectionReceiveWindow", "maxConnectionReceiveWindow", usual.0)?;
+    let each = window("initStreamReceiveWindow", "maxStreamReceiveWindow", usual.1)?;
+    let idle = amount("maxIdleTimeout", if is_plain { 30 } else { 300 })?.clamp(4, 600);
+    let idle = Duration::from_secs(idle);
     let mut made = TransportConfig::default();
     made.max_concurrent_bidi_streams(0u32.into())
         .max_concurrent_uni_streams(103u32.into())
-        .stream_receive_window(window("initStreamReceiveWindow", "maxStreamReceiveWindow", h2::STREAM_WINDOW)?)
-        .receive_window(window("initConnectionReceiveWindow", "maxConnectionReceiveWindow", h2::CONNECTION_WINDOW)?)
+        .stream_receive_window(VarInt::from_u32(each))
+        .receive_window(VarInt::from_u32(all))
         .send_window(LEAST_ROOM)
         .max_idle_timeout(Some(idle.try_into()?))
         // Until it is known, as in Chrome. If the first packet is lost, it is sent again after three times that.
@@ -1168,19 +1226,72 @@ fn quic(params: &Value) -> Result<(TransportConfig, Duration, u64)> {
         .allow_spin(false)
         .datagram_receive_buffer_size(None)
         .enable_segmentation_offload(params["disableGSO"] != true);
-    if params["disablePathMTUDiscovery"] == true {
-        made.mtu_discovery_config(None);
-    }
-    if text(&params["congestion"], "bbr").eq_ignore_ascii_case("reno") {
-        made.congestion_controller_factory(Arc::new(NewRenoConfig::default()));
+    made.mtu_discovery_config(growth.filter(|_| params["disablePathMTUDiscovery"] != true).map(|growth| {
+        let mut looks = MtuDiscoveryConfig::default();
+        looks.upper_bound(1452usize.saturating_sub(growth).max(1200) as u16);
+        looks
+    }));
+    let usual: Arc<dyn ControllerFactory + Send + Sync> = if way == "reno" {
+        Arc::new(NewRenoConfig::default())
     } else {
         // Others take every lost packet for a full queue, which makes them slow in mobile networks. The usual
         // beginning is too much for a slow one of them.
         let mut bbr = BbrConfig::default();
         bbr.initial_window(64 * 1200);
-        made.congestion_controller_factory(Arc::new(bbr));
+        Arc::new(bbr)
+    };
+    let makes_up = params["brutalDisableLossCompensation"] != true;
+    made.congestion_controller_factory(if first.max(then) > 0 {
+        Arc::new(pace::Factory { usual, wanted: first, makes_up })
+    } else {
+        usual
+    });
+    Ok(Carrier {
+        transport: Arc::new(made),
+        idle,
+        beat: amount("keepAlivePeriod", 10)?.clamp(2, 60) * 1000,
+        windows: (all.into(), each.into()),
+        authority: Vec::new(),
+        constant: Vec::new(),
+        login: auth.map(|auth| Login { auth: auth.to_owned(), up: then, down }),
+    })
+}
+
+/// Bytes in a second from something like "100 mbps", which means bits.
+fn speed(value: &Value, name: &str) -> Result<u64> {
+    let text = match value {
+        Value::Null => String::new(),
+        Value::String(text) => text.trim().to_lowercase(),
+        other => other.to_string(),
+    };
+    if text.is_empty() {
+        return Ok(0);
     }
-    Ok((made, idle, amount("keepAlivePeriod", 10)?.clamp(2, 60) * 1000))
+    let (amount, unit) =
+        text.split_at(text.find(|letter: char| !letter.is_ascii_digit() && letter != '.').unwrap_or(text.len()));
+    let times = match unit.trim() {
+        "" | "b" | "bps" => 1u64,
+        "k" | "kb" | "kbps" => 1 << 10,
+        "m" | "mb" | "mbps" => 1 << 20,
+        "g" | "gb" | "gbps" => 1 << 30,
+        "t" | "tb" | "tbps" => 1 << 40,
+        unit => bail!("{QUIC}.{name}: nobody knows the unit {unit}"),
+    };
+    let amount: f64 = amount.parse().with_context(|| format!("{QUIC}.{name} is not a speed"))?;
+    let speed = (amount * times as f64) as u64 / 8;
+    ensure!(speed == 0 || speed >= 65_536, "{QUIC}.{name} must be at least 65536 bytes per second");
+    Ok(speed)
+}
+
+/// A connection to which a server of Hysteria lets us in, and then streams with nothing around what they carry.
+fn hysteria(settings: &Value, params: (&Value, Option<usize>)) -> Result<Http> {
+    // The time for datagrams is for another protocol, and the masquerade for servers.
+    only(settings, "hysteriaSettings", &["version", "auth", "udpIdleTimeout", "masquerade"])?;
+    ensure!(number(&settings["version"], 0)? == 2, "hysteriaSettings.version must be 2");
+    let auth = text(&settings["auth"], "");
+    ensure!(auth.len() < 4096 && !auth.contains(['\r', '\n', '\0']), "hysteriaSettings.auth is not possible");
+    let usual = json!({ "mode": "stream-one", "xmux": { "maxConnections": 1 } });
+    Ok(Http { carrier: Some(quic(params, Some(auth))?), ..http(&usual, "hysteria", false, None)? })
 }
 
 /// The settings of XHTTP. Those in `extra` come from elsewhere, and take the place of nearly all the others.
@@ -1241,7 +1352,7 @@ fn habits(settings: &Value, mode: Mode, fields: Vec<(String, String)>) -> Result
 }
 
 /// Requests of XHTTP. `params` are for QUIC, if they go over that.
-pub fn http(settings: &Value, name: &str, is_real: bool, params: Option<&Value>) -> Result<Http> {
+pub fn http(settings: &Value, name: &str, is_real: bool, params: Option<(&Value, Option<usize>)>) -> Result<Http> {
     let known = [
         "host",
         "path",
@@ -1337,12 +1448,10 @@ pub fn http(settings: &Value, name: &str, is_real: bool, params: Option<&Value>)
     let padding = range(&settings["xPaddingBytes"], (100, 1000))?;
     ensure!(padding.0 <= padding.1 && padding.1 <= 4000, "xhttpSettings.xPaddingBytes is wrong or too much");
     let most = range(&settings["scMaxEachPostBytes"], (1_000_000, 1_000_000))?;
-    let carrier = params.map(quic).transpose()?.map(|(transport, idle, beat)| Carrier {
-        transport: Arc::new(transport),
-        idle,
-        beat,
+    let carrier = params.map(|params| quic(params, None)).transpose()?.map(|carrier| Carrier {
         authority: qpack::fields(&[(":authority", &origin)]),
         constant: qpack::fields(&fields),
+        ..carrier
     });
     // Servers take only so much in front of the body.
     let room = number(&settings["serverMaxHeaderBytes"], 8192)?.clamp(4096, 14_000) as usize;
@@ -1578,7 +1687,8 @@ mod tests {
     fn what_only_xray_can_do_is_refused() {
         let tls = |settings: Value| json!({ "network": "raw", "security": "tls", "tlsSettings": settings });
         for stream in [
-            json!({ "network": "kcp" }),
+            json!({ "network": "kcp", "security": "reality" }),
+            json!({ "network": "hysteria", "hysteriaSettings": { "version": 2 } }),
             json!({ "network": "ws", "security": "reality" }),
             json!({ "network": "raw", "rawSettings": { "header": { "type": "srtp" } } }),
             json!({ "network": "raw", "finalmask": { "tcp": [{ "type": "xmc" }] } }),
@@ -1714,11 +1824,42 @@ mod tests {
             Some(30_000)
         );
         assert_eq!(beat(json!(["h3", "h2"]), json!({ "congestion": "bbr" })), None);
-        for params in [json!({ "congestion": "force-brutal" }), json!({ "brutalUp": "10 mbps" })] {
-            let error = made(json!(["h3"]), params).err().unwrap();
-            assert!(format!("{error:#}").contains("needs Xray"), "{error:#}");
+        assert!(made(json!(["h3"]), json!({ "congestion": "Force-Brutal", "brutalUp": "10 mbps" })).is_ok());
+        for params in [
+            json!({ "congestion": "force-brutal" }),
+            json!({ "congestion": "brutal", "brutalUp": "10 mbps" }),
+            json!({ "brutalDown": "500 kbps" }),
+            json!({ "maxIdleTimeout": "x" }),
+        ] {
+            assert!(made(json!(["h3"]), params.clone()).is_err(), "{params}");
         }
-        assert!(made(json!(["h3"]), json!({ "maxIdleTimeout": "x" })).is_err());
+    }
+
+    #[test]
+    fn hysteria_begins_with_a_login() {
+        let made = |settings: Value, params: Value| {
+            let stream = json!({
+                "network": "hysteria", "security": "tls",
+                "hysteriaSettings": settings, "finalmask": { "quicParams": params },
+            });
+            server(&with(stream))
+        };
+        let of = |params| {
+            let made = made(json!({ "version": 2, "auth": "word" }), params).unwrap();
+            let carrier = made.transport.http().unwrap().carrier.as_ref().unwrap();
+            let login = carrier.login.as_ref().unwrap();
+            assert!(login.auth == "word" && !made.old_web.get());
+            (login.up, login.down, carrier.idle.as_secs(), carrier.windows)
+        };
+        assert_eq!(of(Value::Null), (0, 0, 30, (20 << 20, 8 << 20)));
+        let speeds = json!({ "brutalUp": "100 mbps", "brutalDown": "1.5gb", "maxIdleTimeout": 60 });
+        assert_eq!(of(speeds), (100 << 17, 3 << 26, 60, (20 << 20, 8 << 20)));
+        // These are up to us alone, so the server is not asked.
+        assert_eq!(of(json!({ "congestion": "force-brutal", "brutalUp": 800_000 })).0, 0);
+        assert_eq!(of(json!({ "congestion": "bbr", "brutalUp": "1 tbps" })).0, 0);
+        assert!(made(json!({ "version": 1 }), Value::Null).is_err());
+        assert!(made(json!({ "version": 2, "auth": "a\r\nb" }), Value::Null).is_err());
+        assert!(made(json!({ "version": 2 }), json!({ "brutalUp": "1 mile" })).is_err());
     }
 
     #[test]

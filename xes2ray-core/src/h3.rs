@@ -8,12 +8,13 @@ use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use quinn_proto::{ConnectionError, Dir, Event, Side, StreamEvent, StreamId};
 
-use crate::conn::{Conn, Role};
+use crate::config::{Carrier, Login};
+use crate::conn::{Conn, Phase, Role};
 use crate::core::{CONN, Core};
-use crate::h2::{CONNECTION_WINDOW, STREAM_WINDOW};
 use crate::hpack::Outcome;
 use crate::qpack;
 use crate::quic::{CANCELLED, DONE, End, Heard, Quic};
+use crate::slab::Token;
 use crate::sniff::Reader;
 
 // Frames, and streams that are not for a request. Some of the numbers are the same.
@@ -30,6 +31,11 @@ const TABLES: [u64; 2] = [2, 3];
 const UNKNOWN_STREAM: u64 = 0x103;
 /// The most fields of an answer, as Chrome allows it.
 const FIELDS: usize = 256 << 10;
+/// Whether a server of Hysteria lets us in, and how fast it can take something.
+const WELCOME: u16 = 233;
+const THEIR_SPEED: &str = "hysteria-cc-rx";
+/// In front of a stream for a server of Hysteria.
+pub const PLAIN: [u8; 2] = [0x44, 0x01];
 const GONE: &str = "there is no connection";
 /// What is read from one stream before the others have their turn.
 const PART: usize = 256 << 10;
@@ -141,6 +147,8 @@ struct Request {
     is_finished: bool,
     /// The app does not take what is there.
     is_held: bool,
+    /// There are no frames, but only data.
+    is_plain: bool,
 }
 
 /// A stream that the server has opened, and what it is for as soon as that is known.
@@ -167,6 +175,10 @@ pub struct H3 {
     /// life for the last time.
     pub beat: u64,
     beaten: u64,
+    /// How much the server may send on all streams and on one of them before somebody takes it.
+    windows: (u64, u64),
+    /// There are no requests any more. New streams carry only what somebody says.
+    pub is_plain: bool,
 }
 
 /// Our requests have numbers from 1 on.
@@ -179,7 +191,7 @@ fn number_of(id: StreamId) -> Option<u32> {
 }
 
 impl H3 {
-    pub fn new(beat: u64) -> Self {
+    pub fn new(carrier: &Carrier) -> Self {
         Self {
             quic: None,
             ready: None,
@@ -187,8 +199,10 @@ impl H3 {
             others: Vec::new(),
             readable: Vec::new(),
             hears: false,
-            beat,
+            beat: carrier.beat,
             beaten: 0,
+            windows: carrier.windows,
+            is_plain: false,
         }
     }
 
@@ -242,6 +256,7 @@ impl H3 {
             is_last: false,
             is_finished: false,
             is_held: false,
+            is_plain: self.is_plain,
         });
     }
 
@@ -318,7 +333,8 @@ impl H3 {
     fn make_room(&mut self) {
         let held = self.requests.iter().filter(|request| request.is_held).count() as u64;
         if let Some(quic) = &mut self.quic {
-            quic.allow(u64::from(CONNECTION_WINDOW) + (held * u64::from(STREAM_WINDOW)).min(MOST_HELD));
+            let (all, each) = self.windows;
+            quic.allow(all + (held * each).min(MOST_HELD));
         }
     }
 
@@ -332,6 +348,11 @@ impl H3 {
     pub fn is_readable(&self) -> bool {
         !self.readable.is_empty()
     }
+}
+
+/// One of 62 letters and digits.
+fn letter(dice: u64) -> char {
+    char::from(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"[(dice % 62) as usize])
 }
 
 impl Core {
@@ -348,7 +369,7 @@ impl Core {
                 self.hear_from(conn, heard.size);
             }
         }
-        if !conn.readable && conn.is_strange(now) {
+        if !conn.readable && conn.is_open() && conn.is_strange(now) {
             self.suspect(conn)?;
         }
         let (mut lost, mut is_free, mut free) = (None, false, Vec::new());
@@ -417,6 +438,50 @@ impl Core {
         Ok(())
     }
 
+    /// Tells a server of Hysteria who we are. Before it has answered, it takes nothing else.
+    pub fn log_in(&mut self, conn: &mut Conn, login: &Login) -> Result<()> {
+        conn.phase = Phase::Login;
+        ensure!(conn.may_open(), "the server allows no streams");
+        let padding: String = (0..256 + self.dice() % 1792).map(|_| letter(self.dice())).collect();
+        let down = login.down.to_string();
+        let mut fields = qpack::BEGIN.to_vec();
+        qpack::known(&mut fields, qpack::POST);
+        qpack::known(&mut fields, qpack::HTTPS);
+        let own = [
+            (":authority", "hysteria"),
+            ("hysteria-auth", &login.auth),
+            (THEIR_SPEED, &down),
+            ("hysteria-padding", &padding),
+        ];
+        qpack::field(&mut fields, qpack::PATH, b"/auth");
+        fields.extend(qpack::fields(&own));
+        let mut out = Vec::with_capacity(fields.len() + 16);
+        head(&mut out, HEADERS, fields.len());
+        out.append(&mut fields);
+        let number = conn.open_own();
+        conn.h3().write(number, out, true);
+        Ok(())
+    }
+
+    fn logged_in(&mut self, conn: &mut Conn, number: u32, fields: &[u8]) -> Result<()> {
+        let status = qpack::status(fields)?;
+        if status < 200 {
+            return Ok(());
+        }
+        ensure!(status == WELCOME, "the server does not let us in (hysteriaSettings.auth), it answers with {status}");
+        conn.cancel(number, Token::default());
+        let server = conn.server.clone();
+        let login = server.transport.http().and_then(|http| http.carrier.as_ref()?.login.as_ref());
+        let up = login.map_or(0, |login| login.up);
+        let theirs = qpack::find(fields, THEIR_SPEED)?;
+        let h3 = conn.h3();
+        h3.is_plain = true;
+        if let Some(pace) = h3.quic()?.pace.as_ref().filter(|_| up > 0) {
+            pace.set(if theirs > 0 { up.min(theirs) } else { up });
+        }
+        self.secured(conn)
+    }
+
     fn read_requests(&mut self, conn: &mut Conn) -> Result<()> {
         for number in mem::take(&mut conn.h3().readable) {
             self.read_request(conn, number)?;
@@ -431,13 +496,20 @@ impl Core {
     fn read_request(&mut self, conn: &mut Conn, number: u32) -> Result<()> {
         let h3 = conn.h3();
         let Some(request) = h3.find(number).filter(|request| !request.is_held) else { return Ok(()) };
-        let (mut frames, mut parts) = (mem::take(&mut request.frames), Vec::new());
+        let (mut frames, mut parts, is_plain) = (mem::take(&mut request.frames), Vec::new(), request.is_plain);
         let end = h3.quic()?.read(stream(number), PART, &mut parts);
         for data in &parts {
             let mut data = &data[..];
+            if is_plain {
+                self.body(conn, number, data);
+                continue;
+            }
             while let Some(frame) = frames.next(&mut data)? {
                 match frame {
                     Frame::Data(data) => self.body(conn, number, data),
+                    Frame::Fields(fields) if matches!(conn.phase, Phase::Login) => {
+                        self.logged_in(conn, number, &fields)?;
+                    }
                     Frame::Fields(fields) => {
                         self.deliver(conn);
                         self.judge(conn, number, Outcome { status: qpack::status(&fields)?, code: None }, false);
@@ -524,7 +596,7 @@ impl Core {
     pub fn flush_quic(&mut self, conn: &mut Conn) -> Result<()> {
         let (now, time, token) = (Instant::now(), self.now + self.asleep, conn.token);
         let (is_used, heard, then) = (!conn.streams.list.is_empty(), conn.heard, conn.then);
-        let is_sure = !conn.held;
+        let is_sure = !conn.held && conn.is_open();
         let h3 = conn.h3();
         let is_quiet = is_used && time >= heard.max(h3.beaten) + h3.beat;
         let quic = h3.quic.as_mut().context(GONE)?;

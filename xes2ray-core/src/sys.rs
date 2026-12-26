@@ -12,6 +12,8 @@ pub const OUT: u32 = libc::EPOLLOUT as u32;
 pub const WHILE_IN: u32 = libc::EPOLLIN as u32;
 pub const HANGUP: u32 = (libc::EPOLLRDHUP | libc::EPOLLHUP | libc::EPOLLERR) as u32;
 pub const ERROR: u32 = libc::EPOLLERR as u32;
+/// Nobody is at the other end any more.
+pub const GONE: u32 = (libc::EPOLLHUP | libc::EPOLLERR) as u32;
 
 const IP_TRANSPARENT: i32 = 19;
 const IPV6_TRANSPARENT: i32 = 75;
@@ -189,8 +191,6 @@ pub struct Datagram {
     /// Where it wanted to go, if the socket [knows](transparent) that.
     pub to: Option<SocketAddr>,
     pub size: usize,
-    /// How large each datagram is if these are [several](joins_datagrams).
-    pub each: usize,
 }
 
 impl Batch {
@@ -221,6 +221,16 @@ impl Batch {
 
     /// None if it was cut, or comes from nowhere.
     pub fn get(&self, at: usize) -> Option<Datagram> {
+        let (size, _, to) = self.look(at)?;
+        Some(Datagram { from: address(&self.froms[at])?, to, size })
+    }
+
+    /// The size, and how large each datagram is if there are [several](joins_datagrams). None if it was cut.
+    pub fn measure(&self, at: usize) -> Option<(usize, usize)> {
+        self.look(at).map(|(size, each, _)| (size, each))
+    }
+
+    fn look(&self, at: usize) -> Option<(usize, usize, Option<SocketAddr>)> {
         let head = &self.heads[at];
         if head.msg_hdr.msg_flags & libc::MSG_TRUNC != 0 {
             return None;
@@ -246,7 +256,7 @@ impl Batch {
             }
             control = unsafe { libc::CMSG_NXTHDR(&head.msg_hdr, control) };
         }
-        Some(Datagram { from: address(&self.froms[at])?, to, size, each })
+        Some((size, each, to))
     }
 }
 
@@ -298,12 +308,28 @@ pub fn keep_more(socket: &impl AsRawFd, count: i32) {
     }
 }
 
-/// Sends `data` as datagrams that are `each` long. The last one may be shorter.
-pub fn send_cut(to: &impl AsRawFd, data: &[u8], each: usize) -> io::Result<Option<usize>> {
+/// Has the kernel take so much until the other side has read it, if it lets us.
+pub fn hold_more(socket: &impl AsRawFd, count: i32) {
+    if set(socket, libc::SOL_SOCKET, libc::SO_SNDBUFFORCE, &count).is_err() {
+        let _ = set(socket, libc::SOL_SOCKET, libc::SO_SNDBUF, &count);
+    }
+}
+
+/// Sends `data` as datagrams that are `each` long. The last one may be shorter. They go to `place` if the socket
+/// is not connected.
+pub fn send_cut(
+    to: &impl AsRawFd,
+    data: &[u8],
+    each: usize,
+    place: Option<&socket2::SockAddr>,
+) -> io::Result<Option<usize>> {
     let mut parts = [part(data)];
     let mut control = [0u64; 4];
     let mut message: libc::msghdr = unsafe { mem::zeroed() };
     (message.msg_iov, message.msg_iovlen) = (parts.as_mut_ptr(), 1);
+    if let Some(place) = place {
+        (message.msg_name, message.msg_namelen) = (place.as_ptr().cast_mut().cast(), place.len());
+    }
     if each < data.len() {
         message.msg_control = control.as_mut_ptr().cast();
         message.msg_controllen = unsafe { libc::CMSG_SPACE(size_of::<u16>() as u32) } as _;

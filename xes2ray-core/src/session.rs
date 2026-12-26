@@ -8,11 +8,13 @@ use std::collections::HashMap;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, RawFd};
+use std::rc::Rc;
 
 use anyhow::{Context, Result, bail, ensure};
 use ring::rand::SecureRandom;
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
+use crate::config::Server;
 use crate::core::{self, Core, FLOW, RELAY, SESSION4, SESSION6, Timer};
 use crate::flow::{Flow, Near, SHARED, UDP, read_socks_address, socks_address, write_address};
 use crate::mux;
@@ -38,6 +40,8 @@ const QUIET_VOICE: u64 = 60_000;
 /// More of them at once are too many.
 const SESSIONS: usize = 4096;
 const VOICES: usize = 1024;
+/// What our own datagrams may take on their way to the server that carries them.
+const HELD_INSIDE: i32 = 1 << 20;
 
 // What a frame of a shared flow says about its session.
 const NEW: u8 = 1;
@@ -76,6 +80,8 @@ pub struct Relay {
     /// If the app had to log in, only the first one that comes here may stay.
     client: Option<SocketAddr>,
     is_private: bool,
+    /// Its datagrams are our own ones for another server, which this one carries.
+    pub line: Option<(Rc<Server>, Target)>,
 }
 
 /// The first datagrams of a connection over QUIC wait until it is clear which name they are for.
@@ -109,6 +115,8 @@ pub struct Session {
     door: usize,
     back: Back,
     client: SocketAddr,
+    /// If it has to be another one than all others have.
+    server: Option<Rc<Server>>,
     courses: HashMap<Target, Course>,
     looks: Vec<Look>,
     /// The flow that several courses share, and what the server knows this session by. With that it finds
@@ -184,6 +192,16 @@ fn read_frame(frame: &[u8], shared: bool) -> Result<Option<(Option<SocketAddr>, 
     Ok(Some((from, &rest[2..])))
 }
 
+/// Whether a server is not for datagrams to this port.
+fn refuses(server: &Server, port: u16) -> bool {
+    port == 443
+        && match server.mux.as_ref().map(|plan| plan.quic) {
+            Some(mux::Quic::Refused) => true,
+            Some(mux::Quic::Together) => false,
+            _ => server.vision.is_some_and(|vision| !vision.takes_quic),
+        }
+}
+
 impl Core {
     // From the apps
 
@@ -229,6 +247,7 @@ impl Core {
             door,
             back,
             client,
+            server: None,
             courses: HashMap::new(),
             looks: Vec::new(),
             shared: Token::default(),
@@ -261,7 +280,7 @@ impl Core {
 
     fn find_road(&mut self, session: &Session, target: &Target) -> Road {
         let mut way = self.rules.way(&self.doors[session.door].tag, "", true, target);
-        if way == Way::Proxy && self.is_refused(target.port) {
+        if way == Way::Proxy && self.chosen.as_ref().is_some_and(|server| refuses(server, target.port)) {
             way = Way::Block;
         }
         self.tell("udp", session.client, target, session.door, way);
@@ -269,16 +288,6 @@ impl Core {
             (Way::Proxy, _) => Road::Proxy,
             (Way::Direct, Some(ip)) => Road::Direct(SocketAddr::new(ip, target.port)),
             _ => Road::Nowhere,
-        }
-    }
-
-    /// Whether the server is not for datagrams to this port.
-    fn is_refused(&self, port: u16) -> bool {
-        let Some(server) = self.chosen.as_ref().filter(|_| port == 443) else { return false };
-        match server.mux.as_ref().map(|plan| plan.quic) {
-            Some(mux::Quic::Refused) => true,
-            Some(mux::Quic::Together) => false,
-            _ => server.vision.is_some_and(|vision| !vision.takes_quic),
         }
     }
 
@@ -354,7 +363,7 @@ impl Core {
         let course = session.courses.get_mut(target).context("nobody knows it")?;
         let (mut flow, mut id) = (course.flow, None);
         if self.flows.get(flow).is_none() {
-            let server = self.chosen.clone().context("there is no server")?;
+            let server = session.server.clone().or_else(|| self.chosen.clone()).context("there is no server")?;
             let mut goal = course.target.clone();
             goal.by_address |= goal.ip.is_some_and(|ip| server.finds.as_ref().is_some_and(|finds| finds.fits(ip)));
             let is_alone = match &server.mux {
@@ -393,7 +402,7 @@ impl Core {
     fn open_flow(&mut self, near: Token, session: &Session, target: Target, command: u8, alone: bool) -> Result<Token> {
         let token = self.flows.reserve();
         let mut flow = Flow::new(token, Near::Session(near), session.door, session.client, target, self.now);
-        flow.alone = alone;
+        (flow.alone, flow.server) = (alone, session.server.clone());
         if let Err(error) = self.send_to_server(&mut flow, command) {
             self.flows.release(token);
             return Err(error);
@@ -519,7 +528,7 @@ impl Core {
                 Ok(unsafe { sys::send_datagrams(&voice.socket, client, &datagrams) }?)
             }),
             Back::Relay(token) => self.relays.get(token).context("its socket is gone").and_then(|relay| {
-                let head = socks_address([0; 3], from);
+                let head = if relay.line.is_some() { Vec::new() } else { socks_address([0; 3], from) };
                 let datagrams: Vec<_> = datagrams.iter().map(|data| [part(&head), *data]).collect();
                 Ok(unsafe { sys::send_datagrams(&relay.socket, client, &datagrams) }?)
             }),
@@ -573,8 +582,41 @@ impl Core {
             return Err(error.into());
         }
         let is_private = !self.doors[flow.door].accounts.is_empty();
-        self.relays.put(token, Box::new(Relay { socket, door: flow.door, client: None, is_private }));
+        let relay = Relay { socket, door: flow.door, client: None, is_private, line: None };
+        self.relays.put(token, Box::new(relay));
         Ok((token, address))
+    }
+
+    /// Has a server carry datagrams of our own to `target`. They go into the socket that this returns.
+    pub fn carry_datagrams(&mut self, server: Rc<Server>, target: Target) -> Result<Socket> {
+        ensure!(!refuses(&server, target.port), "{} takes no datagrams to port {}", server.tag, target.port);
+        let (own, socket) = Socket::pair(Domain::UNIX, Type::SEQPACKET.nonblocking().cloexec(), None)?;
+        for end in [&own, &socket] {
+            sys::hold_more(end, HELD_INSIDE);
+        }
+        let token = self.relays.reserve();
+        if let Err(error) = self.epoll.add(&socket, sys::WHILE_IN, token.pack(RELAY)) {
+            self.relays.release(token);
+            return Err(error.into());
+        }
+        let line = Some((server, target));
+        self.relays.put(token, Box::new(Relay { socket, door: 0, client: None, is_private: false, line }));
+        self.keep_clean();
+        Ok(own)
+    }
+
+    /// Sends a datagram of our own through the server that is there for it.
+    fn carry(&mut self, relay: Token, server: &Rc<Server>, target: &Target, data: &[u8]) {
+        let (back, nobody) = (Back::Relay(relay), SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0));
+        let known = self.clients.get(&(relay, nobody)).copied().filter(|token| self.sessions.get(*token).is_some());
+        let Some(token) = known.or_else(|| self.open_session(0, back, nobody)) else { return };
+        let Some(mut session) = self.sessions.take(token) else { return };
+        session.last = self.now;
+        session.server.get_or_insert_with(|| server.clone());
+        let new = || Course { road: Road::Proxy, target: target.clone(), flow: Token::default(), last: 0 };
+        session.courses.entry(target.clone()).or_insert_with(new).last = self.now;
+        self.travel(token, &mut session, target, Road::Proxy, data);
+        self.sessions.put(token, session);
     }
 
     /// Datagrams have come in at the socket of an association.
@@ -585,12 +627,26 @@ impl Core {
             (self.batch, self.inbox) = (Some(batch), inbox);
             return;
         };
-        let door = relay.door;
+        let (door, line) = (relay.door, relay.line.clone());
         let count = batch.receive(relay, &mut inbox, sys::SLOT).unwrap_or_else(|error| {
-            note!(Info, "datagrams of an association: {error}");
+            if line.is_none() {
+                note!(Info, "datagrams of an association: {error}");
+            }
             0
         });
         for slot in 0..count {
+            if let Some((server, target)) = &line {
+                match batch.measure(slot) {
+                    // Nobody is at the other end any more.
+                    Some((0, _)) => {
+                        self.close_relay(token);
+                        break;
+                    }
+                    Some((size, _)) => self.carry(token, server, target, &inbox[slot * sys::SLOT..][..size]),
+                    None => {}
+                }
+                continue;
+            }
             let Some(datagram) = batch.get(slot) else { continue };
             let Some(relay) = self.relays.get(token) else { break };
             if relay.is_private && *relay.client.get_or_insert(datagram.from) != datagram.from {
