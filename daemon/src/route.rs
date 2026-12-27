@@ -116,17 +116,21 @@ pub fn add_tokens(netlink: &mut Netlink) -> io::Result<()> {
 /// Sends marked packets to loopback, where TPROXY picks them up.
 pub fn add(netlink: &mut Netlink, family: Family, device: Option<u32>) -> io::Result<()> {
     create(netlink, proxy_route(libc::RTM_NEWROUTE, CREATE, family, device))?;
-    create(netlink, proxy_rule(libc::RTM_NEWRULE, CREATE, family))?;
-    // Old kernels ignore what they do not know instead of refusing it.
-    if rules(netlink, family)?.iter().any(Rule::is_ours) {
-        Ok(())
-    } else {
-        Err(io::Error::other("the kernel changed the routing rule"))
+    // Old kernels take the same rule any number of times.
+    if has_rule(netlink, family)? {
+        return Ok(());
     }
+    create(netlink, proxy_rule(libc::RTM_NEWRULE, CREATE, family))?;
+    // They also ignore what they do not know instead of refusing it.
+    if has_rule(netlink, family)? { Ok(()) } else { Err(io::Error::other("the kernel changed the routing rule")) }
+}
+
+fn has_rule(netlink: &mut Netlink, family: Family) -> io::Result<bool> {
+    Ok(rules(netlink, family)?.iter().any(Rule::is_ours))
 }
 
 pub fn remove(netlink: &mut Netlink, family: Family) -> io::Result<()> {
-    while rules(netlink, family)?.iter().any(Rule::is_ours) {
+    while has_rule(netlink, family)? {
         netlink.change(proxy_rule(libc::RTM_DELRULE, 0, family))?;
     }
     remove_ways(netlink, family)?;
@@ -148,7 +152,8 @@ pub fn remove_ways(netlink: &mut Netlink, family: Family) -> io::Result<()> {
 
 fn remove_route(netlink: &mut Netlink, route: Request) -> io::Result<()> {
     match netlink.change(route) {
-        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+        // It is not there. For IPv6 the kernel may then come upon one of its own, and does not let go of that.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ESRCH | libc::ENOENT)) => Ok(()),
         result => result,
     }
 }

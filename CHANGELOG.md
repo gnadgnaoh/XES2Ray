@@ -10,7 +10,7 @@ Bản chính thức đầu tiên.
 - **TUN và VPN:** sửa một lỗi hiếm khiến app phải chờ tới một phút mới biết kết nối đã kết thúc, nếu nó ngừng đọc đúng lúc bộ đệm vừa đầy.
 - **VPN:** khi nhiều kết nối cùng tải lên hết tốc lực, app khác không còn phải chờ 1–2 giây mới mở được kết nối, và tải lên cũng nhanh hơn.
 - **Máy cũ dùng nhân Linux 4.4:** IPv6 giờ đi được qua TPROXY và REDIRECT. Chọn BPF2SOCKS thì app tự chuyển sang TPROXY vì nhân này không chạy được nó, thay vì báo lỗi rồi dừng.
-- Máy nào không dùng được IPv6 ở một chế độ thì khi đổi sang chế độ khác, IPv6 được thử lại.
+- **Máy dùng nhân cũ hơn 4.9:** mỗi lần đổi mạng không còn để lại thêm một luật định tuyến thừa, và IPv6 vẫn chạy sau khi đổi từ TUN sang chế độ khác. Máy nào không dùng được IPv6 ở một chế độ thì khi đổi chế độ, IPv6 được thử lại.
 
 **Chọn tệp nào:** hầu hết điện thoại dùng `arm64-v8a`. Không rõ máy thuộc loại nào thì dùng `universal`. Module chỉ cần khi máy không cho app tự bật cùng máy.
 

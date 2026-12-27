@@ -1086,7 +1086,11 @@ fn other_modes(daemon: &mut Daemon) -> Vec<Check> {
             arrives("the system asks", BROWSER.looks_up(&fresh_name(), ADDRESS, "10.0.0.1"), A),
         ]);
     }
-    checks.push(expect("only what is needed goes on", eventually(helper_is_right)));
+    let rules = |family: &&str| output(&format!("ip {family} rule")).matches("9000:").count();
+    checks.extend([
+        expect("only what is needed goes on", eventually(helper_is_right)),
+        expect("there is one routing rule", families().iter().all(|family| rules(family) == 1)),
+    ]);
     checks
 }
 
