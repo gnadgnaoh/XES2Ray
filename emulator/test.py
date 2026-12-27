@@ -77,6 +77,12 @@ def is_on_wifi():
     return "inet " in root("ip -4 addr show wlan0")
 
 
+def network():
+    """Android's number for the one that apps use, if there is any."""
+    number = re.search(r"Active default network: (\d+)", shell("dumpsys connectivity"))
+    return number and number[1]
+
+
 def version():
     """The API level of Android, which may need a moment before it answers at all."""
     while not (answer := shell("getprop ro.build.version.sdk").strip()).isdigit():
@@ -548,6 +554,15 @@ def reports(mode, *more):
 def follows_networks():
     wifi("disable")
     step("it follows to the mobile network", until(is_proxied), situation)
+    # It comes back with the same address, but Android leads nothing there that belongs to the one before.
+    before = network()
+    root("svc data disable")
+    gone = until(lambda: not network())
+    root("svc data enable")
+    step("the mobile network goes and comes back", gone and until(lambda: network() not in (None, before), 60), network)
+    step("it goes on there", until(is_proxied), situation)
+    again = [is_proxied() for _ in range(5)]
+    step("nothing waits for the old one", all(again), lambda: f"{again} {situation()}")
     wifi("enable")
     time.sleep(8)
     step("it follows back to Wi-Fi", until(is_proxied), situation)
@@ -678,6 +693,7 @@ def with_bpf2socks():
         mode = "TPROXY"
         step("it takes a mode for old kernels", find(f"{mode} is in use") is not None, situation)
     if works(mode):
+        follows_networks()
         tap_again("Proxy")
         step("it can be switched off, too", until(lambda: not is_proxied()))
 
