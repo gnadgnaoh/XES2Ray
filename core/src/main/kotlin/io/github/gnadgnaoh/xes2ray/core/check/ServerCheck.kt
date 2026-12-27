@@ -28,7 +28,8 @@ internal class ServerCheck(private val connect: (limit: Int) -> Line) {
                 val country = later { through(server, PLACE, LIMIT / 2) { line -> LOCATION.find(line.ask("/cdn-cgi/trace"))?.groupValues?.last() } }
                 val ipv6 = later { through(server, IPV6, LIMIT / 2) { line -> line.ask("/generate_204") } }
                 val delay = later { List(3) { _ -> time { it.ask("/generate_204") } }.min() }
-                Check(at, opening, delay.get() ?: opening, country.get(), ipv6.get() != null)
+                // Something else may have held up all of the later answers.
+                Check(at, opening, minOf(opening, delay.get() ?: opening), country.get(), ipv6.get() != null)
             }
         } catch (_: IOException) {
             val late = System.currentTimeMillis() - at >= LIMIT
