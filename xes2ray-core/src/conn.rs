@@ -367,7 +367,7 @@ impl Conn {
 
     /// Whether anybody can use it at once.
     fn is_free(&self) -> bool {
-        self.is_open() && !self.leaving && self.users() == 0
+        self.is_open() && !self.leaving && self.broken.is_none() && self.users() == 0
     }
 
     /// Returns the number of a new request, which is still to be sent.
@@ -863,6 +863,7 @@ impl Core {
             conn.waiting[rank].push_back(token);
             Ok(())
         });
+        ensure!(self.conns.is_known(flow.conn), "the connection has just ended");
         // It may be ready already.
         self.again.push((FLOW, token));
         Ok(())
@@ -955,7 +956,8 @@ impl Core {
                 // If nobody uses it any more, it ends now.
                 self.again.push((CONN, *token));
             }
-            !conn.leaving
+            // One that is broken ends within this turn. Whoever took it now would wait for nothing.
+            !conn.leaving && conn.broken.is_none()
         });
         let mut problem = None;
         for is_last in [false, true] {
@@ -994,7 +996,11 @@ impl Core {
                     core.check(conn);
                     Ok(())
                 });
-                return Ok(token);
+                if self.conns.is_known(token) {
+                    return Ok(token);
+                }
+                // It has just ended.
+                return self.pick(server, http, pool);
             }
         }
         Err(problem.unwrap_or_else(|| anyhow!("there is no connection")))

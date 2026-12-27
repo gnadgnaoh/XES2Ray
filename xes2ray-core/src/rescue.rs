@@ -203,6 +203,44 @@ impl Core {
         }
     }
 
+    /// Looks for flows that wait for something that is gone, which would be for ever. Only for tests.
+    #[cfg(feature = "mistakes")]
+    pub fn audit(&mut self) {
+        let nobody = Token::default();
+        let mut waiting = HashSet::new();
+        for token in self.conns.tokens() {
+            let Some(conn) = self.conns.get(token) else { continue };
+            waiting.extend(conn.waiting.iter().flatten().map(|flow| (token, *flow)));
+        }
+        let queued: HashSet<_> = self.again.iter().filter(|(kind, _)| *kind == FLOW).map(|(_, token)| *token).collect();
+        for token in self.flows.tokens() {
+            let Some(flow) = self.flows.get(token) else { continue };
+            if flow.stage != Stage::Open || flow.rides || flow.timer.wake > self.now || queued.contains(&token) {
+                continue;
+            }
+            let (conn, lane, stream) = (flow.conn, flow.lane, flow.stream);
+            let speaks = !flow.uploaded && (flow.readable || flow.waiting);
+            let is_shared = flow.server.as_ref().is_some_and(|server| server.transport.http().is_some());
+            let what = if flow.waiting && !waiting.contains(&(lane, token)) {
+                "waits for a connection that does not know it"
+            } else if speaks && lane == nobody {
+                "has something to say, but no connection"
+            } else if is_shared && !flow.downloaded && conn != lane && stream == 0 && !waiting.contains(&(conn, token))
+            {
+                "waits for an answer it has not asked for"
+            } else if !flow.downloaded && stream != 0 && !self.conns.is_known(conn) {
+                "waits for an answer from a connection that is gone"
+            } else {
+                continue;
+            };
+            log::write(Some(Level::Error), format_args!("audit: a flow {what}"));
+            if let Some(flow) = self.flows.get(token) {
+                // Once is enough.
+                flow.timer.wake = u64::MAX;
+            }
+        }
+    }
+
     fn begin_timers(&mut self) -> Result<()> {
         self.forget_timers();
         macro_rules! arm {
