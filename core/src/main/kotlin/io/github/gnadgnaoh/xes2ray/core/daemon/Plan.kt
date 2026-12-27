@@ -37,8 +37,6 @@ data class Plan(
     val hotspot: Boolean,
     val ipv6: Boolean,
     val quic: Boolean,
-    /** TCP ports that never use the proxy. */
-    val directPorts: List<String>,
     /** Whether apps have no internet when the proxy fails. */
     val strict: Boolean,
     val autostart: Boolean,
@@ -81,7 +79,6 @@ data class Plan(
                 hotspot = settings.hotspot,
                 ipv6 = ipv6,
                 quic = (standIns + server).all(config::allowsQuic),
-                directPorts = if (settings.pushDirect) listOf(XrayConfig.PUSH_PORTS.replace('-', ':')) else emptyList(),
                 strict = settings.whenDown == WhenDown.Block,
                 autostart = settings.autostart,
             )

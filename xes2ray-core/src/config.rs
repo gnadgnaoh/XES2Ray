@@ -1574,9 +1574,10 @@ pub fn http(settings: &Value, name: &str, is_real: bool, params: Option<(&Value,
 }
 
 fn rule(value: &Value, ways: &[(String, Way)]) -> Result<(Rule, Way)> {
-    let known = ["type", "inboundTag", "user", "ip", "port", "domain", "network", "outboundTag", "balancerTag"];
+    let known =
+        ["type", "inboundTag", "user", "ip", "port", "domain", "network", "outboundTag", "balancerTag", "otherwise"];
     only(value, "rule", &known)?;
-    let way = match value["outboundTag"].as_str() {
+    let mut way = match value["outboundTag"].as_str() {
         None => Way::Proxy,
         Some(tag) => ways
             .iter()
@@ -1606,6 +1607,11 @@ fn rule(value: &Value, ways: &[(String, Way)]) -> Result<(Rule, Way)> {
         nets: is_set("ip").then(|| Nets::read(texts(&value["ip"]))).transpose()?,
         names: is_set("domain").then(|| Names::read(texts(&value["domain"]))).transpose()?,
     };
+    // Only Xray does not know this one. The other way is always the proxy.
+    if !value["otherwise"].is_null() {
+        ensure!(way == Way::Direct && rule.tcp && !rule.udp, "only connections that go directly have another way");
+        way = Way::Either;
+    }
     Ok((rule, way))
 }
 

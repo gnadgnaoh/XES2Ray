@@ -135,6 +135,8 @@ pub enum Way {
     /// Through this one of [Rules::chosen].
     Server(usize),
     Direct,
+    /// Directly if somebody answers there, otherwise through the server that is in use.
+    Either,
     /// It ends at once.
     Block,
     /// It stays quiet for a while.

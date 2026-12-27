@@ -6,10 +6,10 @@ use std::net::{IpAddr, Shutdown, SocketAddr};
 use std::os::fd::OwnedFd;
 use std::time::Duration;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, ensure};
 use socket2::SockRef;
 
-use crate::core::{self, APP, Core, PEER};
+use crate::core::{self, APP, Core, PEER, Timer};
 use crate::flow::{Flow, Near};
 use crate::note;
 use crate::rescue::stumble;
@@ -21,6 +21,11 @@ use crate::sys::{self, Epoll, part};
 const TURNS: usize = 4;
 /// The most that is moved at once.
 const STEP: usize = 128 << 10;
+
+/// So long somebody has to answer if there is another way.
+const PATIENCE: u64 = 3000;
+/// So long everyone takes that one at once if nobody has.
+const DETOUR: u64 = 600_000;
 
 struct End {
     socket: OwnedFd,
@@ -90,12 +95,23 @@ impl End {
     }
 }
 
+/// What goes another way if nobody answers here.
+struct Trial {
+    /// It has lent its socket.
+    flow: Box<Flow>,
+    /// How much the other end has got of what the app says. All of that is still in the socket.
+    said: usize,
+}
+
 /// A connection of an app, and the one to where it wants to go.
 pub struct Pipe {
     app: End,
     peer: End,
     open: bool,
     target: Target,
+    /// None if there is no other way, or no need for one.
+    trial: Option<Trial>,
+    pub timer: Timer,
     since: u64,
     pub last: u64,
     up: u64,
@@ -123,17 +139,57 @@ impl Pipe {
         self.app.ended || self.peer.ended
     }
 
-    /// Moves what there is. Returns whether there is more.
-    fn pump(&mut self, room: &mut [u8]) -> Result<bool> {
+    /// Whether somebody has accepted the connection.
+    fn is_open(&mut self) -> Result<bool> {
         if !self.open {
             let peer = SockRef::from(&self.peer.socket);
             if let Some(error) = peer.take_error()? {
                 return Err(error.into());
             }
-            if peer.peer_addr().is_err() {
+            self.open = peer.peer_addr().is_ok();
+        }
+        Ok(self.open)
+    }
+
+    /// Whether it stays here. As long as nobody has answered, this only passes on what the app says.
+    fn is_settled(&mut self, room: &mut [u8]) -> Result<bool> {
+        let Some(mut said) = self.trial.as_ref().map(|trial| trial.said) else { return Ok(true) };
+        // An app that has left, or has nothing more to say, would not get any further on the other way.
+        if !self.app.hangup {
+            if !self.is_open()? {
                 return Ok(false);
             }
-            self.open = true;
+            while self.app.readable && self.peer.writable {
+                let count = sys::peek(&self.app.socket, room)?.unwrap_or(0);
+                if count <= said {
+                    self.app.readable = false;
+                    break;
+                }
+                match unsafe { sys::send(&self.peer.socket, &[part(&room[said..count])], 0) }? {
+                    None => self.peer.writable = false,
+                    Some(count) => said += count,
+                }
+            }
+            let answer = if self.peer.readable { sys::peek(&self.peer.socket, &mut [0])? } else { None };
+            ensure!(answer != Some(0), "it was closed without an answer");
+            if answer.is_none() {
+                self.peer.readable = false;
+                self.trial.iter_mut().for_each(|trial| trial.said = said);
+                return Ok(false);
+            }
+        }
+        self.trial = None;
+        self.timer.deadline = 0;
+        sys::skip(&self.app.socket, said)?;
+        self.app.readable = true;
+        self.up += said as u64;
+        Ok(true)
+    }
+
+    /// Moves what there is. Returns whether there is more.
+    fn pump(&mut self, room: &mut [u8]) -> Result<bool> {
+        if !self.is_open()? {
+            return Ok(false);
         }
         let mut up = shift(&mut self.app, &mut self.peer, room)?;
         let mut down = (0, false);
@@ -178,39 +234,80 @@ fn shift(from: &mut End, to: &mut End, room: &mut [u8]) -> Result<(u64, bool)> {
 
 impl Core {
     /// Connects a flow with the address that it wants, without a server.
-    pub fn open_pipe(&mut self, flow: Box<Flow>, ip: IpAddr) {
-        let Flow { token, near, target, readable, hangup, since, .. } = *flow;
-        self.flows.release(token);
-        let Near::App(socket) = near else { return };
+    pub fn open_pipe(&mut self, mut flow: Box<Flow>, ip: IpAddr, has_other_way: bool) {
+        self.flows.release(flow.token);
+        let Near::App(socket) = mem::replace(&mut flow.near, Near::Probe) else { return };
+        let mut app = End::new(socket, flow.readable, true);
+        app.hangup = flow.hangup;
+        let (target, since) = (flow.target.clone(), flow.since);
+        let trial = has_other_way.then_some(Trial { flow, said: 0 });
         let address = SocketAddr::new(ip, target.port);
         let token = self.pipes.reserve();
         let made = core::connect(address, &self.direct_options).and_then(|peer| {
-            self.epoll.change(&socket, sys::IN | sys::OUT, token.pack(APP))?;
+            self.epoll.change(&app.socket, sys::IN | sys::OUT, token.pack(APP))?;
             self.epoll.add(&peer, sys::IN | sys::OUT, token.pack(PEER))?;
             Ok(OwnedFd::from(peer))
         });
-        match made {
-            Ok(peer) => {
-                let mut app = End::new(socket, readable, true);
-                app.hangup = hangup;
-                let peer = End::new(peer, false, false);
-                let pipe = Pipe { app, peer, open: false, target, since, last: self.now, up: 0, down: 0 };
+        match (made, trial) {
+            (Ok(peer), trial) => {
+                let mut timer = Timer::until(if has_other_way { self.now + PATIENCE } else { 0 });
+                self.arm(&mut timer, APP, token);
+                let (peer, last) = (End::new(peer, false, false), self.now);
+                let pipe = Pipe { app, peer, open: false, target, trial, timer, since, last, up: 0, down: 0 };
                 self.pipes.put(token, Box::new(pipe));
                 self.keep_clean();
             }
-            Err(error) => {
+            // This is no network at all, which says nothing about the next one.
+            (Err(error), Some(trial)) => self.take_other_way(token, trial, app, 0, &error),
+            (Err(error), None) => {
                 note!(Info, "{target} cannot be reached at {address}: {error:#}");
                 self.pipes.release(token);
-                let _ = SockRef::from(&socket).set_linger(Some(Duration::ZERO));
+                let _ = SockRef::from(&app.socket).set_linger(Some(Duration::ZERO));
             }
         }
+    }
+
+    /// Nobody has answered an app in time.
+    pub fn hear_nothing(&mut self, token: Token) {
+        let Some(mut pipe) = self.pipes.take(token) else { return };
+        match pipe.trial.take() {
+            // It has not said anything either. The time begins when it does.
+            Some(trial) if trial.said > 0 || !pipe.open => {
+                self.take_other_way(token, trial, pipe.app, DETOUR, &anyhow!("nobody answers"));
+            }
+            trial => {
+                (pipe.trial, pipe.timer.deadline) = (trial, 0);
+                self.pipes.put(token, pipe);
+            }
+        }
+    }
+
+    /// Has a connection go through the server, and all that follow within the next `time`.
+    fn take_other_way(&mut self, token: Token, trial: Trial, app: End, time: u64, why: &anyhow::Error) {
+        note!(Info, "{} cannot be reached directly, and goes through the server: {why:#}", trial.flow.target);
+        self.pipes.release(token);
+        self.detour = self.detour.max(self.now + time);
+        self.place_again(trial.flow, app.socket);
     }
 
     pub fn pump(&mut self, token: Token) {
         let Some(mut pipe) = self.pipes.take(token) else { return };
         stumble();
         let (up, down) = (pipe.up, pipe.down);
-        let result = pipe.pump(&mut self.inbox[..STEP]);
+        let result = match pipe.is_settled(&mut self.inbox[..STEP]) {
+            Ok(true) => pipe.pump(&mut self.inbox[..STEP]),
+            Ok(false) => {
+                if pipe.timer.deadline == 0 && pipe.trial.as_ref().is_some_and(|trial| trial.said > 0) {
+                    pipe.timer.deadline = self.now + PATIENCE;
+                    self.arm(&mut pipe.timer, APP, token);
+                }
+                return self.pipes.put(token, pipe);
+            }
+            Err(error) => match pipe.trial.take() {
+                Some(trial) => return self.take_other_way(token, trial, pipe.app, DETOUR, &error),
+                None => Err(error),
+            },
+        };
         let (up, down) = (pipe.up - up, pipe.down - down);
         self.direct.add(up as usize, down as usize);
         if up + down > 0 {
@@ -267,7 +364,31 @@ mod tests {
     fn pipe() -> (TcpStream, TcpStream, Pipe) {
         let ((app, near), (server, far)) = (pair(), pair());
         let target = Target::at(Ipv4Addr::LOCALHOST.into(), 80);
-        (app, server, Pipe { app: near, peer: far, open: true, target, since: 0, last: 0, up: 0, down: 0 })
+        let (trial, timer) = (None, Timer::default());
+        let pipe = Pipe { app: near, peer: far, open: true, target, trial, timer, since: 0, last: 0, up: 0, down: 0 };
+        (app, server, pipe)
+    }
+
+    /// The same for one that has another way.
+    fn trial() -> (TcpStream, TcpStream, Pipe) {
+        let (app, server, mut pipe) = pipe();
+        let nobody = (Ipv4Addr::LOCALHOST, 1).into();
+        let flow = Flow::new(Token::default(), Near::Probe, 0, nobody, pipe.target.clone(), 0);
+        pipe.trial = Some(Trial { flow: Box::new(flow), said: 0 });
+        (app, server, pipe)
+    }
+
+    /// What arrives there next, after something has come in at the end of the app, or at the other one.
+    fn hear(pipe: &mut Pipe, is_peer: bool, from: &mut TcpStream) -> (Result<bool>, Vec<u8>) {
+        thread::sleep(Duration::from_millis(5));
+        pipe.notice(is_peer, true, true, false);
+        let result = pipe.is_settled(&mut [0; 1000]);
+        thread::sleep(Duration::from_millis(5));
+        from.set_nonblocking(true).unwrap();
+        let mut heard = vec![0; 100];
+        let count = from.read(&mut heard).unwrap_or(0);
+        heard.truncate(count);
+        (result, heard)
     }
 
     /// Moves everything until it is over, and tells how that was.
@@ -318,6 +439,59 @@ mod tests {
         let mut answer = Vec::new();
         app.read_to_end(&mut answer).unwrap();
         assert_eq!(answer, [2; 5000]);
+    }
+
+    #[test]
+    fn whoever_answers_hears_everything_once() {
+        let (mut app, mut server, mut pipe) = trial();
+        pipe.peer.writable = true;
+        for words in [b"hello", b"again"] {
+            app.write_all(words).unwrap();
+            let (result, heard) = hear(&mut pipe, false, &mut server);
+            assert!(!result.unwrap() && heard == words);
+        }
+        app.write_all(b"more").unwrap();
+        server.write_all(b"yes").unwrap();
+        let (result, heard) = hear(&mut pipe, true, &mut server);
+        assert!(result.unwrap() && heard.is_empty() && pipe.up == 10);
+        pipe.pump(&mut [0; 1000]).unwrap();
+        let (mut last, mut answer) = ([0; 4], [0; 3]);
+        server.set_nonblocking(false).unwrap();
+        server.read_exact(&mut last).unwrap();
+        app.read_exact(&mut answer).unwrap();
+        assert_eq!((&last, &answer, pipe.up, pipe.down), (b"more", b"yes", 14, 3));
+    }
+
+    #[test]
+    fn without_an_answer_nothing_is_lost() {
+        let (mut app, mut server, mut pipe) = trial();
+        app.write_all(b"hello").unwrap();
+        assert_eq!(hear(&mut pipe, false, &mut server).1, b"hello");
+        drop(server);
+        let (result, heard) = hear(&mut pipe, true, &mut app);
+        assert!(result.is_err() && heard.is_empty() && pipe.trial.is_some());
+        app.write_all(b" again").unwrap();
+        thread::sleep(Duration::from_millis(5));
+        let mut room = [0; 100];
+        assert_eq!(sys::receive(&pipe.app.socket, &mut room).unwrap(), Some(11));
+    }
+
+    #[test]
+    fn an_app_that_has_said_everything_stays() {
+        let (mut app, mut server, mut pipe) = trial();
+        app.write_all(b"hello").unwrap();
+        app.shutdown(Shutdown::Write).unwrap();
+        thread::sleep(Duration::from_millis(5));
+        pipe.notice(false, true, true, true);
+        assert!(pipe.is_settled(&mut [0; 1000]).unwrap() && pipe.trial.is_none());
+        server.write_all(b"yes").unwrap();
+        thread::sleep(Duration::from_millis(5));
+        pipe.notice(true, true, true, false);
+        pipe.pump(&mut [0; 1000]).unwrap();
+        let (mut asked, mut answer) = (Vec::new(), [0; 3]);
+        server.read_to_end(&mut asked).unwrap();
+        app.read_exact(&mut answer).unwrap();
+        assert_eq!((&*asked, &answer), (&b"hello"[..], b"yes"));
     }
 
     #[test]

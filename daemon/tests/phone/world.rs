@@ -1,10 +1,11 @@
 //! The phone and what is around it, made of network namespaces.
 
 use std::collections::BTreeSet;
+use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -156,6 +157,7 @@ impl Phone {
         if groups.is_ok() {
             run("mount --move /run/phone /sys/fs/cgroup");
             run("mount -t bpf bpf /sys/fs/bpf");
+            Permissions::build();
             fs::write("/sys/fs/cgroup/cgroup.procs", "0").unwrap();
         }
         fs::create_dir_all("/data/adb").unwrap();
@@ -255,6 +257,49 @@ impl Phone {
             });
             SERVERS.set(servers).unwrap();
         });
+    }
+}
+
+/// What users may do, as netd remembers it since Android 17. Nine of them share a word, and 128 words are one value.
+pub struct Permissions(OwnedFd);
+
+impl Permissions {
+    const TABLE: &str = "/sys/fs/bpf/netd_shared/map_netd_uid_permission_chunk_map";
+
+    /// Someone who has a few of them, and shares a word with the core.
+    pub const NEIGHBOUR: u32 = 8640;
+    pub const FEW: u64 = 0b10;
+
+    /// Everything that the kernel is told here are numbers with 64 bits, sometimes two in one.
+    fn bpf(command: libc::c_int, attributes: &[u64]) -> io::Result<libc::c_int> {
+        let result = unsafe { libc::syscall(libc::SYS_bpf, command, attributes.as_ptr(), size_of_val(attributes)) };
+        if result < 0 { Err(io::Error::last_os_error()) } else { Ok(result as libc::c_int) }
+    }
+
+    fn build() {
+        const CREATE: [u64; 3] = [1 | 4 << 32, 1024 | 900 << 32, 0];
+        fs::create_dir(Path::new(Self::TABLE).parent().unwrap()).unwrap();
+        let table = unsafe { OwnedFd::from_raw_fd(Self::bpf(0, &CREATE).unwrap()) };
+        let path = CString::new(Self::TABLE).unwrap();
+        Self::bpf(6, &[path.as_ptr() as u64, table.as_raw_fd() as u64]).unwrap();
+        let mut words = [0_u64; 128];
+        words[Self::NEIGHBOUR as usize / 9 % 128] = Self::FEW << (Self::NEIGHBOUR % 9 * 7);
+        let key = Self::NEIGHBOUR / 1152;
+        let value = [table.as_raw_fd() as u64, &raw const key as u64, words.as_ptr() as u64, 0];
+        Self::bpf(2, &value).unwrap();
+    }
+
+    /// None if the kernel is too old for that.
+    pub fn open() -> Option<Self> {
+        let path = CString::new(Self::TABLE).unwrap();
+        let table = Self::bpf(7, &[path.as_ptr() as u64, 0]).ok()?;
+        Some(Self(unsafe { OwnedFd::from_raw_fd(table) }))
+    }
+
+    pub fn of(&self, user: u32) -> u64 {
+        let (key, mut words) = (user / 1152, [0_u64; 128]);
+        Self::bpf(1, &[self.0.as_raw_fd() as u64, &raw const key as u64, words.as_mut_ptr() as u64, 0]).unwrap();
+        words[user as usize / 9 % 128] >> (user % 9 * 7) & 0x7f
     }
 }
 

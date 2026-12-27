@@ -1,6 +1,6 @@
 {
   "a": {
-    "id": "648aafa697bf1608",
+    "id": "628f85e6ede0ed3a",
     "name": "a",
     "core": "xes2ray",
     "config": {
@@ -328,7 +328,8 @@
           {
             "outboundTag": "direct",
             "network": "tcp",
-            "port": "5228-5230"
+            "port": "5228-5230",
+            "otherwise": "proxy"
           },
           {
             "balancerTag": "proxy",
@@ -346,14 +347,11 @@
     "hotspot": false,
     "ipv6": true,
     "quic": true,
-    "directPorts": [
-      "5228:5230"
-    ],
     "strict": false,
     "autostart": false
   },
   "b": {
-    "id": "6e141c9312cac809",
+    "id": "6a27e418d4170c41",
     "name": "b",
     "core": "xes2ray",
     "config": {
@@ -681,7 +679,8 @@
           {
             "outboundTag": "direct",
             "network": "tcp",
-            "port": "5228-5230"
+            "port": "5228-5230",
+            "otherwise": "proxy"
           },
           {
             "balancerTag": "proxy",
@@ -699,14 +698,11 @@
     "hotspot": false,
     "ipv6": true,
     "quic": true,
-    "directPorts": [
-      "5228:5230"
-    ],
     "strict": false,
     "autostart": false
   },
   "named": {
-    "id": "24604117c4adaed6",
+    "id": "3e1415a321db1ab4",
     "name": "named",
     "core": "xes2ray",
     "config": {
@@ -1041,7 +1037,8 @@
           {
             "outboundTag": "direct",
             "network": "tcp",
-            "port": "5228-5230"
+            "port": "5228-5230",
+            "otherwise": "proxy"
           },
           {
             "balancerTag": "proxy",
@@ -1059,14 +1056,11 @@
     "hotspot": false,
     "ipv6": true,
     "quic": true,
-    "directPorts": [
-      "5228:5230"
-    ],
     "strict": false,
     "autostart": false
   },
   "careful": {
-    "id": "fd7bac0c37c18bed",
+    "id": "7be1affe24f5e7d4",
     "name": "a",
     "core": "xes2ray",
     "config": {
@@ -1401,7 +1395,8 @@
           {
             "outboundTag": "direct",
             "network": "tcp",
-            "port": "5228-5230"
+            "port": "5228-5230",
+            "otherwise": "proxy"
           },
           {
             "balancerTag": "proxy",
@@ -1419,14 +1414,11 @@
     "hotspot": false,
     "ipv6": false,
     "quic": false,
-    "directPorts": [
-      "5228:5230"
-    ],
     "strict": false,
     "autostart": false
   },
   "pair": {
-    "id": "a0a0353ec364ded8",
+    "id": "858cdcaa0dc8ddab",
     "name": "a",
     "core": "xes2ray",
     "config": {
@@ -1774,7 +1766,8 @@
           {
             "outboundTag": "direct",
             "network": "tcp",
-            "port": "5228-5230"
+            "port": "5228-5230",
+            "otherwise": "proxy"
           },
           {
             "balancerTag": "proxy",
@@ -1792,9 +1785,6 @@
     "hotspot": false,
     "ipv6": true,
     "quic": true,
-    "directPorts": [
-      "5228:5230"
-    ],
     "strict": false,
     "autostart": false
   }

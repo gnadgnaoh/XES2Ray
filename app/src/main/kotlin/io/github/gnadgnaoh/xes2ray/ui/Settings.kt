@@ -129,7 +129,10 @@ fun SettingsPage(model: Model, library: Library, go: (Place) -> Unit) {
                 ) { model.set { copy(ipv6 = it) } }
                 SwitchEntry(
                     t("Notifications go directly", "Thông báo đi thẳng"),
-                    t("Keeps Google's push connection out of the proxy, which saves battery", "Kết nối nhận thông báo của Google không đi qua proxy, đỡ hao pin"),
+                    t(
+                        "Keeps Google's push connection out of the proxy, which saves battery. On networks that do not let it through it uses the server.",
+                        "Kết nối nhận thông báo của Google không đi qua proxy, đỡ hao pin. Mạng nào chặn nó thì nó tự đi qua máy chủ.",
+                    ),
                     R.drawable.ic_notifications, settings.pushDirect,
                 ) { model.set { copy(pushDirect = it) } }
                 ChoiceEntry(
@@ -243,8 +246,8 @@ private fun modes() = listOf(
     Choice(
         Mode.Tun2socks, nameOf(Mode.Tun2socks),
         t(
-            "The same as TUN with ${nameOf(Core.Xes2ray)}. With Xray it puts hev-socks5-tunnel in between, which needs less power for downloads, but more for calls and games.",
-            "Với ${nameOf(Core.Xes2ray)} thì giống hệt TUN. Với Xray thì có thêm hev-socks5-tunnel ở giữa: tải xuống đỡ tốn pin hơn, gọi điện và chơi game thì tốn hơn.",
+            "The same as TUN with ${nameOf(Core.Xes2ray)}. Only the core Xray has two kinds: this one needs less power for downloads than its TUN, but more for calls and games.",
+            "Với ${nameOf(Core.Xes2ray)} thì giống hệt TUN. Chỉ lõi Xray mới có hai kiểu: so với TUN của Xray, kiểu này tải xuống đỡ tốn pin hơn, gọi điện và chơi game thì tốn hơn.",
         ),
     ),
     Choice(

@@ -7,10 +7,12 @@ use std::path::Path;
 
 use crate::sys;
 
+const BPF_MAP_LOOKUP_ELEM: libc::c_int = 1;
 const BPF_MAP_UPDATE_ELEM: libc::c_int = 2;
 const BPF_MAP_DELETE_ELEM: libc::c_int = 3;
 const BPF_PROG_LOAD: libc::c_int = 5;
 const BPF_OBJ_GET: libc::c_int = 7;
+const BPF_OBJ_GET_INFO_BY_FD: libc::c_int = 15;
 
 /// What the kernel asks a program when there is a packet.
 pub enum Question {
@@ -71,6 +73,39 @@ struct Element {
     key: u64,
     value: u64,
     flags: u64,
+}
+
+/// Copies what the table has for `key`. Without anything there `value` stays as it is.
+pub fn look(table: &OwnedFd, key: &[u8], value: &mut [u8]) -> io::Result<()> {
+    // The kernel does not ask how much room there is.
+    let sizes = sizes(table)?;
+    if sizes != [key.len(), value.len()] {
+        return Err(io::Error::other(format!("its keys and values have other sizes: {sizes:?}")));
+    }
+    let element = Element { table: file(table), key: key.as_ptr() as u64, value: value.as_mut_ptr() as u64, flags: 0 };
+    match sys::check(call(BPF_MAP_LOOKUP_ELEM, &element)) {
+        Err(e) if e.raw_os_error() != Some(libc::ENOENT) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// How long the keys of a table are, and its values.
+fn sizes(table: &OwnedFd) -> io::Result<[usize; 2]> {
+    #[repr(C)]
+    struct Attributes {
+        table: u32,
+        length: u32,
+        information: u64,
+    }
+    // Its kind, its number, and what is wanted here. More would follow.
+    let mut information = [0_u32; 4];
+    let attributes = Attributes {
+        table: table.as_raw_fd() as u32,
+        length: size_of_val(&information) as u32,
+        information: information.as_mut_ptr() as u64,
+    };
+    sys::check(call(BPF_OBJ_GET_INFO_BY_FD, &attributes))?;
+    Ok([information[2] as usize, information[3] as usize])
 }
 
 pub fn insert(table: &OwnedFd, key: &[u8], value: &[u8]) -> io::Result<()> {

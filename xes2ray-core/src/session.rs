@@ -286,7 +286,7 @@ impl Core {
         self.tell("udp", session.client, target, session.door, way);
         match (way, target.ip) {
             (Way::Proxy, _) => Road::Proxy,
-            (Way::Direct, Some(ip)) => Road::Direct(SocketAddr::new(ip, target.port)),
+            (Way::Direct | Way::Either, Some(ip)) => Road::Direct(SocketAddr::new(ip, target.port)),
             _ => Road::Nowhere,
         }
     }

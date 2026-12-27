@@ -926,9 +926,15 @@ impl Core {
             }
             let door = &self.doors[flow.door];
             let user = door.accounts.get(flow.user).map_or("", |(name, _)| name);
-            let way = self.rules.way(&door.tag, user, false, &flow.target);
-            if way == Way::Direct && self.find_address(&mut flow) {
+            let mut way = self.rules.way(&door.tag, user, false, &flow.target);
+            if way == Way::Either && self.now < self.detour {
+                way = Way::Proxy;
+            }
+            if matches!(way, Way::Direct | Way::Either) && self.find_address(&mut flow) {
                 return self.flows.put(token, flow);
+            }
+            if way == Way::Either && flow.target.ip.is_none() {
+                way = Way::Proxy;
             }
             let server = match way {
                 Way::Proxy => self.chosen.clone(),
@@ -952,14 +958,26 @@ impl Core {
                 flow.stage = Stage::Questions;
                 self.take_questions(&mut flow)
             }
-            (Way::Direct, Some(ip)) => return self.open_pipe(flow, ip),
-            (Way::Direct, None) => Err(anyhow!("its name has no address")),
+            (Way::Direct | Way::Either, Some(ip)) => return self.open_pipe(flow, ip, way == Way::Either),
+            (Way::Direct | Way::Either, None) => Err(anyhow!("its name has no address")),
             (Way::Block | Way::Silence | Way::Metrics, _) => Err(anyhow!("a rule forbids it")),
         };
         match result {
             Ok(()) => self.flows.put(token, flow),
             Err(error) => self.end(None, *flow, &error),
         }
+    }
+
+    /// Has a flow use the server in place of the way that it has tried. `socket` is the one of the app.
+    pub fn place_again(&mut self, mut flow: Box<Flow>, socket: OwnedFd) {
+        let token = self.flows.reserve();
+        (flow.token, flow.near, flow.timer) = (token, Near::App(socket), Timer::default());
+        (flow.way, flow.server, flow.readable) = (Some(Way::Proxy), self.chosen.clone(), true);
+        if let Err(error) = flow.watch_again(&self.epoll) {
+            return self.end(None, *flow, &error);
+        }
+        self.place(flow);
+        self.again.push((FLOW, token));
     }
 
     /// Someone has found the address where a flow wants to go, or there is none.

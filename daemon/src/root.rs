@@ -267,7 +267,6 @@ impl Root {
             hotspot: plan.hotspot,
             ipv6: plan.ipv6,
             quic: plan.quic,
-            direct_ports: plan.direct_ports.clone(),
         })
     }
 

@@ -98,9 +98,6 @@ pub struct Plan {
     pub hotspot: bool,
     pub ipv6: bool,
     pub quic: bool,
-    /// TCP ports that never use the proxy.
-    #[serde(default)]
-    pub direct_ports: Vec<String>,
     /// Without the proxy there is no internet.
     #[serde(default)]
     pub strict: bool,
@@ -130,7 +127,6 @@ impl fmt::Debug for Plan {
             .field("hotspot", &self.hotspot)
             .field("ipv6", &self.ipv6)
             .field("quic", &self.quic)
-            .field("direct_ports", &self.direct_ports)
             .field("strict", &self.strict)
             .field("autostart", &self.autostart)
             .finish_non_exhaustive()

@@ -260,6 +260,7 @@ impl Core {
         arm!(sessions, SESSION4);
         arm!(buses, crate::core::BUS);
         arm!(kcps, crate::core::KCP);
+        arm!(pipes, APP);
         arm!(asks, crate::core::ASK);
         arm!(lookups, LOOKUP);
         self.keep_clean();

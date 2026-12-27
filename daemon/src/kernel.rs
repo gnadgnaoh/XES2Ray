@@ -10,6 +10,7 @@ use crate::core::USER;
 use crate::firewall::{self, Entrance, Policy};
 use crate::netlink::Netlink;
 use crate::network::Network;
+use crate::permission;
 use crate::route::{self, Family, Rule};
 use crate::sys;
 use crate::tether;
@@ -77,6 +78,9 @@ impl Kernel {
         }
         match policy {
             Some((policy, network)) => {
+                if let Err(e) = permission::grant(USER) {
+                    warn!("the core cannot talk with everyone nearby: {e}");
+                }
                 let device = if policy.uses_device() { sys::index_of(DEVICE)? } else { None };
                 if self.device != Some(device) {
                     for family in Family::BOTH {

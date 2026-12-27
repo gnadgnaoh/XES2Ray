@@ -244,7 +244,8 @@ class XrayConfig(
             add(rule(BLOCK, "port" to 853))
             // In the other modes the firewall refuses it, so that this does not depend on the server.
             if (settings.mode in listOf(Mode.Bpf2socks, Mode.Vpn) && !servers.all(::allowsQuic)) add(rule(BLOCK_UDP, "network" to "udp", "port" to 443))
-            if (settings.pushDirect) add(rule(DIRECT, "network" to "tcp", "port" to PUSH_PORTS))
+            // Some networks only let the server through. Then our core takes that way, too.
+            if (settings.pushDirect) add(rule(DIRECT, "network" to "tcp", "port" to PUSH_PORTS, "otherwise" to PROXY))
             for (rule in settings.rules) if (rule.enabled) addAll(custom(rule))
             add(rule(PROXY, "network" to "tcp,udp"))
         }
@@ -280,7 +281,8 @@ class XrayConfig(
         json((if (target == PROXY) "balancerTag" else "outboundTag") to target, *conditions)
 
     companion object {
-        const val PUSH_PORTS = "5228-5230"
+        /** Where Google sends notifications from. */
+        private const val PUSH_PORTS = "5228-5230"
 
         /** Size of the packets in a VPN. */
         const val MTU = 1500

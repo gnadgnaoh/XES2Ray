@@ -187,7 +187,10 @@ impl Rule {
     /// Interface whose clients share the phone's connection, if netd made this rule for tethering.
     /// VPNs have a rule for incoming packets too, but that one leads to a fixed table.
     pub fn tethered(&self) -> Option<&str> {
-        (!self.input.is_empty() && self.input != "lo" && self.mask == 0 && self.table > 255).then_some(&self.input)
+        /// What modems by Qualcomm send through the phone's Wi-Fi comes in here. That is no hotspot.
+        const MODEM: &str = "r_rmnet";
+        let is_client = !self.input.is_empty() && self.input != "lo" && !self.input.starts_with(MODEM);
+        (is_client && self.mask == 0 && self.table > 255).then_some(&self.input)
     }
 
     /// Routing table for packets that have to leave through `interface`. Each network has its own.
@@ -297,6 +300,7 @@ mod tests {
         assert_eq!(rule(0, 0xffff, 1015, "lo").tethered(), None);
         assert_eq!(rule(0, 0, 97, "tun0").tethered(), None);
         assert_eq!(rule(0, 0, 1015, "").tethered(), None);
+        assert_eq!(rule(0, 0, 1015, "r_rmnet_data0").tethered(), None);
     }
 
     #[test]

@@ -1,5 +1,11 @@
 # Thay đổi
 
+## 0.4.2
+
+- **Hotspot trên Android 17:** Android chặn lõi trả lời những máy ở gần, nên máy bắt hotspot không có mạng ở chế độ TPROXY và REDIRECT, và máy chủ đặt trong nhà cũng không nối tới được. Khi có root, app giờ tự cấp quyền đó cho lõi.
+- **Thông báo đi thẳng:** mạng nào không cho kết nối nhận thông báo của Google đi thẳng, ví dụ SIM không có data, thì nó tự đi qua máy chủ.
+- Dữ liệu mà modem Qualcomm gửi nhờ Wi-Fi của máy không còn bị coi là của máy bắt hotspot.
+
 ## 0.4.1
 
 - App mở nhanh hơn: gói cài cho Android biết trước những phần cần khi mở app, và xếp chúng cạnh nhau.

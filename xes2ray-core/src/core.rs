@@ -135,6 +135,8 @@ pub struct Core {
     pub counters: Vec<(String, Rc<Counter>)>,
     pub direct: Rc<Counter>,
     pub direct_options: Options,
+    /// Until then nobody tries to go directly who has another way.
+    pub detour: u64,
 
     pub flows: Slab<Flow>,
     pub buses: Slab<Bus>,
@@ -298,6 +300,7 @@ impl Core {
             servers,
             direct: Rc::default(),
             direct_options: config.direct,
+            detour: 0,
             flows: Slab::default(),
             buses: Slab::default(),
             kcps: Slab::default(),
@@ -515,6 +518,7 @@ impl Core {
                     continue;
                 }
                 FLOW => self.flows.get(token).map(|flow| &mut flow.timer),
+                APP => self.pipes.get(token).map(|pipe| &mut pipe.timer),
                 CONN => self.conns.get(token).map(|conn| &mut conn.timer),
                 SESSION4 => self.sessions.get(token).map(|session| &mut session.timer),
                 ASK => self.asks.get(token).map(|ask| &mut ask.timer),
@@ -537,6 +541,7 @@ impl Core {
             }
             match (kind, over) {
                 (FLOW, true) => self.is_late(token),
+                (APP, true) => self.hear_nothing(token),
                 (CONN, true) => self.on(token, Self::too_late),
                 (ASK, true) => self.asks.release(token),
                 (BUS, _) => self.look_after(token),
@@ -712,7 +717,7 @@ impl Core {
                 (Some(server), Way::Proxy) => &server.tag,
                 (None, Way::Proxy) => &"nobody",
                 (_, Way::Server(at)) => &self.rules.chosen[at],
-                (_, Way::Direct) => &"direct",
+                (_, Way::Direct | Way::Either) => &"direct",
                 (_, Way::Names) => &"dns",
                 (_, Way::Metrics) => &"metrics",
                 (_, Way::Block | Way::Silence) => &"block",

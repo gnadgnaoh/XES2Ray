@@ -90,8 +90,6 @@ pub struct Policy {
     pub ipv6: bool,
     /// Without QUIC apps use TCP.
     pub quic: bool,
-    /// TCP ports that never use the proxy, like `5228:5230`.
-    pub direct_ports: Vec<String>,
 }
 
 impl Policy {
@@ -418,9 +416,6 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
     }
     for port in IPSEC {
         table.rule("XES_APP", format_args!("-p udp --dport {port} -g XES_DIRECT"));
-    }
-    for ports in &policy.direct_ports {
-        table.rule("XES_APP", format_args!("-p tcp --dport {ports} -g XES_DIRECT"));
     }
     if !policy.quic {
         table.rule("XES_APP", format_args!("-p udp --dport 443 -g XES_REFUSE"));

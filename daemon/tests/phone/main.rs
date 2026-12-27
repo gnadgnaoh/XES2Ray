@@ -36,8 +36,8 @@ use socket2::Type;
 use app::{ADDRESS, App, Line, Sniffer, TEXT, closing, fresh_name, meanwhile};
 use daemon::{Daemon, processes};
 use world::{
-    Groups, Phone, QUESTION, QUIC_PORT, SERVER, default_network, families, freeze_server, has_ipv6, inside, is_since,
-    kernel, netd_starts, offers_bbr, output, over_quic, packages, run, traces,
+    Groups, Permissions, Phone, QUESTION, QUIC_PORT, SERVER, default_network, families, freeze_server, has_ipv6,
+    inside, is_since, kernel, netd_starts, offers_bbr, output, over_quic, packages, run, traces,
 };
 
 /// Addresses the proxy server connects from, for the two servers a and b.
@@ -226,6 +226,9 @@ fn everything(test: &mut Test) {
     test.section("the server is dead", server_is_dead);
     if !with_xray() {
         test.section("servers stand in for each other", servers_stand_in);
+    }
+    if !with_xray() {
+        test.section("only the server can be reached", only_the_server);
     }
     test.section("a config that no core knows", bad_config);
     if !with_xray() {
@@ -655,6 +658,13 @@ fn hotspot(daemon: &mut Daemon) -> Vec<Check> {
         no_port("our ports look closed to it", || inside("laptop", || SYSTEM.finds_port("192.168.43.1"))),
         no_port("and to apps", || BROWSER.finds_port("192.168.43.1")),
     ]);
+    if let Some(permissions) = Permissions::open() {
+        // Since Android 17 it needs the first one for that. The others are for loopback since Android 18.
+        let ours = permissions.of(8642);
+        checks.push(expect(format!("the core may talk with neighbours: {ours:#b}"), ours == 0b011_0001));
+        let others = permissions.of(Permissions::NEIGHBOUR);
+        checks.push(expect("nobody else may do more or less than before", others == Permissions::FEW));
+    }
     if has_ipv6() {
         checks.extend([
             no_port("also over IPv6", || inside("laptop", || SYSTEM.finds_port("2001:db8:43::1"))),
@@ -813,6 +823,34 @@ fn another_config(daemon: &mut Daemon) -> Vec<Check> {
     checks
 }
 
+/// That is how it is with SIM cards that only have data for one place. What goes directly has to notice it.
+fn only_the_server(daemon: &mut Daemon) -> Vec<Check> {
+    let mut checks = Vec::new();
+    // Either there is no connection at all, or one in which nothing gets through.
+    for lost in ["--syn", "--tcp-flags PSH PSH"] {
+        // A core that has not seen that before.
+        daemon.call("stop", Value::Null).unwrap();
+        daemon.start(plan(A)).unwrap();
+        let firewall = |change: &str| {
+            let rule = format!("iptables -w {change} INPUT -s 10.0.0.2 -p tcp --dport 5228 {lost} -j DROP");
+            inside("internet", || run(&rule));
+        };
+        firewall("-A");
+        let asks = |patience| {
+            let app = App { patience: Duration::from_secs(patience), ..BROWSER };
+            app.asks(HOST, 5228, Type::STREAM)
+        };
+        checks.push(arrives(&format!("push messages find the other way ({lost})"), asks(10), A));
+        checks.push(arrives("then they take it at once", asks(1), A));
+        checks.push(all_go(BROWSER, A));
+        firewall("-D");
+    }
+    daemon.call("stop", Value::Null).unwrap();
+    daemon.start(plan(A)).unwrap();
+    checks.push(arrives("everything is as before", BROWSER.asks(HOST, 5228, Type::STREAM), DIRECT));
+    checks
+}
+
 /// Our core refuses what it does not know, and nobody takes its place without being asked. The other one only
 /// works for those who want it.
 fn other_core(daemon: &mut Daemon) -> Vec<Check> {
@@ -925,12 +963,11 @@ fn another_network(daemon: &mut Daemon) -> Vec<Check> {
         all_go(BROWSER, A),
         arrives("a name", BROWSER.looks_up(&fresh_name(), ADDRESS, if in_vpn() { vpn::DNS } else { "10.1.0.1" }), A),
     ];
-    if in_vpn() {
-        checks.extend([
-            expect("connections past the proxy do not stay behind either", push.ends()),
-            arrives("push messages", BROWSER.asks(HOST, 5228, Type::STREAM), DIRECT),
-        ]);
-    } else {
+    checks.extend([
+        expect("connections past the proxy do not stay behind either", push.ends()),
+        arrives("push messages", BROWSER.asks(HOST, 5228, Type::STREAM), DIRECT),
+    ]);
+    if !in_vpn() {
         // Xray leaves these to the DNS server that was asked. bpf2socks takes turns with a few connections.
         let netd = App { mark: EXPLICIT | PROTECTED | WIFI, ..App::of(0) };
         checks
