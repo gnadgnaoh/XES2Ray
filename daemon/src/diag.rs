@@ -6,7 +6,7 @@ use std::net::IpAddr;
 use log::debug;
 
 use crate::netlink::{Netlink, Request, attributes, number, u32_at};
-use crate::route::{Family, NET_ID};
+use crate::route::{EXPLICIT, Family, NET_ID};
 
 const SOCK_DIAG_BY_FAMILY: u16 = 20;
 const SOCK_DESTROY: u16 = 21;
@@ -113,6 +113,11 @@ impl Connection {
     pub fn network(&self) -> Option<u32> {
         self.mark.map(|mark| mark & NET_ID)
     }
+
+    /// Whether it is tied to another network than this one on purpose. That is not for the proxy.
+    pub fn is_elsewhere(&self, network: u32) -> bool {
+        self.mark.is_some_and(|mark| mark & EXPLICIT != 0 && mark & NET_ID != network)
+    }
 }
 
 #[cfg(test)]
@@ -141,8 +146,19 @@ mod tests {
         let Connection { uid, source, port, answered, .. } = connection;
         assert_eq!((uid, source.to_string().as_str(), port, answered), (8642, "10.0.2.15", 443, true));
         assert_eq!(connection.network(), None);
+        assert!(!connection.is_elsewhere(101));
         put(&mut message, MARK, &0x000c_0064u32.to_ne_bytes());
-        assert_eq!(Connection::of(&message).unwrap().network(), Some(100));
+        let connection = Connection::of(&message).unwrap();
+        assert_eq!(connection.network(), Some(100));
+        assert!(!connection.is_elsewhere(101), "only because apps used that network before");
+    }
+
+    #[test]
+    fn some_are_tied_to_a_network_on_purpose() {
+        let mut message = message(0);
+        put(&mut message, MARK, &0x000f_0064u32.to_ne_bytes());
+        let connection = Connection::of(&message).unwrap();
+        assert!(connection.is_elsewhere(101) && !connection.is_elsewhere(100));
     }
 
     #[test]

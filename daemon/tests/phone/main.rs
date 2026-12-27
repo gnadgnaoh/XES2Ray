@@ -365,6 +365,8 @@ fn private_dns(daemon: &mut Daemon) -> Vec<Check> {
     let mut open = Line::silent(netd, netd::DNS_OVER_TLS);
     let on_wifi = App { mark: EXPLICIT | PROTECTED | WIFI, patience: Duration::from_millis(500), ..netd };
     let mut elsewhere = Line::silent(on_wifi, netd::DNS_OVER_TLS);
+    let phone = App { mark: EXPLICIT | WIFI, ..App::of(1001) };
+    let call = thread::spawn(move || phone.asks(SHIELDED, 5060, Type::STREAM));
     // The kernel only remembers these, and before Linux 6.1 it lets nobody end them.
     (0..20).for_each(|_| drop(Line::silent(netd, netd::DNS_OVER_TLS)));
     let result = daemon.start(plan("named"));
@@ -376,6 +378,7 @@ fn private_dns(daemon: &mut Daemon) -> Vec<Check> {
         checks.push(expect("so does what was open", open.ends()));
     }
     checks.push(expect("a try in another network goes on", !elsewhere.ends()));
+    checks.push(arrives("so does a call that waits for an answer there", call.join().unwrap(), LOST));
     let began = Instant::now();
     checks.extend([
         expect(format!("the proxy starts: {result:?}"), result.is_ok()),

@@ -341,10 +341,10 @@ fn end_attempts(policy: &Policy, network: u32) {
     let uses_proxy = |uid| policy.users.iter().any(|users| (users.0..=users.1).contains(&uid)) == policy.only_users;
     let result = diag::close(|connection| {
         let is_outside = connection.uid != USER && !connection.source.is_loopback();
-        // Android would ask past the proxy as long as it has a connection. For each network it has another one.
-        let is_elsewhere = connection.network().is_some_and(|number| number != 0 && number != network);
-        private_dns::is_try(connection) && !is_elsewhere
-            || is_outside && !connection.answered && uses_proxy(connection.uid)
+        // Android would ask past the proxy as long as it has a connection.
+        let is_asking = private_dns::is_try(connection);
+        (is_asking || is_outside && !connection.answered && uses_proxy(connection.uid))
+            && !connection.is_elsewhere(network)
     });
     if let Err(e) = result {
         debug!("what has begun without the proxy goes on: {e}");

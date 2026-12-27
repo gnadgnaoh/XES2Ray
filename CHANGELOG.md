@@ -9,6 +9,7 @@ Bản chính thức đầu tiên.
 - **DNS riêng tư của Android, trên máy dùng nhân 4.9 đến 5.15:** sau khi bật proxy hoặc đổi mạng, có lúc tên miền tìm được rồi lại mất tới một phút. Đó là do app bỏ sót những lần Android đã thử từ khi chưa có proxy. Giờ app chấm dứt hết những lần thử đó.
 - **DNS riêng tư lúc đổi mạng:** có lúc phải chờ tới nửa phút mới tìm được tên miền, vì Android bỏ qua yêu cầu kiểm tra lại mạng của app. Giờ yêu cầu đó luôn được nhận, nên chỉ mất vài giây.
 - **Dữ liệu di động mất rồi nối lại:** nếu nhà mạng cấp đúng địa chỉ cũ, kết nối mới có thể kẹt tới 17 giây ở đường nối đã chết cùng mạng cũ. Giờ app bỏ những đường nối đó ngay khi có mạng lại.
+- **Cuộc gọi và tin nhắn hình qua 4G:** bật proxy hay đổi mạng đúng lúc máy đang mở kết nối riêng tới nhà mạng không còn làm nó phải kết nối lại.
 - **BPF2SOCKS:** một địa chỉ IPv6 tạm hết hạn không còn làm đứt kết nối của mọi app.
 - **Máy chủ đặt trong nhà, từ Android 17:** nút Thử và chế độ VPN giờ xin quyền vào mạng nội bộ. Trước đây Android lặng lẽ chặn, còn app chỉ báo là máy chủ không trả lời.
 - **TUN và VPN:** sửa một lỗi hiếm khiến app phải chờ tới một phút mới biết kết nối đã kết thúc, nếu nó ngừng đọc đúng lúc bộ đệm vừa đầy.
