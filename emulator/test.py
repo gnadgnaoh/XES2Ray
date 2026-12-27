@@ -83,6 +83,12 @@ def network():
     return number and number[1]
 
 
+def is_on_mobile():
+    text = shell("dumpsys connectivity")
+    number = re.search(r"Active default network: (\d+)", text)
+    return bool(number and re.search(rf"NetworkAgentInfo.*\bnetwork\{{{number[1]}\}}.*Transports: CELLULAR", text))
+
+
 def version():
     """The API level of Android, which may need a moment before it answers at all."""
     while not (answer := shell("getprop ro.build.version.sdk").strip()).isdigit():
@@ -569,9 +575,8 @@ telephony.count = 0
 
 
 def follows_networks():
-    before = network()
     wifi("disable")
-    step("there is a mobile network", until(lambda: network() not in (None, before)), telephony)
+    step("there is a mobile network", until(is_on_mobile), telephony)
     step("it follows to the mobile network", until(is_proxied), situation)
     # It comes back with the same address, but Android leads nothing there that belongs to the one before.
     before = network()
