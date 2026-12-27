@@ -960,27 +960,40 @@ def profile(link):
 
 
 def starts(link):
-    """How long it takes to open the app."""
+    """How long it takes to open the app, and how much work that is, also for a phone that is slower than this."""
     install("-g")
     allow(True)
     open_link(link)
     step("the link becomes a server", find("Test server", 60) is not None)
-
-    def measure(when):
-        times = []
-        for _ in range(15):
-            shell(f"am force-stop {APP}")
-            # As if the phone had done something else for a while.
-            root("sync; echo 3 > /proc/sys/vm/drop_caches")
-            time.sleep(1)
-            took = re.search(r"TotalTime: (\d+)", shell(f"am start -W {APP}/.MainActivity"))
-            times.append(int(took[1]) if took else 0)
-            time.sleep(2)
-        print(f"{when}: {sorted(times)[len(times) // 2]} ms, of {times}")
-    measure("just installed")
+    time.sleep(5)
     print(profiles("INSTALL_PROFILE"))
-    print(shell(f"cmd package compile -f -m speed-profile {APP}", limit=300).strip())
-    measure("after a night, when Android has prepared it")
+
+    def start():
+        shell(f"am force-stop {APP}")
+        # As if the phone had done something else for a while.
+        root("sync; echo 3 > /proc/sys/vm/drop_caches")
+        time.sleep(1)
+        began = shell(f"am start -W {APP}/.MainActivity")
+        time.sleep(2)
+        fields = root(f"cat /proc/$(pidof {APP})/stat").rpartition(")")[2].split()
+        took = re.search(r"TotalTime: (\d+)", began)
+        # Milliseconds, as the kernel counts in hundredths of a second what the app and Android for it have done.
+        return int(took[1]) if took else 0, 10 * (int(fields[11]) + int(fields[12]))
+
+    states = {"verify": "nothing compiled", "speed-profile": "what the profile names", "speed": "everything compiled"}
+    found = {state: [] for state in states}
+    for _ in range(3):
+        for state in states:
+            shell(f"cmd package compile -f -m {state} {APP}", limit=300)
+            for _ in range(6):
+                try:
+                    found[state].append(start())
+                except (subprocess.TimeoutExpired, IndexError) as error:
+                    print(f"one start does not count: {error}")
+    for state, name in states.items():
+        times, work = zip(*found[state])
+        middle = len(times) // 2
+        print(f"{name}: {sorted(times)[middle]} ms, {sorted(work)[middle]} ms of work, of {times} and {work}")
 
 
 PARTS = {
