@@ -1029,10 +1029,14 @@ fn same_address(daemon: &mut Daemon) -> Vec<Check> {
             arrives("also over UDP", free_quic.ask(), DIRECT),
         ]);
     }
-    checks.push(all_go(BROWSER, A));
+    let mut goes_on = || {
+        // The daemon waits until nothing changes any more, and then it may need a new core.
+        thread::sleep(Duration::from_millis(600));
+        [expect("the proxy is on", eventually(|| daemon.status()["state"] == "on")), all_go(BROWSER, A)]
+    };
+    checks.extend(goes_on());
     renumber("rmnet0", LATER, MOBILE);
-    checks.push(expect("the proxy is on", eventually(|| daemon.status()["state"] == "on")));
-    checks.push(all_go(BROWSER, A));
+    checks.extend(goes_on());
     checks
 }
 
