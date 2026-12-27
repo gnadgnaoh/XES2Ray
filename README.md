@@ -99,6 +99,8 @@ Khi lõi tự báo lỗi (`[Error] mistake:`), dòng `the way there:` chỉ có 
 
 Workflow `Phones` cài bản do `Build` tạo ra lên các máy ảo Android có Magisk, rồi bấm trên màn hình như người dùng: thêm server bằng link, bật từng chế độ, đổi mạng, cho máy ngủ, cập nhật app, bật DNS riêng tư, cài module.
 
+Workflow `Profile` ghi lại những lớp và hàm mà app dùng tới, trên một máy ảo Android. Hai tệp nó tạo ra nằm ở `app/src/main/baselineProfiles/`: nhờ chúng, Android biên dịch trước phần hay dùng và R8 xếp phần cần khi mở app vào cùng một chỗ.
+
 ## Tự cập nhật
 
 Mỗi ngày một lần, GitHub Actions xem [Xray-core](https://github.com/XTLS/Xray-core), [bpf2socks](https://github.com/Asterisk4Magisk/bpf2socks) và [hev-socks5-tunnel](https://github.com/heiher/hev-socks5-tunnel) có bản mới không. Nếu có, nó build bản đó, chạy mọi bài thử của `Build` và chỉ đưa vào nhánh `main` khi đạt hết. Không có ai đọc các thay đổi trước đó.

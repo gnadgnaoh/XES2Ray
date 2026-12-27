@@ -1,5 +1,9 @@
 # Thay đổi
 
+## 0.4.1
+
+- App mở nhanh hơn: gói cài cho Android biết trước những phần cần khi mở app, và xếp chúng cạnh nhau.
+
 ## 0.4.0
 
 - **Mọi thứ chạy bằng XES2Ray Core.** App không còn tự chuyển sang Xray. Xray chỉ còn là đường lùi trong Cài đặt → Lõi, và sẽ được bỏ khi lõi mới đã ổn định trên máy thật.
