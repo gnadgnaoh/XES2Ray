@@ -20,7 +20,7 @@ sealed interface Parsed {
     data class Bad(val why: Text) : Parsed
 }
 
-/** One entry of a [Kind.Choice]. A null [value] leaves the key out, so Xray uses its own default. */
+/** One entry of a [Kind.Choice]. A null [value] leaves the key out, so the core uses its own default. */
 class Option(val value: JsonElement?, val name: Text)
 
 /** How a value is shown, typed and checked. */
@@ -31,7 +31,7 @@ sealed interface Kind {
     /** JSON for [text], which is never blank: a blank box means the key is absent. */
     fun read(text: String): Parsed
 
-    /** [byDefault] is what Xray does when the key is absent. */
+    /** [byDefault] is what the core does when the key is absent. */
     class Switch(val byDefault: Boolean = false) : Kind {
         override fun read(text: String) = when (text) {
             "true" -> Parsed.Ok(JsonPrimitive(true))
@@ -134,7 +134,7 @@ sealed interface Kind {
 
         override fun read(text: String): Parsed {
             val lines = text.lines().map(String::trim).filter(String::isNotEmpty)
-            // Xray skips a certificate it cannot read without a word, so that has to be noticed here.
+            // What cannot be read has to be noticed here, before anybody needs it.
             val readable = "-----BEGIN CERTIFICATE-----" in lines && try {
                 val pem = lines.joinToString("\n", postfix = "\n").byteInputStream()
                 CertificateFactory.getInstance("X.509").generateCertificates(pem).isNotEmpty()

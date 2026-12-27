@@ -60,8 +60,6 @@ pub struct Rights {
     pub capabilities: &'static [u32],
     /// What it gets when the daemon is gone.
     pub last_signal: libc::c_int,
-    /// Whether the kernel may give it a port twice, if it asks for that in the usual way.
-    pub shares_ports: bool,
 }
 
 pub struct Process {
@@ -188,14 +186,14 @@ pub fn hear(process: &mut Process) -> Option<String> {
     Some(end)
 }
 
-/// What our core says about itself if it had to give something up that must never happen.
+/// What the core says about itself if it had to give something up that must never happen.
 fn mistake(printed: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(printed);
     let found = text.lines().rev().find_map(|line| line.split_once("[Error] mistake: "));
     found.map(|(_, mistake)| mistake.to_owned())
 }
 
-/// The last thing a program said, without what Xray puts in front of its errors.
+/// The last thing a program said, without what the core puts in front of it when it does not start.
 fn last_line(printed: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(printed);
     let line = text.lines().rev().find(|line| !line.trim().is_empty())?;
@@ -281,10 +279,6 @@ fn confine(rights: Rights, memory: u64, parent: u32) -> io::Result<()> {
         if let Some(user) = rights.user {
             become_user(user, rights.capabilities)?;
         }
-        if !rights.shares_ports {
-            // Not every kernel can do this. Then a few connections do not work.
-            let _ = forbid_sharing_ports();
-        }
         // Changing the user clears this, so it comes last.
         check(libc::prctl(libc::PR_SET_PDEATHSIG, rights.last_signal))?;
         if libc::getppid() as u32 != parent {
@@ -292,40 +286,6 @@ fn confine(rights: Rights, memory: u64, parent: u32) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-/// Lets SO_REUSEPORT do nothing if its value is as long as a number, although it seems to work.
-///
-/// Android forbids apps some system calls. In some versions of KernelSU a program that an app runs as
-/// root gets rid of that only until it forbids something itself. Then it cannot become another user any
-/// more, so this comes after that. The core also runs under the rules for apps, as it does without root.
-fn forbid_sharing_ports() -> io::Result<()> {
-    /// The instructions, which all need one number.
-    const LOAD: u16 = 0x20;
-    const UNLESS_EQUAL: u16 = 0x15;
-    const RETURN: u16 = 0x06;
-    /// Where `struct seccomp_data` has what, and what that has to be.
-    const CHECKS: [(u32, u32); 4] = [
-        (0, libc::SYS_setsockopt as u32),
-        (24, libc::SOL_SOCKET as u32),
-        (32, libc::SO_REUSEPORT as u32),
-        (48, size_of::<libc::c_int>() as u32),
-    ];
-    const LAST: usize = 2 * CHECKS.len() + 1;
-    let step = |code, k, skipped: usize| libc::sock_filter { code, jt: 0, jf: skipped as u8, k };
-    let mut steps = [step(RETURN, libc::SECCOMP_RET_ALLOW, 0); LAST + 1];
-    for (number, (at, value)) in CHECKS.into_iter().enumerate() {
-        let next = 2 * number + 2;
-        steps[next - 2] = step(LOAD, at, 0);
-        steps[next - 1] = step(UNLESS_EQUAL, value, LAST - next);
-    }
-    steps[LAST - 1] = step(RETURN, libc::SECCOMP_RET_ERRNO, 0);
-    let program = libc::sock_fprog { len: steps.len() as u16, filter: steps.as_mut_ptr() };
-    unsafe {
-        // Without being root this is only allowed to those who give up getting more rights.
-        check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))?;
-        check(libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program)).map(drop)
-    }
 }
 
 /// Gives up being root, but for `capabilities`.
@@ -374,8 +334,8 @@ mod tests {
 
     #[test]
     fn the_reason_is_the_last_line() {
-        let printed = b"Xray 26\nFailed to start: main: no port\n\n";
-        assert_eq!(last_line(printed).unwrap(), "main: no port");
+        let printed = b"XES2Ray Core 0.1.0\nFailed to start: socks: no port\n\n";
+        assert_eq!(last_line(printed).unwrap(), "socks: no port");
         assert_eq!(last_line(b"\n"), None);
     }
 

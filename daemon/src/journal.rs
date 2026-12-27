@@ -96,7 +96,7 @@ impl Log for Journal {
         true
     }
 
-    /// In the format of Xray, which uses UTC on Android.
+    /// In the format of the core, which uses UTC.
     fn log(&self, record: &Record) {
         let level = match record.level() {
             Level::Error => "Error",

@@ -12,7 +12,7 @@ import android.os.ParcelFileDescriptor
 import io.github.gnadgnaoh.xes2ray.R
 import io.github.gnadgnaoh.xes2ray.core.AppJson
 import io.github.gnadgnaoh.xes2ray.core.Text
-import io.github.gnadgnaoh.xes2ray.core.config.XrayConfig
+import io.github.gnadgnaoh.xes2ray.core.config.CoreConfig
 import io.github.gnadgnaoh.xes2ray.core.daemon.Status
 import io.github.gnadgnaoh.xes2ray.core.daemon.frame
 import io.github.gnadgnaoh.xes2ray.core.daemon.nextFrame
@@ -186,7 +186,7 @@ class ProxyVpn : VpnService() {
     private fun establish(wish: VpnWish): ParcelFileDescriptor {
         check(work?.isActive == true) { "the daemon is gone" }
         val shape = Shape(wish.ipv6)
-        val vpn = Builder().setSession(getString(R.string.app)).setConfigureIntent(notices.app).setMtu(XrayConfig.MTU).addDnsServer(shape.dns)
+        val vpn = Builder().setSession(getString(R.string.app)).setConfigureIntent(notices.app).setMtu(CoreConfig.MTU).addDnsServer(shape.dns)
         for (range in shape.addresses) vpn.addAddress(range.address, range.length)
         for (range in shape.routes) vpn.addRoute(range.address, range.length)
         if (Build.VERSION.SDK_INT >= 29) vpn.setMetered(false)

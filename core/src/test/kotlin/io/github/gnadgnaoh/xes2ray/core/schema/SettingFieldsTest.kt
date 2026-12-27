@@ -2,8 +2,8 @@ package io.github.gnadgnaoh.xes2ray.core.schema
 
 import io.github.gnadgnaoh.xes2ray.core.AppJson
 import io.github.gnadgnaoh.xes2ray.core.EmptyObject
-import io.github.gnadgnaoh.xes2ray.core.complaint
-import io.github.gnadgnaoh.xes2ray.core.config.XrayConfig
+import io.github.gnadgnaoh.xes2ray.core.realCore
+import io.github.gnadgnaoh.xes2ray.core.config.CoreConfig
 import io.github.gnadgnaoh.xes2ray.core.json
 import io.github.gnadgnaoh.xes2ray.core.link.ID
 import io.github.gnadgnaoh.xes2ray.core.link.VlessLink
@@ -36,8 +36,8 @@ class SettingFieldsTest {
         )
         val settings = Settings(dns = AppJson.decodeFromJsonElement<Dns>(dns), rules = rules.map { AppJson.decodeFromJsonElement<Rule>(it) })
         val server = Server("a", "A", VlessLink.read("vless://$ID@a.example.com:443?security=tls").outbound)
-        val config = XrayConfig(settings, listOf(server), ipv6 = true).of(server)
-        assertNull(complaint(config))
+        val config = CoreConfig(settings, listOf(server), ipv6 = true).of(server)
+        assertNull(realCore.complaint(config))
         assertTrue(""""domain":["domain:vn","domain:example.com","full:a.example.org","keyword:shop"""" in config.toString())
     }
 

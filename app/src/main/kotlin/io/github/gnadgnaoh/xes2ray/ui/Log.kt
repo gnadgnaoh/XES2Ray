@@ -67,7 +67,6 @@ private const val LINES = 2000
 
 @Composable
 fun Log(model: Model, library: Library, back: () -> Unit) {
-    val state by model.proxy.state.collectAsStateWithLifecycle()
     val lines = remember { mutableStateListOf<LogLine>() }
     var ofCore by rememberSaveable { mutableStateOf(true) }
     var problems by rememberSaveable { mutableStateOf(false) }
@@ -99,7 +98,7 @@ fun Log(model: Model, library: Library, back: () -> Unit) {
     ) { padding ->
         Column(Modifier.padding(top = padding.calculateTopPadding())) {
             // Each has a log of its own, or nobody would find anything in between all the connections.
-            val names = listOf(nameOf(state.status?.core ?: library.settings.core), t("Control", "Điều khiển"))
+            val names = listOf(CORE, t("Control", "Điều khiển"))
             PrimaryTabRow(if (ofCore) 0 else 1, containerColor = Color.Transparent) {
                 names.forEachIndexed { i, name -> Tab(ofCore == (i == 0), { ofCore = i == 0 }, text = { Text(name) }) }
             }

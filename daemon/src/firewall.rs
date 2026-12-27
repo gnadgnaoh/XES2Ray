@@ -320,7 +320,7 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
     // that the core has opened do not have one. If the kernel has forgotten the connection by then, it either
     // takes the goodbye for the start of a new one, or does not know what to make of it.
     table.chain(
-        "XES_XRAY",
+        "XES_CORE",
         &[
             "-o lo -j RETURN",
             &format!("-m owner --gid-owner {GROUP} -j RETURN"),
@@ -328,11 +328,11 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
         ],
     );
     for interface in &network.tethered {
-        table.rule("XES_XRAY", format_args!("-o {interface} -j RETURN"));
+        table.rule("XES_CORE", format_args!("-o {interface} -j RETURN"));
     }
     if KNOWS_CONNECTIONS.load(Ordering::Relaxed) {
         table.rules(
-            "XES_XRAY",
+            "XES_CORE",
             &["-m conntrack --ctdir REPLY -g XES_MARK", "-m conntrack --ctstate INVALID -g XES_MARK"],
         );
     }
@@ -341,7 +341,7 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
     table.chain(
         "XES_OUT",
         &[
-            &format!("-m mark --mark {FROM_PROXY:#x}/{FROM_PROXY:#x} -g XES_XRAY"),
+            &format!("-m mark --mark {FROM_PROXY:#x}/{FROM_PROXY:#x} -g XES_CORE"),
             &format!("-m mark ! --mark 0x0/{OUR_MARKS:#x} -g XES_UNMARK"),
             "-o lo -j RETURN",
         ],

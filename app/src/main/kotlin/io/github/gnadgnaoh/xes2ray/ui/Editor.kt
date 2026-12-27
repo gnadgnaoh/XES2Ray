@@ -36,7 +36,6 @@ import io.github.gnadgnaoh.xes2ray.core.PrettyJson
 import io.github.gnadgnaoh.xes2ray.core.Text
 import io.github.gnadgnaoh.xes2ray.core.json
 import io.github.gnadgnaoh.xes2ray.core.link.tidy
-import io.github.gnadgnaoh.xes2ray.core.model.Core
 import io.github.gnadgnaoh.xes2ray.core.model.Library
 import io.github.gnadgnaoh.xes2ray.core.model.Server
 import io.github.gnadgnaoh.xes2ray.core.model.newId
@@ -95,7 +94,7 @@ fun Editor(model: Model, library: Library, id: String?, back: () -> Unit) {
         if (!takeSource()) return
         if (draft.bad.isNotEmpty()) return model.tell(News(Text("Some boxes are not filled in correctly", "Còn ô chưa điền đúng")))
         val server = draft.now
-        val (warnings, problems) = problemsOf(server.outbound, library.settings.core).partition { it.isWarning }
+        val (warnings, problems) = problemsOf(server.outbound).partition { it.isWarning }
         isWarning = problems.isEmpty()
         if (problems.isNotEmpty()) {
             objections = problems.map { it.what.get(vietnamese) }
@@ -131,7 +130,7 @@ fun Editor(model: Model, library: Library, id: String?, back: () -> Unit) {
         }
         About(draft, library)
         val outbound = draft.now.outbound
-        val problems = remember(outbound) { problemsOf(outbound, library.settings.core) }
+        val problems = remember(outbound) { problemsOf(outbound) }
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             for (section in sectionsOf(outbound)) {
                 if (section.shown(outbound)) SectionView(draft, section, problems.filter { tried && it.section == section.id })
@@ -157,7 +156,7 @@ private fun outboundIn(text: String): JsonObject? = try {
 
 /** What the core itself has against the server. */
 private fun complaintOf(model: Model, library: Library, server: Server): String? = try {
-    model.cores.complaint(library, server)
+    model.core.complaint(library, server)
 } catch (_: IOException) {
     // Without a core nothing works, and that is said elsewhere.
     null
@@ -179,7 +178,7 @@ private fun About(draft: Draft<Server>, library: Library) = Column(verticalArran
             listOf(none) + others.map { it.name },
         ) { draft.now = server.copy(via = others.getOrNull(it - 1)?.id) }
     }
-    if (library.settings.standIns && library.settings.core == Core.Xes2ray) {
+    if (library.settings.standIns) {
         Toggle(
             t("May stand in for others", "Được thay tạm cho máy khác"),
             t("The app may go on with this server when the chosen one does not work.", "App được chuyển sang máy này khi máy đang chọn bị lỗi."),

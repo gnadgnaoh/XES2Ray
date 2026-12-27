@@ -1,5 +1,5 @@
-//! Leads the traffic of apps into the core without root. The app opens a VPN, and the core gets what comes
-//! out of its device: Xray reads that itself, and for ours hev does it.
+//! Leads the traffic of apps into the core without root. The app opens a VPN, and hev passes on to the core
+//! what comes out of its device.
 
 use std::io::Write;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::core::{Core, Inlet};
 use crate::journal;
-use crate::plan::{Make, Plan};
+use crate::plan::Plan;
 use crate::process::{Program, hear};
 use crate::server::{frame, take_message};
 use crate::sys::{self, Poll};
@@ -44,7 +44,7 @@ impl Wish {
 pub struct Vpn {
     state: State,
     hev: Program,
-    /// It stays when there is another process of our core.
+    /// It stays when there is another process of the core.
     tunnel: Option<Tunnel>,
 }
 
@@ -81,20 +81,14 @@ impl Vpn {
     }
 
     /// How connections get into a new core.
-    pub fn inlet(&mut self, make: Make) -> Result<Inlet<'_>> {
-        if make == Make::Xray {
-            // Both would read from the device.
-            self.tunnel = None;
-            return Ok(Inlet::Vpn(self.device()?));
-        }
-        let known = self.tunnel.as_ref().and_then(|tunnel| Some((tunnel.socks, tunnel.login.clone()?)));
-        Ok(Inlet::Login(known))
+    pub fn inlet(&self) -> Inlet {
+        Inlet::Login(self.tunnel.as_ref().and_then(|tunnel| Some((tunnel.socks, tunnel.login.clone()?))))
     }
 
     /// Makes sure that what apps send gets to `core`.
     pub fn follow(&mut self, core: &Core, poll: &Poll, number: u64) -> Result<()> {
         let is_there = |tunnel: &Tunnel| tunnel.socks == core.port && tunnel.login == core.login;
-        if !core.has_device && !self.tunnel.as_ref().is_some_and(is_there) {
+        if !self.tunnel.as_ref().is_some_and(is_there) {
             self.tunnel = None;
             let tunnel = Tunnel::start(&self.hev, self.device()?, core.port, core.login.clone())?;
             poll.add(&tunnel, number)?;

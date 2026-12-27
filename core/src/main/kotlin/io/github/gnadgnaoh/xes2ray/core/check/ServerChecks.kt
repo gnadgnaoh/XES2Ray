@@ -1,8 +1,7 @@
 package io.github.gnadgnaoh.xes2ray.core.check
 
 import io.github.gnadgnaoh.xes2ray.core.Text
-import io.github.gnadgnaoh.xes2ray.core.config.XrayConfig
-import io.github.gnadgnaoh.xes2ray.core.model.Core
+import io.github.gnadgnaoh.xes2ray.core.config.CoreConfig
 import io.github.gnadgnaoh.xes2ray.core.model.Server
 import java.io.Closeable
 import java.io.File
@@ -24,33 +23,31 @@ interface Line : Closeable {
  * path. Its other number is the time in milliseconds after which waiting for an answer has to end with
  * an [IOException].
  */
-class ServerChecks(private val cores: Cores, private val connect: (door: String, limit: Int) -> Line) {
+class ServerChecks(private val core: CoreProgram, private val connect: (door: String, limit: Int) -> Line) {
     /**
-     * Returns when all [servers] have been tried in the way in which [core] would use them with [config].
+     * Returns when all [servers] have been tried in the way in which they would be used with [config].
      * [finish] is called from several threads. [door] is a path at which there can be a socket.
      * [resolvers] are asked for names. Without them, the core asks Android.
      */
-    fun run(servers: List<Server>, config: XrayConfig, core: Core, door: File, resolvers: List<String> = emptyList(), finish: (Server, Check) -> Unit) {
-        // Xray cannot use addresses that only hold for one interface.
-        val usable = if (core == Core.Xray) resolvers.filterNot { '%' in it } else resolvers
+    fun run(servers: List<Server>, config: CoreConfig, door: File, resolvers: List<String> = emptyList(), finish: (Server, Check) -> Unit) {
         var left = servers
         while (left.isNotEmpty()) {
-            val complaint = tryAll(cores.of(core), left, config.forChecks(left, door.path, usable), door, finish) ?: break
+            val complaint = tryAll(left, config.forChecks(left, door.path, resolvers), door, finish) ?: break
             // It does not start with a server it does not like, and says which one that is.
-            val bad = left.filter { XrayConfig.tagOf(it) in complaint }.ifEmpty { left }
+            val bad = left.filter { CoreConfig.tagOf(it) in complaint }.ifEmpty { left }
             val problem = if ("is not supported" in complaint) NOT_KNOWN else NOT_ACCEPTED
             for (server in bad) finish(server, Check(System.currentTimeMillis(), problem = problem, details = complaint))
             left = left - bad.toSet()
         }
     }
 
-    /** If [program] does not start, this returns the reason. */
-    private fun tryAll(program: CoreProgram, servers: List<Server>, setup: JsonObject, door: File, finish: (Server, Check) -> Unit): String? {
+    /** If the core does not start, this returns the reason. */
+    private fun tryAll(servers: List<Server>, setup: JsonObject, door: File, finish: (Server, Check) -> Unit): String? {
         val check = ServerCheck { limit -> connect(door.path, limit) }
-        val core = program.run(setup, check::hear)
+        val process = core.run(setup, check::hear)
         try {
             while (!opens(door)) {
-                if (!core.isAlive) return program.complaint(setup) ?: "it has ended with the code ${core.exitValue()}"
+                if (!process.isAlive) return core.complaint(setup) ?: "it has ended with the code ${process.exitValue()}"
                 Thread.sleep(20)
             }
             val threads = Executors.newFixedThreadPool(AT_ONCE)
@@ -61,7 +58,7 @@ class ServerChecks(private val cores: Cores, private val connect: (door: String,
             }
             return null
         } finally {
-            core.destroy()
+            process.destroy()
             door.delete()
         }
     }

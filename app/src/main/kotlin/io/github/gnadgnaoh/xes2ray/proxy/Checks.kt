@@ -2,10 +2,10 @@ package io.github.gnadgnaoh.xes2ray.proxy
 
 import io.github.gnadgnaoh.xes2ray.core.Text
 import io.github.gnadgnaoh.xes2ray.core.check.Check
-import io.github.gnadgnaoh.xes2ray.core.check.Cores
+import io.github.gnadgnaoh.xes2ray.core.check.CoreProgram
 import io.github.gnadgnaoh.xes2ray.core.check.Line
 import io.github.gnadgnaoh.xes2ray.core.check.ServerChecks
-import io.github.gnadgnaoh.xes2ray.core.config.XrayConfig
+import io.github.gnadgnaoh.xes2ray.core.config.CoreConfig
 import io.github.gnadgnaoh.xes2ray.core.model.Server
 import io.github.gnadgnaoh.xes2ray.core.model.newId
 import io.github.gnadgnaoh.xes2ray.data.Store
@@ -25,13 +25,13 @@ import kotlinx.coroutines.withContext
 class Checks(
     private val store: Store,
     private val scope: CoroutineScope,
-    cores: Cores,
+    core: CoreProgram,
     /** Has a short path, as those of sockets cannot be long. */
     private val directory: File,
     /** The DNS servers of the network. */
     private val resolvers: () -> List<String>,
 ) {
-    private val checks = ServerChecks(cores, ::connect)
+    private val checks = ServerChecks(core, ::connect)
     private val current = MutableStateFlow(emptySet<String>())
 
     /** Ids of the servers that are being tried. */
@@ -45,10 +45,10 @@ class Checks(
         scope.launch {
             val library = store.loaded()
             val servers = library.servers.filter { it.id in new }
-            val config = XrayConfig(library.settings, library.servers, ipv6 = true)
+            val config = CoreConfig(library.settings, library.servers, ipv6 = true)
             withContext(Dispatchers.IO) {
                 try {
-                    checks.run(servers, config, library.settings.core, File(directory, newId()), resolvers(), ::finish)
+                    checks.run(servers, config, File(directory, newId()), resolvers(), ::finish)
                 } catch (e: IOException) {
                     val problem = Text("The core does not run on this phone", "Lõi không chạy được trên máy này")
                     for (server in servers) finish(server, Check(System.currentTimeMillis(), problem = problem, details = e.message))

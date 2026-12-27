@@ -79,7 +79,6 @@ impl Daemon {
     /// With root `ctl` passes messages on. In a VPN there is a socket for the screens.
     pub fn connect_without_network() -> Self {
         let mut command = Command::new(program("xes2rayd", daemon()));
-        program("xray", xray());
         program("xes2ray-core", ours());
         program("bpf2socks", bpf2socks());
         program("hev", hev());
@@ -221,6 +220,7 @@ pub fn daemon() -> PathBuf {
     std::env::var_os("XES2RAYD").map_or_else(|| env!("CARGO_BIN_EXE_xes2rayd").into(), PathBuf::from)
 }
 
+/// The one of the "internet".
 pub fn xray() -> PathBuf {
     std::env::var_os("XRAY")
         .map_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../xray/out/host/xray").into(), PathBuf::from)
@@ -248,9 +248,8 @@ pub fn frame(message: &Value) -> Vec<u8> {
     [&(text.len() as u32).to_be_bytes(), text.as_bytes()].concat()
 }
 
-/// Processes with `name` in their command line, but not those of the "internet".
+/// Processes with `name` in their command line.
 pub fn processes(name: &str) -> Vec<u32> {
-    let real_xray = xray().canonicalize().unwrap();
     let mut found: Vec<u32> = fs::read_dir("/proc")
         .unwrap()
         .filter_map(|entry| entry.unwrap().file_name().to_str()?.parse().ok())
@@ -258,11 +257,10 @@ pub fn processes(name: &str) -> Vec<u32> {
             let exe = fs::read_link(format!("/proc/{process}/exe")).unwrap_or_default();
             let line = fs::read(format!("/proc/{process}/cmdline")).unwrap_or_default();
             let line = String::from_utf8_lossy(&line).replace('\0', " ");
-            // Xray calls itself just that, and the daemon runs through a link.
-            let program = if exe == real_xray { "libxray.so".as_ref() } else { exe.file_name().unwrap_or_default() };
+            // The daemon runs through a link.
+            let program = exe.file_name().unwrap_or_default();
             let arguments = line.split_once(' ').map_or("", |(_, rest)| rest);
-            let called = format!("{} {arguments}", program.to_string_lossy());
-            called.contains(name) && !line.starts_with(xray().to_str().unwrap())
+            format!("{} {arguments}", program.to_string_lossy()).contains(name)
         })
         .collect();
     found.sort_unstable();

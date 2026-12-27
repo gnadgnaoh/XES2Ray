@@ -3,7 +3,6 @@ package io.github.gnadgnaoh.xes2ray.core.daemon
 import io.github.gnadgnaoh.xes2ray.core.AppJson
 import io.github.gnadgnaoh.xes2ray.core.EmptyObject
 import io.github.gnadgnaoh.xes2ray.core.json
-import io.github.gnadgnaoh.xes2ray.core.model.Core
 import io.github.gnadgnaoh.xes2ray.core.text
 import java.io.DataInputStream
 import java.io.EOFException
@@ -41,10 +40,7 @@ data class Status(
     val withoutIpv6: String? = null,
     /** The provider for Android's private DNS, if apps find no names because it cannot be reached. */
     val silentProvider: String? = null,
-    /** The core that works. */
-    val core: Core? = null,
-    /** Why this is Xray and not our own core, although the user wants that one. */
-    /** A mistake that our core has made. It goes on after that. */
+    /** A mistake that the core has made. It goes on after that. */
     val mistake: String? = null,
 ) {
     @Serializable

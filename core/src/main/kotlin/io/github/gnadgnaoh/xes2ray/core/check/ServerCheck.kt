@@ -1,6 +1,6 @@
 package io.github.gnadgnaoh.xes2ray.core.check
 
-import io.github.gnadgnaoh.xes2ray.core.config.XrayConfig
+import io.github.gnadgnaoh.xes2ray.core.config.CoreConfig
 import io.github.gnadgnaoh.xes2ray.core.model.Server
 import java.io.IOException
 import java.util.Base64
@@ -9,7 +9,7 @@ import java.util.concurrent.FutureTask
 import kotlin.concurrent.thread
 
 /**
- * Tries servers through a core that runs with [XrayConfig.forChecks]. [connect] gets the time in
+ * Tries servers through a core that runs with [CoreConfig.forChecks]. [connect] gets the time in
  * milliseconds after which waiting for an answer has to end with an [IOException].
  */
 internal class ServerCheck(private val connect: (limit: Int) -> Line) {
@@ -35,7 +35,7 @@ internal class ServerCheck(private val connect: (limit: Int) -> Line) {
             val late = System.currentTimeMillis() - at >= LIMIT
             // It closes the connection first and then prints why.
             Thread.sleep(300)
-            val reason = reasons.of(XrayConfig.tagOf(server)) ?: Reason("timeout").takeIf { late }
+            val reason = reasons.of(CoreConfig.tagOf(server)) ?: Reason("timeout").takeIf { late }
             Check(at, problem = Reasons.explain(reason), details = reason?.words)
         }
     }

@@ -49,7 +49,6 @@ import io.github.gnadgnaoh.xes2ray.core.check.Check
 import io.github.gnadgnaoh.xes2ray.core.model.Library
 import io.github.gnadgnaoh.xes2ray.core.model.Server
 import io.github.gnadgnaoh.xes2ray.core.model.Subscription
-import io.github.gnadgnaoh.xes2ray.core.model.newId
 import io.github.gnadgnaoh.xes2ray.core.schema.summaryOf
 
 @Composable

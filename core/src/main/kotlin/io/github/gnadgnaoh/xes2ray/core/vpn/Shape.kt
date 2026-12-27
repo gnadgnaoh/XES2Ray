@@ -17,7 +17,7 @@ data class VpnWish(
 data class Range(val address: String, val length: Int)
 
 /**
- * How the network in the VPN looks. The addresses in it exist nowhere else, and Xray answers whatever is
+ * How the network in the VPN looks. The addresses in it exist nowhere else, and the core answers whatever is
  * sent to the one of the DNS server.
  */
 class Shape(ipv6: Boolean) {

@@ -9,8 +9,7 @@ import io.github.gnadgnaoh.xes2ray.core.json
 import io.github.gnadgnaoh.xes2ray.core.jsonList
 import io.github.gnadgnaoh.xes2ray.core.link.jsonOf
 import io.github.gnadgnaoh.xes2ray.core.merge
-import io.github.gnadgnaoh.xes2ray.core.model.Core
-import io.github.gnadgnaoh.xes2ray.core.realCores
+import io.github.gnadgnaoh.xes2ray.core.realCore
 import io.github.gnadgnaoh.xes2ray.core.setting
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -65,19 +64,14 @@ class ProblemsTest {
             }
         }
         val all = sectionsOf(vless("{}")).flatMap { section -> section.fields.map { "${section.scope}.${it.path}" } }.toSet()
-        for (core in Core.entries) {
-            val complaints = realCores.of(core).complaints(changed)
-            val problems = changed.mapValues { errors(it.value, core) }.filterValues { it.isNotEmpty() }
-            assertEquals("only $core objects", "", (complaints - problems.keys).entries.joinToString("\n"))
-            // Xray loads these and fails later, on the first connection.
-            val later = if (core == Core.Xray) setOf("settings.flow", "settings.multiplex.maxInnerConns", "streamSettings.security") else emptySet()
-            val early = (problems - complaints.keys).filterValues { found -> found.none { it.path in later } }
-            assertEquals("only the app objects, not $core", "", early.entries.joinToString("\n"))
-            assertEquals(setOf("streamSettings.network"), all - (paths - problems.keys).values.toSet())
-        }
+        val complaints = realCore.complaints(changed)
+        val problems = changed.mapValues { errors(it.value) }.filterValues { it.isNotEmpty() }
+        assertEquals("only the core objects", "", (complaints - problems.keys).entries.joinToString("\n"))
+        assertEquals("only the app objects", "", (problems - complaints.keys).entries.joinToString("\n"))
+        assertEquals(setOf("streamSettings.network"), all - (paths - problems.keys).values.toSet())
     }
 
-    private fun errors(outbound: JsonObject, core: Core) = problemsOf(outbound, core).filterNot { it.isWarning }
+    private fun errors(outbound: JsonObject) = problemsOf(outbound).filterNot { it.isWarning }
 
     /** Fields that are only allowed together with another one. */
     private fun Section.prepared(outbound: JsonObject, field: Field): JsonObject = when (field.path) {
@@ -131,9 +125,9 @@ class ProblemsTest {
         "level" to "6", "opt" to "13", "value" to "1", "customTable" to "", "method" to "GET", "version" to "1.1", "status" to "200", "path" to "/a?ed=2048", "sessionIDTable" to "hex",
     )
 
-    /** What the app refuses, the cores refuse as well, so the messages are never wrong. */
+    /** What the app refuses, the core refuses as well, so the messages are never wrong. */
     @Test
-    fun `the cores refuse what the app calls a problem`() {
+    fun `the core refuses what the app calls a problem`() {
         val refused = listOf(
             """{"streamSettings":{"network":"ws","security":"reality","realitySettings":{"serverName":"a.example.com","publicKey":"$key32"}}}""",
             """{"streamSettings":{"network":"xhttp","xhttpSettings":{"uplinkDataPlacement":"cookie"}}}""",
@@ -154,22 +148,20 @@ class ProblemsTest {
             """{"streamSettings":{"network":"kcp","kcpSettings":{"mtu":1400,"maxSendingWindow":1399}}}""",
             """{"streamSettings":{"network":"xhttp","xhttpSettings":{"sessionIDTable":"number","sessionIDLength":9}}}""",
         )
-        for (core in Core.entries) {
-            for (changes in refused) assertTrue(changes, errors(vless(changes), core).isNotEmpty())
-            assertEquals("$core", refused, realCores.of(core).complaints(refused.associateWith(::vless)).keys.toList())
-        }
+        for (changes in refused) assertTrue(changes, errors(vless(changes)).isNotEmpty())
+        assertEquals(refused, realCore.complaints(refused.associateWith(::vless)).keys.toList())
     }
 
     /** Xray has these, but nobody uses them. */
     @Test
-    fun `what our core does not have is refused by it and by the app`() {
+    fun `what the core does not have is refused by it and by the app`() {
         val encrypted = """"settings":{"encryption":"mlkem768x25519plus.native.0rtt.$key32"}"""
         val rare = listOf(
             """{$encrypted,"streamSettings":{"network":"xdrive","xdriveSettings":{"service":"local","remoteFolder":"x"}}}""",
             """{"streamSettings":{"finalmask":{"tcp":[{"type":"xmc","settings":{"password":"x"}}]}}}""",
         ) + listOf("xdns", "xicmp", "turn", "realm").map { """{"streamSettings":{"network":"kcp","finalmask":{"udp":[{"type":"$it","settings":{}}]}}}""" }
-        for (changes in rare) assertTrue(changes, errors(vless(changes), Core.Xes2ray).isNotEmpty())
-        val complaints = realCores.of(Core.Xes2ray).complaints(rare.associateWith(::vless))
+        for (changes in rare) assertTrue(changes, errors(vless(changes)).isNotEmpty())
+        val complaints = realCore.complaints(rare.associateWith(::vless))
         assertEquals(rare, complaints.keys.toList())
         for (complaint in complaints.values) assertTrue(complaint, "is not supported" in complaint)
     }
@@ -179,13 +171,10 @@ class ProblemsTest {
         fun plain(address: String) = vless("""{"settings":{"address":"$address"},"streamSettings":{"security":null}}""")
         val local = listOf("192.168.1.5", "172.20.0.1", "10.1.1.1", "fd00::1", "router", "nas.home.arpa", "127.0.0.1")
         val public = listOf("172.32.0.1", "8.8.8.8", "2001:4860::1", "example.org")
-        for (core in Core.entries) {
-            for (address in local) assertEquals(address, 0, problemsOf(plain(address), core).size)
-            // Our core leaves it to the user.
-            for (address in public) assertEquals(address, listOf(core == Core.Xes2ray), problemsOf(plain(address), core).map { it.isWarning })
-            val refused = if (core == Core.Xray) public else emptyList()
-            assertEquals(refused, realCores.of(core).complaints((local + public).associateWith(::plain)).keys.toList())
-        }
+        for (address in local) assertEquals(address, 0, problemsOf(plain(address)).size)
+        // Elsewhere the user decides about it.
+        for (address in public) assertEquals(address, listOf(true), problemsOf(plain(address)).map { it.isWarning })
+        assertEquals(emptyMap<String, String>(), realCore.complaints((local + public).associateWith(::plain)))
     }
 }
 

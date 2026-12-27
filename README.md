@@ -2,20 +2,19 @@
 
 App proxy VLESS cho Android, viết mới hoàn toàn bằng Kotlin và Rust. App chạy bằng **XES2Ray Core**, lõi riêng viết bằng Rust, nói chuyện được với máy chủ [Xray-core](https://github.com/XTLS/Xray-core) nguyên bản.
 
-> Dự án chưa phát hành bản chính thức. Cả sáu chế độ dưới đây đã chạy được trên máy ảo Android và đang được thử trên máy thật.
+> Dự án chưa phát hành bản chính thức. Cả năm chế độ dưới đây đã chạy được trên máy ảo Android và đang được thử trên máy thật.
 
-## Sáu chế độ
+## Năm chế độ
 
 | Chế độ | Kết nối tới lõi bằng cách nào | Nên dùng khi |
 | --- | --- | --- |
 | **TPROXY** (mặc định) | Nhân Linux giao thẳng kết nối của app cho lõi, không qua card ảo và không đổi địa chỉ | Hầu hết máy đã root, nhân 3.18 trở lên |
 | **REDIRECT + TPROXY** | TCP được đổi đích đến bằng luật `REDIRECT`, phần còn lại dùng TPROXY | TPROXY làm rớt kết nối TCP |
-| **TUN** | Gói tin đi qua một card mạng ảo, hev-socks5-tunnel đọc card này rồi chuyển cho lõi | Nhân không có TPROXY |
-| **TUN2SOCKS** | Như TUN, nhưng [hev-socks5-tunnel](https://github.com/heiher/hev-socks5-tunnel) luôn là chương trình đọc card ảo rồi chuyển cho lõi qua SOCKS5 | Nhân không có TPROXY và hay tải nhiều |
+| **TUN** | Gói tin đi qua một card mạng ảo, [hev-socks5-tunnel](https://github.com/heiher/hev-socks5-tunnel) đọc card này rồi chuyển cho lõi qua SOCKS5 (còn gọi là TUN2SOCKS) | Nhân không có TPROXY |
 | **BPF2SOCKS** | Chương trình eBPF của [bpf2socks](https://github.com/Asterisk4Magisk/bpf2socks) đổi hướng ngay lúc app mở kết nối | Nhân 5.2 trở lên, hoặc nhân cũ đã được thêm các hook cgroup này |
 | **VPN** | `VpnService` của Android, rồi như chế độ TUN | Máy không root |
 
-Năm chế độ đầu cần root bằng Magisk, KernelSU, KernelSU-Next hoặc APatch. Cả sáu chế độ dùng chung một cấu hình, nên đổi qua lại không phải thiết lập lại.
+Bốn chế độ đầu cần root bằng Magisk, KernelSU, KernelSU-Next hoặc APatch. Cả năm chế độ dùng chung một cấu hình, nên đổi qua lại không phải thiết lập lại.
 
 ## XES2Ray Core
 
@@ -30,14 +29,14 @@ Vài thứ rất hiếm gặp của Xray không có trong lõi: XDRIVE, ngụy t
 
 Lõi ghi nhật ký vào trang riêng. Nếu nó gặp lỗi, app báo ngay trên trang chính và không giấu đi.
 
-Xray-core nguyên bản, không fork và không vá, tạm thời vẫn có trong **Cài đặt → Lõi** để lùi về khi cần. App không tự chuyển sang Xray. Khi XES2Ray Core đã ổn định trên máy thật, Xray sẽ được bỏ khỏi app.
+Trong app không có Xray. Dự án chỉ dùng Xray làm máy chủ cho các bài thử, để chắc chắn lõi nói chuyện được với máy chủ thật.
 
 ## Đặc điểm
 
 - **Đỡ pin:** mọi thứ chạy theo sự kiện. Khi tắt màn hình, app không tự đánh thức máy.
 - **Chạy cùng DNS riêng tư của Android,** kể cả khi bạn điền tên nhà cung cấp như `one.one.one.one`. Câu hỏi tên miền vẫn mã hóa và đi qua proxy.
 - **Chọn app, chọn mạng:** loại trừ từng app hoặc chỉ cho vài app đi qua proxy; chạy trên mọi mạng, chỉ Wi-Fi hoặc chỉ mạng di động. Các chế độ root còn bỏ qua được từng mạng Wi-Fi theo tên, và cho máy khác dùng chung proxy qua điểm phát sóng và USB.
-- **Tùy chỉnh mọi trường của server VLESS** mà lõi hiểu, có giải thích và kiểm lỗi. Bộ test đối chiếu từng trường với cả XES2Ray Core lẫn Xray.
+- **Tùy chỉnh mọi trường của server VLESS** mà lõi hiểu, có giải thích và kiểm lỗi. Bộ test đối chiếu từng trường với lõi, và báo khi Xray có thêm trường mới.
 - **Thử máy chủ có lý do rõ ràng:** đo độ trễ từng máy, chọn máy nhanh nhất, và nói bằng tiếng Việt vì sao một máy không dùng được.
 - **Tự chuyển máy chủ** (tùy chọn, mặc định tắt): máy chủ đang dùng không trả lời thì lõi dùng tạm máy kế tiếp còn chạy được, rồi tự quay về khi máy đầu chạy lại. Lõi chỉ hỏi thăm khi có kết nối bị treo, nên không tốn pin và data cho việc thăm dò định kỳ. App nhớ máy nào chạy được ở mạng nào.
 - **Sao lưu và khôi phục** máy chủ cùng cài đặt bằng một tệp.
@@ -58,11 +57,11 @@ sh /data/adb/modules/xes2ray/action.sh start    # hoặc stop
 
 | Thư mục | Nội dung |
 | --- | --- |
-| `core/` | Kotlin thuần: đọc và ghi link, mô tả các trường của server, sinh cấu hình Xray |
+| `core/` | Kotlin thuần: đọc và ghi link, mô tả các trường của server, sinh cấu hình cho lõi |
 | `app/` | App Android (Jetpack Compose) |
 | `xes2ray-core/` | XES2Ray Core, lõi viết bằng Rust. Nhận cấu hình theo định dạng của Xray |
 | `daemon/` | `xes2rayd`, chương trình Rust dẫn kết nối của máy vào lõi. Chạy bằng quyền root, hoặc bằng quyền của app trong chế độ VPN |
-| `xray/` | Script build Xray từ mã nguồn gốc |
+| `xray/` | Script build Xray từ mã nguồn gốc, làm máy chủ cho các bài thử |
 | `bpf2socks/` | Script build [bpf2socks](https://github.com/Asterisk4Magisk/bpf2socks) từ mã nguồn gốc |
 | `hev/` | Script build [hev-socks5-tunnel](https://github.com/heiher/hev-socks5-tunnel) từ mã nguồn gốc |
 | `module/` | Module bật proxy cùng máy |
@@ -70,14 +69,13 @@ sh /data/adb/modules/xes2ray/action.sh start    # hoặc stop
 
 ## Build
 
-Cần JDK 21, Android SDK 37, Go theo `go.mod` của Xray, Rust theo `rust-toolchain.toml` và NDK ghi trong `versions.env`.
+Cần JDK 21, Android SDK 37, Rust theo `rust-toolchain.toml` và NDK ghi trong `versions.env`. Các bài thử cần thêm Go theo `go.mod` của Xray.
 
 ```sh
-xray/build.sh host          # hai lõi cho máy tính, dùng khi chạy test
+xray/build.sh               # máy chủ và lõi cho máy tính, dùng khi chạy test
 xes2ray-core/build.sh host
 ./gradlew :core:test -PxrayBin="$PWD/xray/out/host/xray" -PcoreBin="$PWD/xes2ray-core/out/host/xes2ray-core"
-xray/build.sh arm64-v8a     # năm chương trình chạy trên điện thoại
-xes2ray-core/build.sh arm64-v8a
+xes2ray-core/build.sh arm64-v8a     # bốn chương trình chạy trên điện thoại
 bpf2socks/build.sh arm64-v8a
 hev/build.sh arm64-v8a
 daemon/build.sh arm64-v8a
@@ -85,7 +83,7 @@ daemon/build.sh arm64-v8a
 module/build.sh             # đóng gói module
 ```
 
-Test của daemon dựng một điện thoại giả bằng network namespace: có mạng di động, Wi-Fi, điểm phát sóng, luật định tuyến như của Android và một "Internet" riêng. Daemon, lõi, bpf2socks và hev-socks5-tunnel chạy thật trong đó, mỗi chế độ một điện thoại. Test này cần quyền root và `iptables`, và cần Xray để làm máy chủ. Đặt `PHONE_CORE=xray` để thử với Xray thay cho XES2Ray Core:
+Test của daemon dựng một điện thoại giả bằng network namespace: có mạng di động, Wi-Fi, điểm phát sóng, luật định tuyến như của Android và một "Internet" riêng. Daemon, lõi, bpf2socks và hev-socks5-tunnel chạy thật trong đó, mỗi chế độ một điện thoại. Test này cần quyền root và `iptables`, và cần Xray để làm máy chủ:
 
 ```sh
 bpf2socks/build.sh host
@@ -103,7 +101,7 @@ Workflow `Profile` ghi lại những lớp và hàm mà app dùng tới, trên m
 
 ## Tự cập nhật
 
-Mỗi ngày một lần, GitHub Actions xem [Xray-core](https://github.com/XTLS/Xray-core), [bpf2socks](https://github.com/Asterisk4Magisk/bpf2socks) và [hev-socks5-tunnel](https://github.com/heiher/hev-socks5-tunnel) có bản mới không. Nếu có, nó build bản đó, chạy mọi bài thử của `Build` và chỉ đưa vào nhánh `main` khi đạt hết. Không có ai đọc các thay đổi trước đó.
+Mỗi ngày một lần, GitHub Actions xem [Xray-core](https://github.com/XTLS/Xray-core), [bpf2socks](https://github.com/Asterisk4Magisk/bpf2socks) và [hev-socks5-tunnel](https://github.com/heiher/hev-socks5-tunnel) có bản mới không. Nếu có, nó build bản đó, chạy mọi bài thử của `Build` và chỉ đưa vào nhánh `main` khi đạt hết. Không có ai đọc các thay đổi trước đó. Xray không nằm trong app; theo bản mới của nó để biết lõi vẫn nói chuyện được với máy chủ mới nhất.
 
 ## Phát hành
 
@@ -119,4 +117,4 @@ Mỗi ngày một lần, GitHub Actions xem [Xray-core](https://github.com/XTLS/
 
 ## Giấy phép
 
-[GPL-3.0](LICENSE). Xray-core dùng giấy phép [MPL-2.0](https://github.com/XTLS/Xray-core/blob/main/LICENSE), bpf2socks dùng [GPL-3.0](https://github.com/Asterisk4Magisk/bpf2socks/blob/main/LICENSE), hev-socks5-tunnel dùng [MIT](https://github.com/heiher/hev-socks5-tunnel/blob/main/License). Toàn văn giấy phép của mọi thành phần có trong app: **Cài đặt → Giới thiệu → Toàn văn giấy phép**.
+[GPL-3.0](LICENSE). bpf2socks dùng [GPL-3.0](https://github.com/Asterisk4Magisk/bpf2socks/blob/main/LICENSE), hev-socks5-tunnel dùng [MIT](https://github.com/heiher/hev-socks5-tunnel/blob/main/License). Toàn văn giấy phép của mọi thành phần có trong app: **Cài đặt → Giới thiệu → Toàn văn giấy phép**.

@@ -20,10 +20,10 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
 /**
- * Builds Xray's configs. They are complete but for what only the daemon knows: it fills in the ports at
- * which connections arrive, and the marks of sockets.
+ * Builds the configs of the core, in the format of Xray. They are complete but for what only the daemon knows:
+ * it fills in the ports at which connections arrive, and the marks of sockets.
  */
-class XrayConfig(
+class CoreConfig(
     private val settings: Settings,
     /** All servers of the user, to find those that others go through. */
     private val servers: List<Server>,
@@ -33,7 +33,7 @@ class XrayConfig(
     /**
      * Config that sends everything to [server], or to one of the [standIns] while it does not work. With
      * other servers only the outbounds with [SERVER] and [HOP] in their tags differ, so that the daemon can
-     * change them while Xray goes on running.
+     * change them while the core goes on running.
      */
     fun of(server: Server, standIns: List<Server> = emptyList()): JsonObject {
         val names = namesForNetwork(servers + server)
@@ -112,23 +112,23 @@ class XrayConfig(
         json("tag" to DIRECT, "protocol" to "freedom"),
         json("tag" to BLOCK, "protocol" to "freedom", "settings" to json("firewall" to listOf(json("action" to "block", "delay" to 0)))),
         // Goes on for 30 to 90 seconds. Only the first packets of QUIC tell which name it is about, so
-        // later ones would get through if Xray looked at them anew.
+        // later ones would get through if the core looked at them anew.
         json("tag" to BLOCK_UDP, "protocol" to "freedom", "settings" to json("firewall" to listOf(json("action" to "block")))),
     ) + if (vpn) answersInVpn() else listOf(answers(names))
 
     /** Answers questions about names in place of the DNS server that was asked. */
     private fun answers(names: List<String>): JsonObject {
-        // To Xray a name alone would mean all that contain it here, but only this one among the hosts.
+        // A name alone would mean all that contain it here, but only this one among the hosts.
         val hosts = settings.dns.hosts.keys.map { if (':' in it) it else "full:$it" }
         val rules = listOfNotNull(
             json("action" to "hijack", "qType" to "1,28", "domain" to hosts).takeIf { hosts.isNotEmpty() },
-            // Only that server knows them. Xray would ask Android, which would ask Xray.
+            // Only that server knows them. The core would ask Android, which would ask the core.
             json("action" to "direct", "domain" to names + LOCAL_NAMES),
         )
         return json("tag" to DNS, "protocol" to "dns", "settings" to json("userLevel" to QUESTIONS, "rules" to listOf(NO_HINTS) + rules + ANSWERS))
     }
 
-    /** A VPN has no other DNS server. What Xray does not answer by itself goes through the proxy. */
+    /** A VPN has no other DNS server. What the core does not answer by itself goes through the proxy. */
     private fun answersInVpn(): List<JsonObject> {
         val server = remoteDns.firstNotNullOfOrNull(::addressOf) ?: USUAL_DNS.firstNotNullOf(::addressOf)
         return listOf(
@@ -156,14 +156,11 @@ class XrayConfig(
             // Clients of the hotspot are sent to the address that the phone has there.
             Mode.Redirect -> listOf(handedOver("redirect4", if (settings.hotspot) "0.0.0.0" else "127.0.0.1", "tcp", "redirect")) +
                 transparent("4", "127.0.0.1", "udp") + transparent("6", "::1")
-            Mode.Bpf2socks, Mode.Tun2socks -> listOf(
+            Mode.Tun, Mode.Bpf2socks, Mode.Vpn -> listOf(
                 json(
                     "tag" to "socks", "listen" to "127.0.0.1", "port" to 1, "protocol" to "socks",
                     "settings" to json("auth" to "noauth", "udp" to true), "sniffing" to sniffing,
                 ),
-            )
-            Mode.Tun, Mode.Vpn -> listOf(
-                json("tag" to "tun", "protocol" to "tun", "settings" to json("name" to "tun0", "MTU" to MTU), "sniffing" to sniffing),
             )
         }
     }
@@ -212,7 +209,7 @@ class XrayConfig(
         "tag" to DNS_DIRECT, "address" to server, "timeoutMs" to 8000.takeIf { server == ANDROID }, "queryStrategy" to "UseSystem",
     )
 
-    /** Xray sends each question only once, and answers may get lost. Who waits for them does so for ten seconds. */
+    /** The core sends each question only once, and answers may get lost. Who waits for them does so for ten seconds. */
     private fun twice(servers: List<String>) =
         if (servers == listOf(ANDROID)) servers.map(::asksNetwork)
         else (servers + servers).map { JsonObject(asksNetwork(it) + json("timeoutMs" to 1500)) }
@@ -244,14 +241,14 @@ class XrayConfig(
             add(rule(BLOCK, "port" to 853))
             // In the other modes the firewall refuses it, so that this does not depend on the server.
             if (settings.mode in listOf(Mode.Bpf2socks, Mode.Vpn) && !servers.all(::allowsQuic)) add(rule(BLOCK_UDP, "network" to "udp", "port" to 443))
-            // Some networks only let the server through. Then our core takes that way, too.
+            // Some networks only let the server through. Then this goes that way, too.
             if (settings.pushDirect) add(rule(DIRECT, "network" to "tcp", "port" to PUSH_PORTS, "otherwise" to PROXY))
             for (rule in settings.rules) if (rule.enabled) addAll(custom(rule))
             add(rule(PROXY, "network" to "tcp,udp"))
         }
         return json(
             // Rules with addresses need them for connections known by name. The answer is in the DNS cache. With
-            // IPIfNonMatch Xray would only look for them if no rule matched, but the last one always does.
+            // IPIfNonMatch the core would only look for them if no rule matched, but the last one always does.
             "domainStrategy" to if (settings.rules.any { it.enabled && it.ips.isNotEmpty() }) "IPOnDemand" else "AsIs",
             "balancers" to listOf(json("tag" to PROXY, "selector" to listOf(SERVER), "strategy" to FAILOVER.takeIf { servers.size > 1 })),
             "rules" to rules,
@@ -273,7 +270,7 @@ class XrayConfig(
         }
     }
 
-    /** To Xray a name alone would mean all that contain it. */
+    /** A name alone would mean all that contain it. */
     private fun domains(rule: Rule) = rule.domains.map { if (':' in it) it else "domain:${it.removePrefix("*.")}" }
 
     /** Servers are behind a balancer, which can be told to use another one. */
@@ -287,7 +284,7 @@ class XrayConfig(
         /** Size of the packets in a VPN. */
         const val MTU = 1500
 
-        /** Level in Xray's policy for questions about names. */
+        /** Level in the core's policy for questions about names. */
         private const val QUESTIONS = 1
 
         /** Tags of the outbound of the server, and of those it goes through, start with these. */
@@ -305,27 +302,26 @@ class XrayConfig(
         private const val METRICS = "metrics"
         private const val METRICS_DOOR = "metrics-in"
 
-        /** Only our core knows this. If a server does not answer any more it goes on with the next one that does. */
+        /** If a server does not answer any more the core goes on with the next one that does. */
         private val FAILOVER = json("type" to "failover")
 
-        /** Where Xray has no DNS server, but asks the system. The daemon knows better whom to ask. */
+        /** Where the core has no DNS server, but asks the system. The daemon knows better whom to ask. */
         private const val ANDROID = "localhost"
 
         /** Some servers do not pass on UDP, so the second one is asked over TCP. */
         val USUAL_DNS = listOf("1.1.1.1", "tcp://8.8.8.8")
 
-        /** Xray looks for addresses itself, and leaves everything else to the DNS server. */
+        /** The core looks for addresses itself, and leaves everything else to the DNS server. */
         private val ANSWERS = listOf(json("action" to "hijack", "qType" to "1,28"), json("action" to "direct"))
 
         /**
          * Without HTTPS and SVCB records apps do not try QUIC or ECH first. The daemon asks for one to see
-         * whether it reaches Xray, so the answer must not depend on the name.
+         * whether it reaches the core, so the answer must not depend on the name.
          */
         private val NO_HINTS = json("action" to "return", "qType" to "64-65")
 
         /**
-         * Names that only mean something in the network the phone is in. Xray asks Android for most of
-         * the first ones, whatever the config says. The last ones are those of routers.
+         * Names that only mean something in the network the phone is in. The last ones are those of routers.
          */
         private val LOCAL_NAMES = listOf("regexp:^[^.]+$") + listOf(
             "local", "localdomain", "localhost", "lan", "home.arpa", "internal", "example", "invalid", "test",
@@ -346,7 +342,7 @@ class XrayConfig(
         /** Tag of the outbound that leads to [server]. */
         internal fun tagOf(server: Server) = SERVER + server.id
 
-        /** A Unix socket in the directory Xray runs in, for its user alone. */
+        /** A Unix socket in the directory the core runs in, for its user alone. */
         private fun socket(name: String) = "/proc/self/cwd/$name,0600"
     }
 }
@@ -361,13 +357,13 @@ internal fun usesUdp(outbound: JsonObject, path: String): Boolean = when (outbou
     else -> false
 }
 
-/** Whether Xray drops QUIC by itself, as it does with shared connections if it is not told otherwise. */
+/** Whether the core drops QUIC by itself, as it does with shared connections if it is not told otherwise. */
 private fun dropsQuic(outbound: JsonObject): Boolean {
     val multiplex = outbound.obj("settings.multiplex") ?: return false
     return sharesConnections(multiplex) && multiplex.text("xudpProxyUDP443") in listOf(null, "reject")
 }
 
-/** [outbound] with what Xray insists on, and without settings that are not in use. */
+/** [outbound] with what the core insists on, and without settings that are not in use. */
 internal fun complete(outbound: JsonObject): JsonObject {
     var out = inUse(outbound)
     if (out.text("protocol") == "vless" && out.text("settings.encryption") == null) out = out.setting("settings.encryption", "none")

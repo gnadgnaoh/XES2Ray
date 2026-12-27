@@ -2,14 +2,13 @@ package io.github.gnadgnaoh.xes2ray.core.daemon
 
 import io.github.gnadgnaoh.xes2ray.core.PrettyJson
 import io.github.gnadgnaoh.xes2ray.core.assertSameAsFile
-import io.github.gnadgnaoh.xes2ray.core.complaint
 import io.github.gnadgnaoh.xes2ray.core.json
 import io.github.gnadgnaoh.xes2ray.core.model.Auto
-import io.github.gnadgnaoh.xes2ray.core.model.Core
 import io.github.gnadgnaoh.xes2ray.core.model.Dns
 import io.github.gnadgnaoh.xes2ray.core.model.Mode
 import io.github.gnadgnaoh.xes2ray.core.model.Server
 import io.github.gnadgnaoh.xes2ray.core.model.Settings
+import io.github.gnadgnaoh.xes2ray.core.realCore
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -29,7 +28,6 @@ class PlanTest {
         name = name,
         outbound = json(
             "protocol" to "vless",
-            // Xray only talks to private addresses without encryption.
             "settings" to json("address" to address, "port" to port, "id" to "00000000-0000-4000-8000-000000000001"),
         ),
     )
@@ -53,11 +51,7 @@ class PlanTest {
                 "careful" to Plan.of(settings.copy(ipv6 = Auto.Auto, quic = Auto.Auto), servers[0], servers, null),
                 "pair" to Plan.of(settings, servers[0], servers, null, standIns = listOf(servers[1])),
             )
-            for ((name, plan) in plans) {
-                // Only our core goes on with another server by itself.
-                val cores = if (name == "pair") listOf(Core.Xes2ray) else Core.entries
-                for (core in cores) assertNull("$mode $core $name", complaint(core, plan.config))
-            }
+            for ((name, plan) in plans) assertNull("$mode $name", realCore.complaint(plan.config))
             val text = PrettyJson.encodeToString(JsonObject(plans.mapValues { PrettyJson.encodeToJsonElement(it.value) })) + "\n"
             assertSameAsFile("../daemon/tests/plans/${mode.name.lowercase()}.json", text)
         }
@@ -78,7 +72,7 @@ class PlanTest {
         for (mode in Mode.entries) {
             val plan = Plan.of(Settings(mode = mode), servers[0], servers, null)
             val changed = Plan.of(Settings(mode = mode), servers[0], servers, null, privateDns = true)
-            for (core in Core.entries) assertNull("$mode $core", complaint(core, changed.config))
+            assertNull("$mode", realCore.complaint(changed.config))
             // Or the daemon would not hear about it.
             assertNotEquals(plan.id, changed.id)
             fun sniffing(plan: Plan) = plan.config.getValue("inbounds").jsonArray.mapNotNull { it.jsonObject["sniffing"]?.jsonObject }

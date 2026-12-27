@@ -28,7 +28,6 @@ import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import io.github.gnadgnaoh.xes2ray.BuildConfig
 import io.github.gnadgnaoh.xes2ray.R
-import io.github.gnadgnaoh.xes2ray.core.model.Core
 import io.github.gnadgnaoh.xes2ray.data.isNewerThan
 import io.github.gnadgnaoh.xes2ray.data.newestVersion
 import java.io.IOException
@@ -40,7 +39,6 @@ import kotlinx.coroutines.withContext
 private class Part(val name: String, val licence: String, val address: String)
 
 private val parts = listOf(
-    Part("Xray-core ${BuildConfig.XRAY}", "MPL-2.0", "https://github.com/XTLS/Xray-core"),
     Part("bpf2socks ${BuildConfig.BPF2SOCKS}", "GPL-3.0", "https://github.com/Asterisk4Magisk/bpf2socks"),
     Part("hev-socks5-tunnel ${BuildConfig.HEV}", "MIT", "https://github.com/heiher/hev-socks5-tunnel"),
     Part("Jetpack Compose, AndroidX", "Apache-2.0", "https://developer.android.com/jetpack/androidx"),
@@ -59,7 +57,7 @@ fun About(go: (Place) -> Unit, back: () -> Unit) {
             Column(Modifier.fillMaxWidth(), Arrangement.spacedBy(4.dp), Alignment.CenterHorizontally) {
                 Text("XES2Ray", style = MaterialTheme.typography.headlineMedium)
                 Text(t("Version ${BuildConfig.VERSION_NAME}", "Phiên bản ${BuildConfig.VERSION_NAME}"), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text("${nameOf(Core.Xes2ray)} ${BuildConfig.CORE}", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("$CORE ${BuildConfig.CORE}", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(
                     t("Free software under the GNU GPL 3. It comes without any warranty.", "Phần mềm tự do theo giấy phép GNU GPL 3, không kèm bảo hành."),
                     color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium,

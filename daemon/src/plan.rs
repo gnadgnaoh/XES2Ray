@@ -7,23 +7,6 @@ use serde_json::Value;
 
 use crate::network::Kind;
 
-/// Which program carries the connections.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Make {
-    /// Our own core. Also for plans of versions that did not have it.
-    #[default]
-    Xes2ray,
-    /// The way back.
-    Xray,
-}
-
-impl fmt::Display for Make {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(if *self == Self::Xes2ray { "XES2Ray Core" } else { "Xray" })
-    }
-}
-
 /// How connections get from the apps to the core.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -33,21 +16,13 @@ pub enum Mode {
     Tproxy,
     /// The same, but TCP over IPv4 gets another destination on its way.
     Redirect,
-    /// They leave through a device from which Xray reads their packets. For our core another program does that.
+    /// They leave through a device from which another program reads their packets. That one also was a mode of its own.
+    #[serde(alias = "tun2socks")]
     Tun,
-    /// The other program also does that for Xray.
-    Tun2socks,
     /// BPF programs give them another destination.
     Bpf2socks,
     /// The app opens a VPN that ends in the core.
     Vpn,
-}
-
-impl Mode {
-    /// Whether packets go through a device of our own.
-    pub fn uses_device(self) -> bool {
-        matches!(self, Self::Tun | Self::Tun2socks)
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -78,9 +53,7 @@ pub struct Plan {
     pub id: String,
     /// Name of the server.
     pub name: String,
-    #[serde(default)]
-    pub core: Make,
-    /// The config of the core, in the format of Xray, complete but for what only the daemon knows.
+    /// The config of the core, complete but for what only the daemon knows.
     pub config: Value,
     #[serde(default)]
     pub mode: Mode,
@@ -119,7 +92,6 @@ impl fmt::Debug for Plan {
         f.debug_struct("Plan")
             .field("id", &self.id)
             .field("name", &self.name)
-            .field("core", &self.core)
             .field("mode", &self.mode)
             .field("networks", &self.networks)
             .field("apps", &self.apps)

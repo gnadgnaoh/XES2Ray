@@ -15,7 +15,7 @@ class Here(val outbound: JsonObject, val scope: JsonObject)
 /**
  * One setting of a server.
  *
- * [path] is relative to the scope of its section, [hint] is the value Xray uses when the field is
+ * [path] is relative to the scope of its section, [hint] is the value the core uses when the field is
  * left empty, or an example if that is not possible, and [basic] fields are the ones shown at once.
  */
 class Field(

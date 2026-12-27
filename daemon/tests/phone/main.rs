@@ -1,12 +1,10 @@
 //! Runs the daemon, its core and bpf2socks for real, on a phone made of network namespaces with the
 //! routing rules that Android's netd sets up. Needs root, `iptables` and programs for this machine:
 //!
-//!     for part in xes2ray-core xray bpf2socks hev; do ../$part/build.sh host; done && cargo test --test phone
+//!     for part in xray xes2ray-core bpf2socks hev; do ../$part/build.sh host; done && cargo test --test phone
 //!
-//! With `PHONE_CORE=xray` Xray does the work of our core.
-//!
-//! Behind the phone's mobile network and Wi-Fi there is an "internet" where a second Xray plays the
-//! proxy server. A host there tells everyone from which address they came, so each connection shows
+//! Behind the phone's mobile network and Wi-Fi there is an "internet" where Xray plays the proxy
+//! server. A host there tells everyone from which address they came, so each connection shows
 //! whether it went through the proxy. Without IPv6 in the kernel only IPv4 is tested.
 //!
 //! With the name of a mode as argument only this one is tested.
@@ -62,7 +60,7 @@ const NEIGHBOUR6: &str = "2001:db8:a::1";
 /// Where the core talks SOCKS.
 const HIDDEN: &str = "127.86.0.1";
 
-/// Not an answer of a real DNS server, but the one in Xray's config.
+/// Not an answer of a real DNS server, but the one in the config of the core.
 const PROXY_DNS: &str = "10.9.8.7";
 
 const BROWSER: App = App::of(10123);
@@ -80,21 +78,14 @@ const MOBILE: u32 = 100;
 const WIFI: u32 = 101;
 
 /// How connections get from the apps to the core. There is a phone for each.
-const MODES: [&str; 6] = ["tproxy", "redirect", "tun", "tun2socks", "bpf2socks", "vpn"];
+const MODES: [&str; 5] = ["tproxy", "redirect", "tun", "bpf2socks", "vpn"];
 const MODE: &str = "PHONE_MODE";
 
 /// Names of the only sections that shall run, with commas in between.
 const PARTS: &str = "PHONE_PARTS";
 
-/// Whether Xray does the work of our core.
-fn with_xray() -> bool {
-    env::var("PHONE_CORE").is_ok_and(|core| core == "xray")
-}
-
 /// The program that carries the connections.
-fn core() -> &'static str {
-    if with_xray() { "libxray.so" } else { "libxes2ray-core.so" }
-}
+const CORE: &str = "libxes2ray-core.so";
 
 fn mode() -> &'static str {
     static NAME: LazyLock<String> = LazyLock::new(|| env::var(MODE).unwrap());
@@ -111,12 +102,7 @@ fn in_vpn() -> bool {
 
 /// Whether packets go through a device of the daemon.
 fn has_device() -> bool {
-    mode().starts_with("tun")
-}
-
-/// Whether there can only be one core at a time, as packets go to it from a device.
-fn stands_alone() -> bool {
-    in_vpn() || with_xray() && mode() == "tun"
+    mode() == "tun"
 }
 
 /// Programs between the kernel and the core, and the one that this phone needs.
@@ -125,8 +111,7 @@ const HELPERS: [&str; 2] = ["bpf2socks", "hev"];
 fn helper() -> Option<&'static str> {
     match mode() {
         "bpf2socks" => Some(HELPERS[0]),
-        "tun2socks" => Some(HELPERS[1]),
-        "tun" | "vpn" if !with_xray() => Some(HELPERS[1]),
+        "tun" | "vpn" => Some(HELPERS[1]),
         _ => None,
     }
 }
@@ -224,16 +209,10 @@ fn everything(test: &mut Test) {
     test.section("without QUIC and IPv6", without_quic_and_ipv6);
     test.section("another server", another_server);
     test.section("the server is dead", server_is_dead);
-    if !with_xray() {
-        test.section("servers stand in for each other", servers_stand_in);
-    }
-    if !with_xray() {
-        test.section("only the server can be reached", only_the_server);
-    }
-    test.section("a config that no core knows", bad_config);
-    if !with_xray() {
-        test.section("the other core", other_core);
-    }
+    test.section("servers stand in for each other", servers_stand_in);
+    test.section("only the server can be reached", only_the_server);
+    test.section("a config that the core does not know", bad_config);
+    test.section("a plan of an older version", old_plan);
     test.section("a server over QUIC", server_over_quic);
     test.section("another config", another_config);
     test.section("another network", another_network);
@@ -321,14 +300,14 @@ fn counts(daemon: &mut Daemon, least: u64) -> Check {
 
 fn dns() -> Vec<Check> {
     let netd = App { mark: EXPLICIT | PROTECTED | MOBILE, ..App::of(0) };
-    // Soon after a DNS query an app may get the same port, which Xray still remembers.
+    // Soon after a DNS query an app may get the same port, which the core still remembers.
     let next = App { port: 45678, ..BROWSER };
     let mut checks = vec![
         arrives("the system asks for an app", netd.resolves("10.0.0.1"), PROXY_DNS),
         arrives("an app asks by itself", BROWSER.resolves("10.0.0.1"), PROXY_DNS),
         arrives("an excluded app asks by itself", BANK.resolves("10.0.0.1"), DIRECT),
         arrives("a name on the internet", netd.looks_up(&fresh_name(), ADDRESS, "10.0.0.1"), A),
-        // Xray does not have a way to its own DNS server for these.
+        // The core only looks for addresses itself.
         arrives("something else about it", netd.looks_up(&fresh_name(), TEXT, "10.0.0.1"), DIRECT),
         arrives("an app asks from a port", next.resolves("10.0.0.1"), PROXY_DNS),
         arrives("the port is used for something else", (soon(), next.asks(HOST, 4000, Type::DGRAM)).1, A),
@@ -341,14 +320,14 @@ fn dns() -> Vec<Check> {
     if has_ipv6() {
         checks.push(arrives("the system asks over IPv6", netd.resolves("2001:db8:a::1"), PROXY_DNS));
     }
-    // Xray would ask Android for them, and so itself.
+    // The core would ask Android for them, and so itself.
     for name in ["printer", "nas.lan", "a.localdomain", "a.internal", "a.example", "a.invalid", "fritz.box"] {
         checks.push(arrives(&format!("{name} is something nearby"), netd.looks_up(name, ADDRESS, "10.0.0.1"), DIRECT));
     }
     checks
 }
 
-/// Xray is the only DNS server that a VPN has.
+/// The core is the only DNS server that a VPN has.
 fn dns_in_vpn() -> Vec<Check> {
     let began = Instant::now();
     let answer = BROWSER.resolves(vpn::DNS);
@@ -410,7 +389,7 @@ fn private_dns(daemon: &mut Daemon) -> Vec<Check> {
         // The provider has told where that is, and the server need not know the name.
         arrives("a website", BROWSER.visits("only.the.provider.knows.it", HOST), A),
         arrives(
-            "where Xray asks for names",
+            "where the core asks for names",
             asks(BROWSER, "127.86.0.1", netd::hidden_port().unwrap(), Type::DGRAM),
             REFUSED,
         ),
@@ -482,21 +461,21 @@ fn private_dns_in_vpn(daemon: &mut Daemon) -> Vec<Check> {
         daemon.hears_from_android("rmnet0", dns, silent);
         daemon.status()["silentProvider"].as_str().map(String::from)
     };
-    let before = processes(core());
+    let before = processes(CORE);
     let heard = mobile(daemon, &[NEIGHBOUR], None);
     let mut checks = vec![
         expect("the app says that Android does not find names", heard.is_none()),
-        expect("the core has nobody to ask any more, so there is a new one", processes(core()) != before),
+        expect("the core has nobody to ask any more, so there is a new one", processes(CORE) != before),
         all_go(BROWSER, A),
     ];
     let result = daemon.start(plan("named"));
-    let (before, vpn) = (processes(core()), vpn::device());
+    let (before, vpn) = (processes(CORE), vpn::device());
     let heard = mobile(daemon, &[NEIGHBOUR, HOST], Some(netd::SILENT));
     checks.extend([
         expect(format!("the server is found by its name: {result:?}"), result.is_ok()),
         all_go(BROWSER, A),
         expect("the provider does not answer", heard.as_deref() == Some(netd::SILENT)),
-        expect("that does not disturb anybody", processes(core()) == before && vpn::device() == vpn),
+        expect("that does not disturb anybody", processes(CORE) == before && vpn::device() == vpn),
     ]);
     let result = daemon.start(plan(B));
     checks.extend([
@@ -529,11 +508,11 @@ fn soon() {
     thread::sleep(Duration::from_millis(20));
 }
 
-/// The kernel speaks for apps that have closed their end. If that does not go to Xray, it tells the
-/// host the address of the phone, and Xray waits for it in vain.
+/// The kernel speaks for apps that have closed their end. If that does not go to the core, it tells the
+/// host the address of the phone, and the core waits for it in vain.
 fn apps_close_connections(daemon: &mut Daemon) -> Vec<Check> {
     let all_end = |name| {
-        // Behind a device nobody says goodbye to a connection that was closing when Xray was replaced,
+        // Behind a device nobody says goodbye to a connection that was closing when the core was replaced,
         // and with an older kernel neither after a crash. The kernel forgets it after a minute or two.
         let is_forgotten =
             |line: &String| has_device() && line.ends_with(" 05 0") || !is_since(4, 5) && line.ends_with(" 09 0");
@@ -592,11 +571,6 @@ fn no_quic() -> &'static str {
     if bridge() || in_vpn() { LOST } else { REFUSED }
 }
 
-/// A browser turns to TCP when it hears that there is no QUIC. Our core says that in its language.
-fn no_browser() -> &'static str {
-    if with_xray() { no_quic() } else { REFUSED }
-}
-
 fn without_quic_and_ipv6(daemon: &mut Daemon) -> Vec<Check> {
     let result = daemon.start(plan(CAREFUL));
     let began = Instant::now();
@@ -606,7 +580,8 @@ fn without_quic_and_ipv6(daemon: &mut Daemon) -> Vec<Check> {
         expect(format!("it changes: {result:?}"), result.is_ok()),
         arrives("QUIC", quic, no_quic()),
         expect(format!("that takes {took:?}"), no_quic() == LOST || took < Duration::from_millis(100)),
-        arrives("a browser", BROWSER.says_hello(HOST), no_browser()),
+        // It turns to TCP when it hears that there is no QUIC. The core says that in its language.
+        arrives("a browser", BROWSER.says_hello(HOST), REFUSED),
         arrives("other UDP", BROWSER.asks(HOST, 4000, Type::DGRAM), A),
         arrives("TCP", BROWSER.asks(HOST, 443, Type::STREAM), A),
         all_go(BANK, DIRECT),
@@ -706,8 +681,8 @@ fn hotspot(daemon: &mut Daemon) -> Vec<Check> {
 
 fn another_server(daemon: &mut Daemon) -> Vec<Check> {
     daemon.start(plan(A)).unwrap();
-    eventually(|| processes(core()).len() == 1);
-    let before = processes(core());
+    eventually(|| processes(CORE).len() == 1);
+    let before = processes(CORE);
     let mut download = Line::open(BROWSER, 80, Type::STREAM);
     let mut call = Line::open(BROWSER, 4000, Type::DGRAM);
     let mut took = Duration::ZERO;
@@ -718,7 +693,7 @@ fn another_server(daemon: &mut Daemon) -> Vec<Check> {
         result.unwrap();
     });
     vec![
-        expect(format!("it changes in {took:?} in the same process"), processes(core()) == before),
+        expect(format!("it changes in {took:?} in the same process"), processes(CORE) == before),
         expect(format!("connections opened during the change: {ways:?}"), ways.keys().all(|way| way == A || way == B)),
         all_go(BROWSER, B),
         arrives("an open connection has time to finish", download.ask(), A),
@@ -789,11 +764,11 @@ fn servers_stand_in(daemon: &mut Daemon) -> Vec<Check> {
     // A change of one server does not disturb those who use the other.
     let mut download = Line::open(BROWSER, 80, Type::STREAM);
     pair["config"]["outbounds"][1]["settings"]["email"] = "b@lab".into();
-    let before = processes(core());
+    let before = processes(CORE);
     let result = daemon.start(pair);
     thread::sleep(Duration::from_secs(2));
     checks.extend([
-        expect(format!("one of them changes: {result:?}"), result.is_ok() && processes(core()) == before),
+        expect(format!("one of them changes: {result:?}"), result.is_ok() && processes(CORE) == before),
         arrives("an open connection goes on", download.ask(), A),
         expect("back again", daemon.start(plan(A)).is_ok()),
         all_go(BROWSER, A),
@@ -802,7 +777,7 @@ fn servers_stand_in(daemon: &mut Daemon) -> Vec<Check> {
 }
 
 fn another_config(daemon: &mut Daemon) -> Vec<Check> {
-    let before = processes(core());
+    let before = processes(CORE);
     let mut config = config(B);
     config["log"]["loglevel"] = "error".into();
     let mut download = Line::open(BROWSER, 80, Type::STREAM);
@@ -814,8 +789,8 @@ fn another_config(daemon: &mut Daemon) -> Vec<Check> {
         took = began.elapsed();
         result.unwrap();
     });
-    let mut checks = vec![expect(format!("it changes in {took:?} with a new process"), processes(core()) != before)];
-    if !stands_alone() {
+    let mut checks = vec![expect(format!("it changes in {took:?} with a new process"), processes(CORE) != before)];
+    if !in_vpn() {
         checks.extend([
             expect(
                 format!("connections opened during the change: {ways:?}"),
@@ -826,7 +801,7 @@ fn another_config(daemon: &mut Daemon) -> Vec<Check> {
     }
     checks.extend([
         all_go(BROWSER, B),
-        expect("then the old process is gone", eventually(|| processes(core()).len() == 1)),
+        expect("then the old process is gone", eventually(|| processes(CORE).len() == 1)),
         expect(format!("and so is the connection: {}", download.ask()), download.ask() != A),
         arrives("a call goes on", call.keep_asking(), B),
         expect("back again", daemon.start(plan(A)).is_ok()),
@@ -863,28 +838,26 @@ fn only_the_server(daemon: &mut Daemon) -> Vec<Check> {
     checks
 }
 
-/// Our core refuses what it does not know, and nobody takes its place without being asked. The other one only
-/// works for those who want it.
-fn other_core(daemon: &mut Daemon) -> Vec<Check> {
-    let mut config = config(B);
-    config["outbounds"][0]["mux"] = json!({ "enabled": true });
-    let refused = daemon.start(with(plan(B), json!({ "config": config })));
-    let words = format!("{refused:?}");
-    let mut checks = vec![
-        expect(format!("it says what is wrong: {words}"), words.contains("XES2Ray Core") && words.contains("mux")),
-        expect(format!("ours is still there: {}", daemon.status()), daemon.status()["core"] == "xes2ray"),
-        all_go(BROWSER, A),
-    ];
-    let result = daemon.start(with(plan(B), json!({ "core": "xray" })));
-    checks.extend([
-        expect(format!("Xray works: {result:?}"), result.is_ok()),
-        expect(format!("it says so: {}", daemon.status()), daemon.status()["core"] == "xray"),
+/// The daemon goes on with one of these after an update, until somebody opens the app.
+fn old_plan(daemon: &mut Daemon) -> Vec<Check> {
+    let mut old = with(plan(B), json!({ "core": "xray" }));
+    if has_device() || in_vpn() {
+        // Then the core got packets.
+        let entrance = &mut old["config"]["inbounds"][0];
+        let settings = json!({ "name": "tun0", "MTU": 1500 });
+        *entrance = json!({ "tag": "tun", "protocol": "tun", "settings": settings, "sniffing": entrance["sniffing"] });
+    }
+    if has_device() {
+        // That was a mode of its own.
+        old["mode"] = "tun2socks".into();
+    }
+    let result = daemon.start(old);
+    vec![
+        expect(format!("it works: {result:?}"), result.is_ok()),
         all_go(BROWSER, B),
         expect("back again", daemon.start(plan(A)).is_ok()),
-        expect("ours goes on", daemon.status()["core"] == "xes2ray"),
         all_go(BROWSER, A),
-    ]);
-    checks
+    ]
 }
 
 /// It speaks HTTP/3 at the port where the phone keeps apps from using QUIC.
@@ -899,19 +872,12 @@ fn server_over_quic(daemon: &mut Daemon) -> Vec<Check> {
         expect(format!("it works: {result:?}"), result.is_ok()),
         all_go(BROWSER, A),
         arrives("a name", BROWSER.looks_up(&fresh_name(), ADDRESS, if in_vpn() { vpn::DNS } else { "10.0.0.1" }), A),
-        expect(
-            "it is QUIC",
-            // Xray does not connect its sockets.
-            with_xray() || output("ss -unH state established").contains(&format!("{SERVER}:{QUIC_PORT}")),
-        ),
+        expect("it is QUIC", output("ss -unH state established").contains(&format!("{SERVER}:{QUIC_PORT}"))),
         many_calls().remove(0),
     ];
     move_to(daemon, "wlan0");
     daemon.wait_for(|daemon| daemon.status()["interface"] == "wlan0");
-    if !with_xray() {
-        checks.push(expect("connections do not stay behind", old.ends()));
-    }
-    checks.push(all_go(BROWSER, A));
+    checks.extend([expect("connections do not stay behind", old.ends()), all_go(BROWSER, A)]);
     move_to(daemon, "rmnet0");
     daemon.wait_for(|daemon| daemon.status()["interface"] == "rmnet0");
     checks.extend([all_go(BROWSER, A), expect("back again", daemon.start(plan(A)).is_ok()), all_go(BROWSER, A)]);
@@ -922,9 +888,9 @@ fn bad_config(daemon: &mut Daemon) -> Vec<Check> {
     let mut config = config(B);
     config["outbounds"][0]["protocol"] = "nonsense".into();
     config["dns"] = json!({});
-    let result = daemon.start(with(plan(B), json!({ "config": config })));
+    let result = format!("{:?}", daemon.start(with(plan(B), json!({ "config": config }))));
     vec![
-        expect(format!("it says why: {result:?}"), result.is_err_and(|e| e.contains("nonsense"))),
+        expect(format!("it says why: {result}"), result.contains("XES2Ray Core") && result.contains("nonsense")),
         expect("the old server stays", daemon.status()["plan"] == plan(A)["id"]),
         all_go(BROWSER, A),
     ]
@@ -980,7 +946,7 @@ fn another_network(daemon: &mut Daemon) -> Vec<Check> {
         arrives("push messages", BROWSER.asks(HOST, 5228, Type::STREAM), DIRECT),
     ]);
     if !in_vpn() {
-        // Xray leaves these to the DNS server that was asked. bpf2socks takes turns with a few connections.
+        // The core leaves these to the DNS server that was asked. bpf2socks takes turns with a few connections.
         let netd = App { mark: EXPLICIT | PROTECTED | WIFI, ..App::of(0) };
         checks
             .extend((0..8).map(|_| arrives("something nearby", netd.looks_up("nas.lan", ADDRESS, "10.1.0.1"), DIRECT)));
@@ -1046,17 +1012,16 @@ fn core_crashes(daemon: &mut Daemon) -> Vec<Check> {
     // Now it has a clean record, and the last change is over.
     daemon.start(plan(A)).unwrap();
     daemon.catch_up();
-    eventually(|| processes(core()).len() == 1);
+    eventually(|| processes(CORE).len() == 1);
     let log = daemon.call("core", json!({ "follow": true })).unwrap();
-    let name = if with_xray() { "Xray 26" } else { "XES2Ray Core" };
     let crash = |daemon: &mut Daemon| {
         let crashes = daemon.hears("signal: 9");
-        run(&format!("kill -9 {}", processes(core())[0]));
+        run(&format!("kill -9 {}", processes(CORE)[0]));
         daemon.wait_for(|daemon| daemon.hears("signal: 9") > crashes)
     };
     let first = crash(daemon);
     let mut checks = vec![
-        expect("the log tells how it began", log.as_str().unwrap().contains(name)),
+        expect("the log tells how it began", log.as_str().unwrap().contains("XES2Ray Core")),
         expect(format!("a new one takes over: {first}"), first["state"] == "on"),
         all_go(BROWSER, A),
     ];
@@ -1075,13 +1040,12 @@ fn core_crashes(daemon: &mut Daemon) -> Vec<Check> {
         crash(daemon);
     }
     checks.extend([
-        if in_vpn() && !with_xray() {
+        if in_vpn() {
             // Hev is still there, but finds nobody.
             let answer = BROWSER.asks(HOST, 80, Type::STREAM);
             expect(format!("nobody answers: {answer}"), ![A, B, DIRECT].contains(&&*answer))
         } else {
-            // In a VPN nobody takes the packets of Xray out of the device then.
-            all_go(BROWSER, if in_vpn() { LOST } else { REFUSED })
+            all_go(BROWSER, REFUSED)
         },
         all_go(BANK, DIRECT),
         goes("the local network", BROWSER, NEIGHBOUR, DIRECT),
@@ -1140,7 +1104,7 @@ fn daemon_crashes(daemon: &mut Daemon) -> Vec<Check> {
     vec![
         expect("there is a new one", processes(worker())[0] != old),
         expect(format!("it goes on: {}", daemon.status()), daemon.status()["state"] == "on"),
-        expect("the old core is gone", processes(core()).len() == 1),
+        expect("the old core is gone", processes(CORE).len() == 1),
         expect("so are its helpers", helpers_are(helper())),
         all_go(BROWSER, A),
     ]
@@ -1154,8 +1118,7 @@ fn log_tells_everything(daemon: &mut Daemon) -> Vec<Check> {
     let core = || ["core.old.txt", "core.txt"].map(read);
     let (text, words) = (files().concat(), core().concat());
     let before = text.rsplit_once("daemon/daemon: xes2rayd").map_or("", |(before, _)| before);
-    let (name, sign) =
-        if with_xray() { ("Xray 26", "proxy/vless/outbound") } else { ("XES2Ray Core 0", "accepted tcp:") };
+    let (name, sign) = ("XES2Ray Core 0", "accepted tcp:");
     let report = Command::new(daemon::daemon()).args(["report", vpn::HOME]).output().unwrap();
     let report = String::from_utf8_lossy(&report.stdout);
     let mut checks = vec![
@@ -1181,7 +1144,7 @@ fn log_tells_everything(daemon: &mut Daemon) -> Vec<Check> {
 /// The app has it open as well.
 fn vpn_outlives_daemon(daemon: &mut Daemon) -> Vec<Check> {
     let before = vpn::device();
-    let gone = || eventually(|| processes(core()).is_empty());
+    let gone = || eventually(|| processes(CORE).is_empty());
     let mut checks = vec![
         expect("the core is gone, too", gone()),
         all_go(BROWSER, LOST),
@@ -1221,7 +1184,7 @@ fn vpn_outlives_daemon(daemon: &mut Daemon) -> Vec<Check> {
 fn service_ends(daemon: &mut Daemon) -> Vec<Check> {
     drop(daemon.service.take());
     vpn::app_ends();
-    let ends = eventually(|| vpn::device().is_none() && processes(core()).is_empty());
+    let ends = eventually(|| vpn::device().is_none() && processes(CORE).is_empty());
     let mut checks = vec![expect("its VPN ends", ends), all_go(BROWSER, DIRECT)];
     checks.push(expect("the daemon as well", eventually(|| processes("libxes2rayd.so").is_empty())));
     *daemon = Daemon::connect();
@@ -1243,7 +1206,7 @@ fn off_again(daemon: &mut Daemon, untouched: &BTreeSet<String>) -> Vec<Check> {
         all_go(BROWSER, DIRECT),
         expect("connections through the proxy end", line.ask() != A),
         expect(format!("nothing is left behind: {left:?}"), left.is_empty()),
-        expect("the core is gone", processes(core()).is_empty()),
+        expect("the core is gone", processes(CORE).is_empty()),
         expect("its helpers as well", helpers_are(None)),
         expect("the daemon stays while the app is open", !processes(worker()).is_empty()),
     ];
@@ -1262,12 +1225,10 @@ fn plan_for(mode: &str, name: &str) -> Value {
         "tproxy" => include_str!("../plans/tproxy.json"),
         "redirect" => include_str!("../plans/redirect.json"),
         "tun" => include_str!("../plans/tun.json"),
-        "tun2socks" => include_str!("../plans/tun2socks.json"),
         "bpf2socks" => include_str!("../plans/bpf2socks.json"),
         _ => include_str!("../plans/vpn.json"),
     };
-    let core = if with_xray() { "xray" } else { "xes2ray" };
-    with(serde_json::from_str::<Value>(plans).unwrap()[name].take(), json!({ "core": core }))
+    serde_json::from_str::<Value>(plans).unwrap()[name].take()
 }
 
 fn with(mut plan: Value, changes: Value) -> Value {

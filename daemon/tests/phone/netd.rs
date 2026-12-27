@@ -249,7 +249,7 @@ fn call(provider: &str) -> io::Result<Socket> {
     Ok(socket)
 }
 
-/// The first message of TLS, as far as Xray looks at it. What follows is not encrypted here.
+/// The first message of TLS, as far as the core looks at it. What follows is not encrypted here.
 fn hello(name: &str) -> Vec<u8> {
     fn sized(size: usize, content: &[u8]) -> Vec<u8> {
         [&(content.len() as u32).to_be_bytes()[4 - size..], content].concat()
@@ -289,7 +289,7 @@ pub fn answer_questions(mut client: TcpStream) -> io::Result<()> {
     }
 }
 
-/// The port at which the daemon answers the questions of Xray about names.
+/// The port at which the daemon answers the questions of the core about names.
 pub fn hidden_port() -> Option<u16> {
     // The bytes of 127.86.0.1 are in the order of the computer.
     let place = format!("{:08X}:", u32::from_ne_bytes([127, 86, 0, 1]));

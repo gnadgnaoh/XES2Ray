@@ -2,7 +2,7 @@
 //! device of our own, or by bpf2socks with the firewall's help.
 
 use std::net::SocketAddr;
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::AsFd;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -17,7 +17,7 @@ use crate::journal;
 use crate::kernel::{self, Kernel};
 use crate::names::Names;
 use crate::network::Network;
-use crate::plan::{Make, Mode, Plan};
+use crate::plan::{Mode, Plan};
 use crate::private_dns::{self, DNS_OVER_TLS, Watch};
 use crate::probe::{self, Verdict};
 use crate::process::{Program, hear};
@@ -103,22 +103,10 @@ impl Root {
     }
 
     /// How connections get into a new core.
-    pub fn inlet(&mut self, mode: Mode, make: Make) -> Result<Inlet<'_>> {
-        if mode == Mode::Tun && make == Make::Xray {
-            // Both would read from the device.
-            self.tunnel = None;
-            return Ok(Inlet::Device(self.device()?));
-        }
+    pub fn inlet(&self) -> Inlet {
         // Bpf2socks and hev only know one port.
         let bridge = self.bridge.as_ref().map(|bridge| bridge.task.socks);
-        Ok(Inlet::Ports(bridge.or(self.tunnel.as_ref().map(|tunnel| tunnel.socks))))
-    }
-
-    fn device(&mut self) -> Result<BorrowedFd<'_>> {
-        if self.device.is_none() {
-            self.device = Some(Device::open()?);
-        }
-        Ok(self.device.as_ref().unwrap().as_fd())
+        Inlet::Ports(bridge.or(self.tunnel.as_ref().map(|tunnel| tunnel.socks)))
     }
 
     /// Who tells the core about names that it has to know before the proxy works.
@@ -143,7 +131,7 @@ impl Root {
             (self.watch, self.asks) = (None, None);
         }
         self.count_apps(plan);
-        kernel::tune(&mut state.settings, plan.mode.uses_device());
+        kernel::tune(&mut state.settings, plan.mode == Mode::Tun);
         set_hardware_offload(!plan.hotspot, state);
     }
 
@@ -179,12 +167,14 @@ impl Root {
         if let Some(bridge) = &mut self.bridge {
             bridge.follow(now.network)?;
         }
-        let socks = now.plan.filter(|plan| plan.mode.uses_device()).and(now.core);
-        let socks = socks.filter(|core| !core.has_device).map(|core| core.port);
+        let socks = now.plan.filter(|plan| plan.mode == Mode::Tun).and(now.core).map(|core| core.port);
         if let Some(port) = socks.filter(|&port| self.tunnel.as_ref().is_none_or(|tunnel| tunnel.socks != port)) {
             self.tunnel = None;
-            self.device()?;
-            let tunnel = Tunnel::start(&self.hev, self.device.as_ref().unwrap().as_fd(), port, None)?;
+            let device = match self.device.take() {
+                Some(device) => device,
+                None => Device::open()?,
+            };
+            let tunnel = Tunnel::start(&self.hev, self.device.insert(device).as_fd(), port, None)?;
             self.poll.add(&tunnel, BRIDGE)?;
             self.tunnel = Some(tunnel);
         }
@@ -196,7 +186,7 @@ impl Root {
         if socks.is_none() {
             self.tunnel = None;
         }
-        if now.plan.is_some_and(|plan| !plan.mode.uses_device()) {
+        if now.plan.is_some_and(|plan| plan.mode != Mode::Tun) {
             self.device = None;
         }
         let leads = if now.plan.is_some() && now.core.is_some() { now.network.id } else { None };
@@ -252,9 +242,7 @@ impl Root {
         let entrance = match (plan.mode, now.core) {
             (Mode::Tproxy, Some(core)) => Entrance::Tproxy { port: core.port, ipv6 },
             (Mode::Redirect, Some(core)) => Entrance::Redirect { port: core.port, ipv6 },
-            (Mode::Tun | Mode::Tun2socks, Some(core)) if core.has_device || self.tunnel.is_some() => {
-                Entrance::Device { ipv6 }
-            }
+            (Mode::Tun, Some(_)) if self.tunnel.is_some() => Entrance::Device { ipv6 },
             (Mode::Bpf2socks, Some(_)) => {
                 self.bridge.as_ref().map_or(Entrance::Closed, |bridge| Entrance::Bridge { port: bridge.port })
             }

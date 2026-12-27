@@ -25,12 +25,12 @@ private fun JsonObject.tuned(stream: String, address: String?): JsonObject {
     val network = text("$stream.network")
     val udp = usesUdp(this, stream)
     if (network == "xhttp" && text("$stream.xhttpSettings.mode") !in listOf("stream-up", "stream-one")) {
-        // Xray sends one part after the other without waiting for the server. With parts of the usual
-        // size, 1 MB, a slow server makes them pile up until the memory is full.
+        // Several parts are on their way at once, and stay in memory until the server has them. Usually they
+        // may have 1 MB.
         out = out.default("$stream.xhttpSettings.scMaxEachPostBytes", 256 * 1024)
     }
     if (udp && network != "kcp" && at("$stream.xhttpSettings.xmux.hKeepAlivePeriod") == null) {
-        // Many networks forget about UDP after 30 to 60 seconds. Xray would send something every 10.
+        // Many networks forget about UDP after 30 to 60 seconds. The core would send something every 10.
         out = out.default("$stream.finalmask.quicParams.keepAlivePeriod", 30)
     }
     val socket = "$stream.sockopt"
@@ -43,7 +43,7 @@ private fun JsonObject.tuned(stream: String, address: String?): JsonObject {
         out = out.default("$socket.tcpUserTimeout", 30_000)
     }
     if (address != null && !Checks.isIp(address)) {
-        // Asks Xray's own DNS, which leaves out addresses that the current network cannot reach. That is
+        // Asks the core's own DNS, which leaves out addresses that the current network cannot reach. That is
         // also how Android gets asked, so it would only take longer to do so again if there is no answer.
         out = out.default("$socket.domainStrategy", if (udp) "ForceIPv4v6" else "ForceIP")
         if (!udp) out = out.default("$socket.happyEyeballs.tryDelayMs", 250)

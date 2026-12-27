@@ -25,11 +25,8 @@ concurrency:
 
 jobs:
   xray:
-    name: Xray (${{ matrix.abi }})
+    name: Xray, the server in tests
     runs-on: ubuntu-24.04
-    strategy:
-      matrix:
-        abi: [host, arm64-v8a, armeabi-v7a, x86_64, x86]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -37,8 +34,8 @@ jobs:
       - id: cache
         uses: actions/cache@v6
         with:
-          path: xray/out/${{ matrix.abi }}
-          key: xray-${{ matrix.abi }}-${{ hashFiles('versions.env', 'native.sh', 'xray/build.sh') }}
+          path: xray/out/host
+          key: xray-host-${{ hashFiles('versions.env', 'native.sh', 'xray/build.sh') }}
       - if: steps.cache.outputs.cache-hit != 'true'
         run: xray/source.sh
       - if: steps.cache.outputs.cache-hit != 'true'
@@ -46,10 +43,8 @@ jobs:
         with:
           go-version-file: xray/src/go.mod
           cache-dependency-path: xray/src/go.sum
-      - if: steps.cache.outputs.cache-hit != 'true' && matrix.abi != 'host'
-        run: . ./versions.env && yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null
       - if: steps.cache.outputs.cache-hit != 'true'
-        run: xray/build.sh ${{ matrix.abi }}
+        run: xray/build.sh
 
   helpers:
     name: bpf2socks and hev
@@ -115,16 +110,13 @@ jobs:
           key: daemon-${{ env.VERSION }}
 
   simulator:
-    name: Phone simulator (${{ matrix.core }}, ${{ matrix.iptables }})
+    name: Phone simulator (${{ matrix.iptables }})
     needs: [xray, helpers, core]
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { core: xes2ray, iptables: nft }
-          - { core: xes2ray, iptables: legacy }
-          - { core: xray, iptables: nft }
+        iptables: [nft, legacy]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -155,7 +147,6 @@ jobs:
       - working-directory: daemon
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
-          PHONE_CORE: ${{ matrix.core }}
         run: |
           sudo modprobe tcp_bbr
           sudo update-alternatives --set iptables /usr/sbin/iptables-${{ matrix.iptables }}
@@ -196,7 +187,7 @@ jobs:
 
   app:
     name: App
-    needs: [xray, helpers, core, daemon]
+    needs: [helpers, core, daemon]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -217,26 +208,6 @@ jobs:
             app/build/screens
             app/build/reports/tests/testDebugUnitTest
           retention-days: 3
-      - uses: actions/cache/restore@v6
-        with:
-          path: xray/out/arm64-v8a
-          key: xray-arm64-v8a-${{ hashFiles('versions.env', 'native.sh', 'xray/build.sh') }}
-          fail-on-cache-miss: true
-      - uses: actions/cache/restore@v6
-        with:
-          path: xray/out/armeabi-v7a
-          key: xray-armeabi-v7a-${{ hashFiles('versions.env', 'native.sh', 'xray/build.sh') }}
-          fail-on-cache-miss: true
-      - uses: actions/cache/restore@v6
-        with:
-          path: xray/out/x86_64
-          key: xray-x86_64-${{ hashFiles('versions.env', 'native.sh', 'xray/build.sh') }}
-          fail-on-cache-miss: true
-      - uses: actions/cache/restore@v6
-        with:
-          path: xray/out/x86
-          key: xray-x86-${{ hashFiles('versions.env', 'native.sh', 'xray/build.sh') }}
-          fail-on-cache-miss: true
       - uses: actions/cache/restore@v6
         with:
           path: |
@@ -267,7 +238,7 @@ jobs:
       - name: Everything is in it
         run: |
           cd app/build/outputs/apk/release
-          test "$(unzip -l app-universal-release.apk | grep -c 'lib/.*/lib\(xes2ray-core\|xray\|xes2rayd\|bpf2socks\|hev\)\.so')" = 20
+          test "$(unzip -l app-universal-release.apk | grep -c 'lib/.*/lib\(xes2ray-core\|xes2rayd\|bpf2socks\|hev\)\.so')" = 16
           for apk in *.apk; do "$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)/zipalign" -c -P 16 4 "$apk"; done
       - run: module/build.sh
       - uses: actions/cache/save@v6

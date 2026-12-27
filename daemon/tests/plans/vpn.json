@@ -1,8 +1,7 @@
 {
   "a": {
-    "id": "aab52b4f9520bfa1",
+    "id": "8481faa5f69c1007",
     "name": "a",
-    "core": "xes2ray",
     "config": {
       "log": {
         "access": "",
@@ -121,11 +120,13 @@
       },
       "inbounds": [
         {
-          "tag": "tun",
-          "protocol": "tun",
+          "tag": "socks",
+          "listen": "127.0.0.1",
+          "port": 1,
+          "protocol": "socks",
           "settings": {
-            "name": "tun0",
-            "MTU": 1500
+            "auth": "noauth",
+            "udp": true
           },
           "sniffing": {
             "enabled": true,
@@ -304,9 +305,8 @@
     "autostart": false
   },
   "b": {
-    "id": "c2599ed76aa3f795",
+    "id": "65c664c494cd32e4",
     "name": "b",
-    "core": "xes2ray",
     "config": {
       "log": {
         "access": "",
@@ -425,11 +425,13 @@
       },
       "inbounds": [
         {
-          "tag": "tun",
-          "protocol": "tun",
+          "tag": "socks",
+          "listen": "127.0.0.1",
+          "port": 1,
+          "protocol": "socks",
           "settings": {
-            "name": "tun0",
-            "MTU": 1500
+            "auth": "noauth",
+            "udp": true
           },
           "sniffing": {
             "enabled": true,
@@ -608,9 +610,8 @@
     "autostart": false
   },
   "named": {
-    "id": "423fafc51b2c68dd",
+    "id": "b1cc898606689c68",
     "name": "named",
-    "core": "xes2ray",
     "config": {
       "log": {
         "access": "",
@@ -730,11 +731,13 @@
       },
       "inbounds": [
         {
-          "tag": "tun",
-          "protocol": "tun",
+          "tag": "socks",
+          "listen": "127.0.0.1",
+          "port": 1,
+          "protocol": "socks",
           "settings": {
-            "name": "tun0",
-            "MTU": 1500
+            "auth": "noauth",
+            "udp": true
           },
           "sniffing": {
             "enabled": true,
@@ -918,9 +921,8 @@
     "autostart": false
   },
   "careful": {
-    "id": "6fa17087f3d57ee2",
+    "id": "1d256104d8de12c9",
     "name": "a",
-    "core": "xes2ray",
     "config": {
       "log": {
         "access": "",
@@ -1041,11 +1043,13 @@
       },
       "inbounds": [
         {
-          "tag": "tun",
-          "protocol": "tun",
+          "tag": "socks",
+          "listen": "127.0.0.1",
+          "port": 1,
+          "protocol": "socks",
           "settings": {
-            "name": "tun0",
-            "MTU": 1500
+            "auth": "noauth",
+            "udp": true
           },
           "sniffing": {
             "enabled": true,
@@ -1229,9 +1233,8 @@
     "autostart": false
   },
   "pair": {
-    "id": "b155f3afb1ba2733",
+    "id": "04c80668998c154f",
     "name": "a",
-    "core": "xes2ray",
     "config": {
       "log": {
         "access": "",
@@ -1350,11 +1353,13 @@
       },
       "inbounds": [
         {
-          "tag": "tun",
-          "protocol": "tun",
+          "tag": "socks",
+          "listen": "127.0.0.1",
+          "port": 1,
+          "protocol": "socks",
           "settings": {
-            "name": "tun0",
-            "MTU": 1500
+            "auth": "noauth",
+            "udp": true
           },
           "sniffing": {
             "enabled": true,

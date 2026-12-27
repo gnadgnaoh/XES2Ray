@@ -107,7 +107,7 @@ object Checks {
         if (isIpRange(it)) null else Text("Must be an IP address or range", "Phải là địa chỉ hoặc dải IP")
     }
 
-    /** base64url without padding, the only form that the cores read, from whatever form was pasted. */
+    /** base64url without padding, the only form that the core reads, from whatever form was pasted. */
     val base64Url: (String) -> String = { it.trim().trimEnd('=').replace('+', '-').replace('/', '_') }
 
     /** base64url text that decodes to one of [sizes] bytes. */

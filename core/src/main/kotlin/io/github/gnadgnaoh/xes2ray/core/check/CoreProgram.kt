@@ -1,7 +1,6 @@
 package io.github.gnadgnaoh.xes2ray.core.check
 
-import io.github.gnadgnaoh.xes2ray.core.config.XrayConfig
-import io.github.gnadgnaoh.xes2ray.core.model.Core
+import io.github.gnadgnaoh.xes2ray.core.config.CoreConfig
 import io.github.gnadgnaoh.xes2ray.core.model.Library
 import io.github.gnadgnaoh.xes2ray.core.model.Server
 import java.io.File
@@ -9,23 +8,15 @@ import java.io.IOException
 import kotlin.concurrent.thread
 import kotlinx.serialization.json.JsonObject
 
-/** Both cores, without root and to try things out. Each says no to a config it cannot follow. */
-class Cores(private val xes2ray: CoreProgram, private val xray: CoreProgram) {
-    /** With programs that are in [directory] under the names that Android wants. */
-    constructor(directory: File) : this(CoreProgram(File(directory, "libxes2ray-core.so")), CoreProgram(File(directory, "libxray.so")))
-
-    fun of(core: Core): CoreProgram = if (core == Core.Xray) xray else xes2ray
-
-    /** What the core in the settings of [library] has against [server], together with the other servers. */
-    fun complaint(library: Library, server: Server): String? {
-        val config = XrayConfig(library.settings, library.plus(server).servers, ipv6 = true)
-        // Nothing gets opened, but it has to look like a socket.
-        return of(library.settings.core).complaint(config.forChecks(listOf(server), "/door"))
-    }
-}
-
-/** A core at the place [file]. */
+/** The core at the place [file], without root and to try things out. It says no to a config that it cannot follow. */
 class CoreProgram(private val file: File) {
+    /** What it has against [server] with the settings of [library], together with the other servers. */
+    fun complaint(library: Library, server: Server): String? {
+        val config = CoreConfig(library.settings, library.plus(server).servers, ipv6 = true)
+        // Nothing gets opened, but it has to look like a socket.
+        return complaint(config.forChecks(listOf(server), "/door"))
+    }
+
     /** What it has against [config], or null if it accepts it. */
     fun complaint(config: JsonObject): String? {
         val process = start(config, "run", "-test", "-c", "stdin:")

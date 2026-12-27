@@ -1,5 +1,10 @@
 # Thay đổi
 
+## 0.5.0
+
+- **Trong app không còn Xray.** Mọi kết nối chạy bằng XES2Ray Core, và mục Cài đặt → Lõi không còn nữa. Gói cài cho `arm64-v8a` từ 17 MB còn 4 MB.
+- Chế độ **TUN2SOCKS** gộp vào **TUN**: từ 0.4.0 hai chế độ này chạy giống hệt nhau. Ai đang chọn TUN2SOCKS thì app tự đổi sang TUN.
+
 ## 0.4.3
 
 - **Hotspot ở chế độ TUN:** khi hotspot dùng một mạng khác với mạng của điện thoại, ví dụ nhà mạng bắt dùng APN riêng, tên miền mà máy bắt hotspot hỏi không còn đi thẳng ra ngoài.

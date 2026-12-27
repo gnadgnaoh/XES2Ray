@@ -1,9 +1,8 @@
 package io.github.gnadgnaoh.xes2ray.core.daemon
 
 import io.github.gnadgnaoh.xes2ray.core.AppJson
-import io.github.gnadgnaoh.xes2ray.core.config.XrayConfig
+import io.github.gnadgnaoh.xes2ray.core.config.CoreConfig
 import io.github.gnadgnaoh.xes2ray.core.model.AppFilter
-import io.github.gnadgnaoh.xes2ray.core.model.Core
 import io.github.gnadgnaoh.xes2ray.core.model.Library
 import io.github.gnadgnaoh.xes2ray.core.model.Mode
 import io.github.gnadgnaoh.xes2ray.core.model.Networks
@@ -25,7 +24,6 @@ data class Plan(
     val id: String = "",
     /** Name of the server, for the status. */
     val name: String,
-    val core: Core,
     val config: JsonObject,
     val mode: Mode,
     val networks: Networks,
@@ -66,10 +64,9 @@ data class Plan(
         ): Plan {
             // Not knowing it is no reason to try: apps would wait for each address in vain.
             val ipv6 = settings.ipv6.or(reachesIpv6 == true)
-            val config = XrayConfig(settings, servers, ipv6)
+            val config = CoreConfig(settings, servers, ipv6)
             val plan = Plan(
                 name = server.name,
-                core = settings.core,
                 config = config.of(server, standIns).let { if (privateDns) withoutNames(it) else it },
                 mode = settings.mode,
                 networks = settings.networks,

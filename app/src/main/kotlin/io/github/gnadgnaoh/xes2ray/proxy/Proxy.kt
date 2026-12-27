@@ -7,7 +7,6 @@ import io.github.gnadgnaoh.xes2ray.core.daemon.Plan
 import io.github.gnadgnaoh.xes2ray.core.daemon.Status
 import io.github.gnadgnaoh.xes2ray.core.daemon.Traffic
 import io.github.gnadgnaoh.xes2ray.core.json
-import io.github.gnadgnaoh.xes2ray.core.model.Core
 import io.github.gnadgnaoh.xes2ray.core.model.Library
 import io.github.gnadgnaoh.xes2ray.core.model.Mode
 import io.github.gnadgnaoh.xes2ray.data.Store
@@ -217,16 +216,6 @@ class Proxy(
             }
             change(mode)
             if (on || (moves && wasOn)) turn(true) else if (moves) look()
-        }
-    }
-
-    /** Changes the core, and switches the proxy on if the other one could not do that. */
-    fun use(core: Core) {
-        note("the core has to be $core")
-        scope.launch {
-            store.loaded()
-            store.change { it.copy(settings = it.settings.copy(core = core)) }
-            if (!state.value.isOn) turn(true)
         }
     }
 

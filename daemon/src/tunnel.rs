@@ -1,5 +1,4 @@
 //! hev-socks5-tunnel, which reads packets from a device and passes connections on to the core as SOCKS5.
-//! Xray can do that by itself, but this takes less work for each byte. Our own core always needs it.
 
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 
@@ -38,7 +37,7 @@ impl Tunnel {
             // It needs no rights at all. Without ambient capabilities the firewall knows the core as root.
             None => Some(if process::ambient_capabilities() { GROUP } else { 0 }),
         };
-        let rights = Rights { user, capabilities: &[], last_signal: libc::SIGKILL, shares_ports: true };
+        let rights = Rights { user, capabilities: &[], last_signal: libc::SIGKILL };
         Ok(Self { process: Process::start(program, command, &[], rights)?, socks, login })
     }
 }

@@ -36,7 +36,7 @@ pub fn server_config(port: u16, exit: u16) -> Value {
         json!({ "tag": tag, "protocol": "freedom", "sendThrough": address, "settings": settings })
     };
     let (v4, v6) = (format!("203.0.113.{exit}"), format!("2001:db8:ff::{exit}"));
-    // Xray tells the server the name of the provider for private DNS, which nobody knows here.
+    // The core tells the server the name of the provider for private DNS, which nobody knows here.
     let mut provider = outbound("provider", v4.clone());
     provider["settings"]["redirect"] = format!("{HOST}:{DNS_OVER_TLS}").into();
     json!({
@@ -327,7 +327,7 @@ fn serve_hotspot() {
     });
 }
 
-/// Those that Xray asks if the user has not chosen others.
+/// Those that the core asks if the user has not chosen others.
 const DNS_SERVERS: [&str; 2] = ["1.1.1.1", "8.8.8.8"];
 
 /// Answers of DNS servers start with this. The last number tells who has asked.
@@ -370,7 +370,7 @@ pub fn find(question: &[u8], from: IpAddr) -> Vec<u8> {
     answer
 }
 
-/// With less than this Xray would wait for more, to find out what kind of traffic it is.
+/// With less than this the core would wait for more, to find out what kind of traffic it is.
 pub const QUESTION: [u8; 32] = [b'?'; 32];
 
 fn serve_echo(address: impl ToSocketAddrs) {

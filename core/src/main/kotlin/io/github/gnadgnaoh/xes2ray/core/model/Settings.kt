@@ -1,17 +1,12 @@
 package io.github.gnadgnaoh.xes2ray.core.model
 
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-
-/** The program that talks to the servers. */
-@Serializable
-enum class Core {
-    /** Our own. Servers that need something it does not have yet are left to Xray. */
-    @SerialName("xes2ray") Xes2ray,
-    @SerialName("xray") Xray,
-}
+import kotlinx.serialization.json.JsonNames
 
 /** How traffic gets from the apps into the core. */
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 enum class Mode {
     /** Root: the kernel hands connections to the core unchanged. */
@@ -20,11 +15,11 @@ enum class Mode {
     /** Root: the same, but TCP gets another destination on its way. */
     @SerialName("redirect") Redirect,
 
-    /** Root: connections leave through a network device, and the core gets what is in the packets. */
-    @SerialName("tun") Tun,
-
-    /** Root: the same, always with hev-socks5-tunnel in between. */
-    @SerialName("tun2socks") Tun2socks,
+    /**
+     * Root: connections leave through a network device. Hev-socks5-tunnel reads the packets there and passes
+     * on to the core what is in them. Once there was also a mode where the core did that.
+     */
+    @SerialName("tun") @JsonNames("tun2socks") Tun,
 
     /** Root: BPF programs lead connections to bpf2socks, which passes them on to the core. */
     @SerialName("bpf2socks") Bpf2socks,
@@ -40,7 +35,7 @@ enum class Mode {
             Bpf2socks -> Tproxy
             Tproxy -> Redirect
             Redirect -> Tun
-            Tun, Tun2socks, Vpn -> null
+            Tun, Vpn -> null
         }
 }
 
@@ -122,8 +117,7 @@ data class Dns(
 @Serializable
 data class Settings(
     val mode: Mode = Mode.Tproxy,
-    val core: Core = Core.Xes2ray,
-    /** Whether other servers take the place of the chosen one while it does not work. Only our core can do that. */
+    /** Whether other servers take the place of the chosen one while it does not work. */
     val standIns: Boolean = false,
     val networks: Networks = Networks.All,
     /** Names of Wi-Fi networks that do without the proxy. */

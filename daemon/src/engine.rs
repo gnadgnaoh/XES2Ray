@@ -10,11 +10,11 @@ use log::{debug, error, info, warn};
 use serde::Serialize;
 
 use crate::android;
-use crate::core::{self, Core, Cores, HIDDEN_ADDRESS, Traffic};
+use crate::core::{self, Core, HIDDEN_ADDRESS, Traffic};
 use crate::journal;
 use crate::network::{Kind, Network, Place};
-use crate::plan::{Make, Mode, Plan};
-use crate::process::hear;
+use crate::plan::{Mode, Plan};
+use crate::process::{Program, hear};
 use crate::root::{Root, Situation};
 use crate::state::{self, State};
 use crate::sys::Poll;
@@ -60,7 +60,6 @@ pub struct Status<'a> {
     kind: Option<Kind>,
     wifi: Option<&'a str>,
     tethered: &'a [String],
-    core: Option<Make>,
     /// What went wrong in the core, although it goes on.
     mistake: Option<&'a str>,
     /// Why there is no proxy right now.
@@ -102,7 +101,7 @@ impl Way {
 
 pub struct Engine {
     poll: Rc<Poll>,
-    cores: Cores,
+    program: Rc<Program>,
     way: Way,
     state: State,
     since: Option<u64>,
@@ -134,14 +133,14 @@ pub struct Numbers {
 }
 
 impl Engine {
-    /// `programs` is the directory with the cores.
+    /// `programs` is the directory with the core.
     pub fn new(poll: Rc<Poll>, programs: &Path, way: Way, state: State) -> Result<Self> {
         if let Some(plan) = &state.plan {
             journal::limit(plan.log_level());
         }
         Ok(Self {
             poll,
-            cores: Cores::open(programs)?,
+            program: core::open(programs)?,
             way,
             state,
             since: None,
@@ -270,7 +269,7 @@ impl Engine {
         matches!(self.way, Way::Root(_)) || self.way.is_for(&self.network, plan)
     }
 
-    /// A VPN has to be there before the core starts, and Xray cannot move to another one.
+    /// A VPN has to be there before the core starts.
     fn open_way(&mut self, plan: &Plan) -> Result<()> {
         // If the provider for private DNS did not answer, Android soon asks it only once in an hour. In
         // another VPN it does so at once.
@@ -287,13 +286,13 @@ impl Engine {
 
     /// Makes the core work with the config in `plan`.
     fn use_config(&mut self, plan: &Plan) -> Result<()> {
-        let (config, make) = (&plan.config, plan.core);
-        self.cores.check(plan)?;
-        if self.core.as_ref().is_some_and(|core| core.make == make && core.is(config)) {
+        let config = &plan.config;
+        core::check(&self.program, plan)?;
+        if self.core.as_ref().is_some_and(|core| core.is(config)) {
             return Ok(());
         }
         self.end_old();
-        if let Some(core) = self.core.as_mut().filter(|core| core.make == make && core.can_become(config)) {
+        if let Some(core) = self.core.as_mut().filter(|core| core.can_become(config)) {
             match core.change_server(config) {
                 Ok(old) => {
                     if !old.is_empty() {
@@ -308,7 +307,7 @@ impl Engine {
         if let Some(old) = self.core.replace(new) {
             self.poll.renumber(&old.process, OLD_CORE)?;
             // In a VPN the kernel would lead some of the new connections to the old one.
-            if old.has_device || matches!(self.way, Way::Vpn(_)) {
+            if matches!(self.way, Way::Vpn(_)) {
                 self.end(old);
             } else {
                 self.replaced(Old::Process(Box::new(old)));
@@ -323,19 +322,14 @@ impl Engine {
     }
 
     fn launch(&mut self, plan: &Plan) -> Result<Core> {
-        let make = plan.core;
         self.end_old();
-        if make == Make::Xray && matches!(plan.mode, Mode::Tun | Mode::Vpn) {
-            // Two of them would share the packets of the device.
-            self.end_core();
-        }
         let (resolvers, inlet) = match &mut self.way {
-            Way::Root(root) => (vec![root.resolver()?], root.inlet(plan.mode, make)?),
-            Way::Vpn(vpn) => (self.network.dns.clone(), vpn.inlet(make)?),
+            Way::Root(root) => (vec![root.resolver()?], root.inlet()),
+            Way::Vpn(vpn) => (self.network.dns.clone(), vpn.inlet()),
         };
         let directory = PathBuf::from(if self.turn { "run-1" } else { "run-0" });
         let used = habit(&self.habits, &self.network.place());
-        let core = Core::start(&self.cores, make, &plan.config, directory, inlet, resolvers, used)?;
+        let core = Core::start(self.program.clone(), &plan.config, directory, inlet, resolvers, used)?;
         self.poll.add(&core.process, CORE)?;
         self.turn = !self.turn;
         Ok(core)
@@ -445,7 +439,7 @@ impl Engine {
         let Some(plan) = self.state.plan.clone() else { return Ok(()) };
         if self.core.is_none() && self.needs_core(&plan) {
             self.open_way(&plan)?;
-            self.cores.check(&plan)?;
+            core::check(&self.program, &plan)?;
             self.core = Some(self.launch(&plan)?);
         }
         self.lead()
@@ -533,14 +527,11 @@ impl Engine {
         // When the core ends, apps notice at once.
         let moved = old.id.is_some_and(|id| self.network.id != Some(id));
         let resolvers = self.network.dns.clone();
-        let mut old = self.core.take_if(|core| moved || core.is_cut_off(&resolvers));
+        let old = self.core.take_if(|core| moved || core.is_cut_off(&resolvers));
         if old.is_some() {
             info!("the core starts again for this network");
         }
-        // What apps send waits in the device for the next one. Without a device this one has to be there until then.
-        if let Some(core) = old.take_if(|core| core.has_device) {
-            self.end(core);
-        }
+        // It has to be there until the next one is.
         let result = self.restart();
         if let Some(core) = old {
             self.end(core);
@@ -624,7 +615,6 @@ impl Engine {
             kind: self.network.kind,
             wifi: self.network.wifi.as_deref(),
             tethered: &self.network.tethered,
-            core: self.core.as_ref().map(|core| core.make),
             mistake: self.core.as_ref().and_then(|core| core.process.mistake.as_deref()),
             problem: self.problem.as_deref(),
             without_ipv6: if let Way::Root(root) = &self.way { root.without_ipv6() } else { None },

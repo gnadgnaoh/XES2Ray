@@ -2,7 +2,6 @@ package io.github.gnadgnaoh.xes2ray.core.link
 
 import io.github.gnadgnaoh.xes2ray.core.EmptyObject
 import io.github.gnadgnaoh.xes2ray.core.Text
-import io.github.gnadgnaoh.xes2ray.core.at
 import io.github.gnadgnaoh.xes2ray.core.clearing
 import io.github.gnadgnaoh.xes2ray.core.flag
 import io.github.gnadgnaoh.xes2ray.core.json

@@ -23,10 +23,9 @@ android {
         applicationId = "io.github.gnadgnaoh.xes2ray"
         minSdk = 26
         targetSdk = 37
-        versionCode = 12
-        versionName = "0.4.3"
+        versionCode = 13
+        versionName = "0.5.0"
         buildConfigField("String", "CORE", "\"$core\"")
-        buildConfigField("String", "XRAY", "\"${upstream["XRAY_TAG"]}\"")
         buildConfigField("String", "BPF2SOCKS", "\"${upstream["BPF2SOCKS_TAG"]}\"")
         buildConfigField("String", "HEV", "\"${upstream["HEV_TAG"]}\"")
     }
@@ -122,7 +121,7 @@ abstract class CollectPrograms @Inject constructor(private val files: FileSystem
 }
 
 val collectPrograms = tasks.register<CollectPrograms>("collectPrograms") {
-    val names = listOf("xes2ray-core/out/*/xes2ray-core", "xray/out/*/xray", "bpf2socks/out/*/bpf2socks", "hev/out/*/hev", "daemon/out/*/xes2rayd")
+    val names = listOf("xes2ray-core/out/*/xes2ray-core", "bpf2socks/out/*/bpf2socks", "hev/out/*/hev", "daemon/out/*/xes2rayd")
     programs.from(fileTree(rootDir) { include(names) }.matching { exclude("*/out/host/*") })
 }
 
@@ -157,7 +156,8 @@ abstract class CollectLicences : DefaultTask() {
 val collectLicences = tasks.register<CollectLicences>("collectLicences") {
     ours = rootProject.layout.projectDirectory.file("LICENSE")
     apache = layout.projectDirectory.file("apache-2.0.txt")
-    others.from(fileTree(rootDir) { include("*/out/*/licences.txt") }.matching { exclude("*/out/host/*") })
+    // Xray is only there for tests.
+    others.from(fileTree(rootDir) { include("*/out/*/licences.txt") }.matching { exclude("*/out/host/*", "xray/out/*/*") })
 }
 
 androidComponents.onVariants { it.sources.assets?.addGeneratedSourceDirectory(collectLicences, CollectLicences::output) }

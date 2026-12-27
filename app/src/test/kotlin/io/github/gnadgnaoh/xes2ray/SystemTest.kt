@@ -223,11 +223,11 @@ class SystemTest {
     fun `a problem is told`() {
         shadowOf(app).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
         change { it.copy(settings = Settings(whenDown = WhenDown.Block)) }
-        app.sendBroadcast(Intent(app, ProblemReceiver::class.java).putExtra("problem", "xray has ended"))
+        app.sendBroadcast(Intent(app, ProblemReceiver::class.java).putExtra("problem", "XES2Ray Core has ended"))
         val notifications = shadowOf(app.getSystemService(NotificationManager::class.java))
         until("a notification") { notifications.size() == 1 }
         val text = notifications.allNotifications.single().extras.getCharSequence(Notification.EXTRA_BIG_TEXT).toString()
-        assertTrue(text, text.startsWith("Apps have no internet") && text.endsWith("xray has ended"))
+        assertTrue(text, text.startsWith("Apps have no internet") && text.endsWith("XES2Ray Core has ended"))
         ProblemReceiver.dismiss(app)
         assertEquals(0, notifications.size())
     }

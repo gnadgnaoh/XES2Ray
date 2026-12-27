@@ -32,10 +32,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.gnadgnaoh.xes2ray.Model
 import io.github.gnadgnaoh.xes2ray.R
 import io.github.gnadgnaoh.xes2ray.core.Text
-import io.github.gnadgnaoh.xes2ray.core.config.XrayConfig
+import io.github.gnadgnaoh.xes2ray.core.config.CoreConfig
 import io.github.gnadgnaoh.xes2ray.core.model.AppFilter
 import io.github.gnadgnaoh.xes2ray.core.model.Auto
-import io.github.gnadgnaoh.xes2ray.core.model.Core
 import io.github.gnadgnaoh.xes2ray.core.model.Library
 import io.github.gnadgnaoh.xes2ray.core.model.Mode
 import io.github.gnadgnaoh.xes2ray.core.model.Networks
@@ -72,8 +71,7 @@ fun SettingsPage(model: Model, library: Library, go: (Place) -> Unit) {
                     val isOn = model.proxy.state.value.shows(library.on)
                     if (it.needsRoot || !isOn) model.proxy.use(it) else withVpn { model.proxy.use(it) }
                 }
-                ChoiceEntry(t("Core", "Lõi"), R.drawable.ic_core, cores(), settings.core) { model.set { copy(core = it) } }
-                if (settings.core == Core.Xes2ray && (library.servers.size > 1 || settings.standIns)) {
+                if (library.servers.size > 1 || settings.standIns) {
                     SwitchEntry(
                         t("Stand-in servers", "Tự chuyển máy chủ"),
                         t(
@@ -108,7 +106,7 @@ fun SettingsPage(model: Model, library: Library, go: (Place) -> Unit) {
             Group(t("Traffic", "Lưu lượng")) {
                 Entry(t("Rules", "Quy tắc"), rulesText(settings), R.drawable.ic_rules) { go(Place.Rules) }
                 // With private DNS apps ask its provider for names, not the servers in here.
-                if (provider == null) Entry("DNS", settings.dns.remote.ifEmpty { XrayConfig.USUAL_DNS }.joinToString { it.removePrefix("tcp://") }, R.drawable.ic_web) { go(Place.Dns) }
+                if (provider == null) Entry("DNS", settings.dns.remote.ifEmpty { CoreConfig.USUAL_DNS }.joinToString { it.removePrefix("tcp://") }, R.drawable.ic_web) { go(Place.Dns) }
                 ChoiceEntry(
                     t("QUIC in apps", "QUIC trong app"), R.drawable.ic_bolt,
                     listOf(
@@ -241,13 +239,9 @@ private fun modes() = listOf(
     ),
     Choice(
         Mode.Tun, nameOf(Mode.Tun),
-        t("Packets get to the core through a virtual network card. For kernels without TPROXY. Needs more power.", "Gói tin tới lõi qua một card mạng ảo. Dành cho nhân không có TPROXY. Tốn pin hơn."),
-    ),
-    Choice(
-        Mode.Tun2socks, nameOf(Mode.Tun2socks),
         t(
-            "The same as TUN with ${nameOf(Core.Xes2ray)}. Only the core Xray has two kinds: this one needs less power for downloads than its TUN, but more for calls and games.",
-            "Với ${nameOf(Core.Xes2ray)} thì giống hệt TUN. Chỉ lõi Xray mới có hai kiểu: so với TUN của Xray, kiểu này tải xuống đỡ tốn pin hơn, gọi điện và chơi game thì tốn hơn.",
+            "Packets go through a virtual network card, where hev-socks5-tunnel (TUN2SOCKS) reads them. For kernels without TPROXY. Needs more power.",
+            "Gói tin đi qua một card mạng ảo, hev-socks5-tunnel (TUN2SOCKS) đọc rồi chuyển cho lõi. Dành cho nhân không có TPROXY. Tốn pin hơn.",
         ),
     ),
     Choice(
@@ -255,21 +249,6 @@ private fun modes() = listOf(
         t("Without firewall rules, through BPF. Needs Linux 5.2, or an older kernel with these parts added.", "Không dùng luật tường lửa mà dùng BPF. Cần nhân Linux 5.2 trở lên, hoặc nhân cũ đã được bổ sung."),
     ),
     Choice(Mode.Vpn, nameOf(Mode.Vpn), t("The only one without root. Android shows a key while it is on.", "Chế độ duy nhất không cần root. Android hiện biểu tượng chìa khóa khi đang bật.")),
-)
-
-@Composable
-private fun cores() = listOf(
-    Choice(
-        Core.Xes2ray, nameOf(Core.Xes2ray),
-        t(
-            "Made for this app. Does the same with far less memory and work for the processor.",
-            "Viết riêng cho app này. Làm cùng việc đó nhưng tốn ít RAM và CPU hơn hẳn.",
-        ),
-    ),
-    Choice(
-        Core.Xray, nameOf(Core.Xray),
-        t("The original Xray-core, as a way back if the other core has trouble. It leaves the app soon.", "Bản gốc Xray-core, để lùi về khi lõi kia gặp lỗi. Sắp được bỏ khỏi app."),
-    ),
 )
 
 @Composable

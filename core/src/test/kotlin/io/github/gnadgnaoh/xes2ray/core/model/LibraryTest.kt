@@ -89,7 +89,6 @@ class LibraryTest {
         assertTrue(all.team().isEmpty())
         val wanted = all.copy(settings = Settings(standIns = true))
         assertEquals(listOf("a", "c", "d"), wanted.team())
-        assertTrue(wanted.copy(settings = wanted.settings.copy(core = Core.Xray)).team().isEmpty())
         // One has failed here, one cannot work, and one costs money.
         val failed = Check(1, problem = Text("It does not work", "Không chạy"))
         assertEquals(listOf("c", "d", "a"), wanted.copy(checks = mapOf(all.id("a") to failed)).team())
@@ -116,6 +115,12 @@ class LibraryTest {
         assertEquals(listOf("px-${library.id("a")}", "px-${library.id("b")}"), tags.take(2))
         assertEquals("failover", strategy(plan))
         assertNull(strategy(Plan.of(library.copy(settings = Settings()))))
+    }
+
+    @Test
+    fun `settings of older versions can be read`() {
+        val old = """{"mode":"tun2socks","core":"xray","standIns":true}"""
+        assertEquals(Settings(Mode.Tun, standIns = true), AppJson.decodeFromString<Settings>(old))
     }
 
     @Test

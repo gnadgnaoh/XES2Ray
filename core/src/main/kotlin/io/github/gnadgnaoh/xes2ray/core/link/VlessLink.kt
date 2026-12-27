@@ -5,13 +5,11 @@ import io.github.gnadgnaoh.xes2ray.core.EmptyObject
 import io.github.gnadgnaoh.xes2ray.core.Text
 import io.github.gnadgnaoh.xes2ray.core.at
 import io.github.gnadgnaoh.xes2ray.core.json
-import io.github.gnadgnaoh.xes2ray.core.jsonList
 import io.github.gnadgnaoh.xes2ray.core.obj
 import io.github.gnadgnaoh.xes2ray.core.schema.Checks
 import io.github.gnadgnaoh.xes2ray.core.schema.strings
 import io.github.gnadgnaoh.xes2ray.core.text
 import kotlinx.serialization.SerializationException
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 
 /** A link that cannot be read. */

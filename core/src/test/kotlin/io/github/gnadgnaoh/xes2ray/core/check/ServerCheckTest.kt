@@ -1,14 +1,14 @@
 package io.github.gnadgnaoh.xes2ray.core.check
 
 import com.sun.net.httpserver.HttpServer
-import io.github.gnadgnaoh.xes2ray.core.config.XrayConfig
+import io.github.gnadgnaoh.xes2ray.core.config.CoreConfig
 import io.github.gnadgnaoh.xes2ray.core.json
 import io.github.gnadgnaoh.xes2ray.core.link.ID
 import io.github.gnadgnaoh.xes2ray.core.link.VlessLink
-import io.github.gnadgnaoh.xes2ray.core.model.Core
 import io.github.gnadgnaoh.xes2ray.core.model.Server
 import io.github.gnadgnaoh.xes2ray.core.model.Settings
-import io.github.gnadgnaoh.xes2ray.core.realCores
+import io.github.gnadgnaoh.xes2ray.core.realCore
+import io.github.gnadgnaoh.xes2ray.core.xray
 import java.io.File
 import java.io.IOException
 import java.net.DatagramPacket
@@ -31,13 +31,9 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
-import org.junit.runner.RunWith
-import org.junit.runners.Parameterized
-import org.junit.runners.Parameterized.Parameters
 
-/** Tries servers that run on this computer, with each [core]. The internet behind them is a small web server. */
-@RunWith(Parameterized::class)
-class ServerCheckTest(private val core: Core) {
+/** Tries servers that run on this computer. The internet behind them is a small web server. */
+class ServerCheckTest {
     private val directory = kotlin.io.path.createTempDirectory("check").toFile()
     private val web = HttpServer.create(InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0)
     private val processes = mutableListOf<Process>()
@@ -57,7 +53,7 @@ class ServerCheckTest(private val core: Core) {
             "settings" to json("clients" to listOf(json("id" to ID)), "decryption" to "none"), "streamSettings" to stream,
         )
         val internet = "127.0.0.1:${web.address.port}"
-        processes += realCores.of(Core.Xray).run(
+        processes += xray.run(
             json(
                 "log" to json("loglevel" to "none"),
                 "inbounds" to listOf(
@@ -92,8 +88,8 @@ class ServerCheckTest(private val core: Core) {
 
     private fun check(servers: List<Server>, resolvers: List<String> = emptyList()): Map<String, Check> {
         val results = ConcurrentHashMap<String, Check>()
-        val config = XrayConfig(Settings(), servers, ipv6 = true)
-        ServerChecks(realCores, ::connect).run(servers, config, core, File(directory, "door"), resolvers) { server, check -> results[server.id] = check }
+        val config = CoreConfig(Settings(), servers, ipv6 = true)
+        ServerChecks(realCore, ::connect).run(servers, config, File(directory, "door"), resolvers) { server, check -> results[server.id] = check }
         return results
     }
 
@@ -191,7 +187,7 @@ class ServerCheckTest(private val core: Core) {
             server("user", ports[0], "type=tcp", user = "99999999-0000-4000-8000-000000000000"),
             server("path", ports[1], "type=ws&path=%2Fwrong"),
             server("tls", ports[0], "type=tcp&security=tls&sni=a.example.com"),
-            // With this one, a core does not even start.
+            // With this one, the core does not even start.
             server("nonsense", ports[0], "type=tcp&encryption=nonsense"),
         )
         val checks = DatagramSocket(0, InetAddress.getLoopbackAddress()).use { questions ->
@@ -207,11 +203,5 @@ class ServerCheckTest(private val core: Core) {
             val problem = checks.getValue(name).problem?.en.orEmpty()
             assertTrue("$name: $problem", words in problem)
         }
-    }
-
-    private companion object {
-        @JvmStatic
-        @Parameters(name = "{0}")
-        fun cores() = Core.entries
     }
 }

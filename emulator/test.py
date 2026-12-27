@@ -35,7 +35,7 @@ HIDDEN, ADDRESS = "hidden.alt", "203.0.113.80"
 KNOWN = "example.org"
 GREETING = "you came through the proxy"
 
-OTHERS = ("REDIRECT + TPROXY", "TUN", "TUN2SOCKS")
+OTHERS = ("REDIRECT + TPROXY", "TUN")
 
 # There is nothing at this address.
 NOBODY = "203.0.113.81"
@@ -364,7 +364,7 @@ def traces():
 
 def programs():
     """Those of the app that run right now, with their numbers."""
-    return re.findall(r"/proc/(\d+)/exe -> .*lib(xes2rayd|xes2ray-core|xray|bpf2socks|hev)\.so", root("ls -l /proc/*/exe 2> /dev/null"))
+    return re.findall(r"/proc/(\d+)/exe -> .*lib(xes2rayd|xes2ray-core|bpf2socks|hev)\.so", root("ls -l /proc/*/exe 2> /dev/null"))
 
 
 def running(name):
@@ -372,7 +372,7 @@ def running(name):
 
 
 def cores():
-    return running("xes2ray-core") + running("xray")
+    return running("xes2ray-core")
 
 
 # This machine
@@ -500,11 +500,11 @@ def install(option):
     print(adb("install", option, str(PACKAGE), limit=180).strip())
 
 
-def works(mode, limit=30, core="xes2ray-core"):
+def works(mode, limit=30):
     if not step(f"{mode} works", until(is_proxied, limit), situation):
         return False
-    # When the core changes, both run for a moment.
-    step(f"that is with {core}", until(lambda: running(core) and cores() == running(core), 10), programs)
+    # After a change there may be two for a moment.
+    step("one core does all of it", until(lambda: len(cores()) == 1, 10), programs)
     step("UDP works, too", GREETING in fetch("udp", ADDRESS, 9), situation)
     if API >= 30 or mode == "VPN":
         answer = fetch("udp", KNOWN, 9)
@@ -650,10 +650,6 @@ def with_tproxy():
     step("it moves to the VPN", until(lambda: not traces() and is_proxied()), situation)
     choose("Mode", "TPROXY")
     step("it moves back", until(lambda: traces() and is_proxied()), situation)
-    choose("Core", "Xray")
-    works("TPROXY with the other core", core="xray")
-    choose("Core", "XES2Ray Core")
-    step("ours comes back", until(lambda: running("xes2ray-core") and not running("xray") and is_proxied()), programs)
     tap_again("Proxy")
     step("it can be switched off", until(lambda: not is_proxied()))
     step("the core ends", until(lambda: not cores()), programs)
@@ -963,7 +959,7 @@ def look_at_logs():
     # Up to there it is about the process. If all of Android goes, that is not about us.
     ours = [
         crash for crash in crashes
-        if re.search(r"(Process: |ANR in |Fatal signal).*(xes2ray|libxray|bpf2socks|libhev)", crash)
+        if re.search(r"(Process: |ANR in |Fatal signal).*(xes2ray|bpf2socks|libhev)", crash)
         and "DeadSystemException" not in crash and not is_from_debugger(crash, log)
     ]
     step("nothing crashed", not ours, lambda: "\n".join(ours[:3]))
@@ -973,7 +969,7 @@ def look_at_logs():
     step("the core has made no mistake", not mistakes, lambda: "\n".join(mistakes[:5]))
     compiled = re.findall(rf".*dex2oat *: .*--dex-file=/data/app/{APP}.*", log)
     step("only Android compiles the app", not compiled, lambda: "\n".join(compiled))
-    denied = sorted({re.sub(r".*(avc: +denied)", r"\1", line) for line in log.splitlines() if "avc: " in line and re.search(r"xes2ray|libxray|bpf2socks|libhev", line)})
+    denied = sorted({re.sub(r".*(avc: +denied)", r"\1", line) for line in log.splitlines() if "avc: " in line and re.search(r"xes2ray|bpf2socks|libhev", line)})
     print(f"{len(denied)} refusals by SELinux about us\n  " + "\n  ".join(denied[:20]))
 
 

@@ -46,7 +46,7 @@ data class Library(
      */
     val standIns: List<Server>
         get() {
-            if (!settings.standIns || settings.core != Core.Xes2ray) return emptyList()
+            if (!settings.standIns) return emptyList()
             val others = servers.filter { it.id != selected && it.standsIn }.sortedBy { checks[it.id]?.problem != null }
             return others.asSequence().filter { problemsOf(it.outbound).all(Problem::isWarning) }.take(MOST_STAND_INS).toList()
         }

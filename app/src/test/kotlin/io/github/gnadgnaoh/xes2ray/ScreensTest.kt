@@ -26,12 +26,11 @@ import com.github.takahirom.roborazzi.ExperimentalRoborazziApi
 import com.github.takahirom.roborazzi.captureScreenRoboImage
 import io.github.gnadgnaoh.xes2ray.core.Text
 import io.github.gnadgnaoh.xes2ray.core.check.Check
-import io.github.gnadgnaoh.xes2ray.core.check.Cores
+import io.github.gnadgnaoh.xes2ray.core.check.CoreProgram
 import io.github.gnadgnaoh.xes2ray.core.daemon.Status
 import io.github.gnadgnaoh.xes2ray.core.daemon.Traffic
 import io.github.gnadgnaoh.xes2ray.core.link.VlessLink
 import io.github.gnadgnaoh.xes2ray.core.model.Auto
-import io.github.gnadgnaoh.xes2ray.core.model.Core
 import io.github.gnadgnaoh.xes2ray.core.model.Library
 import io.github.gnadgnaoh.xes2ray.core.model.LogLevel
 import io.github.gnadgnaoh.xes2ray.core.model.Mode
@@ -75,7 +74,7 @@ class ScreensTest {
     private val directory = kotlin.io.path.createTempDirectory("screens").toFile()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val daemon = FakeDaemon()
-    private val model = Model(directory, directory, Cores(File("/nothing")), scope, vpn = { daemon.call() }) { daemon.call() }
+    private val model = Model(directory, directory, CoreProgram(File("/nothing")), scope, vpn = { daemon.call() }) { daemon.call() }
 
     @After
     fun stop() {
@@ -132,7 +131,7 @@ class ScreensTest {
 
     @Test
     fun `home tells which server stands in`() {
-        daemon.example = Status(Status.State.On, device = "wlan0", kind = Status.Kind.Mobile, core = Core.Xes2ray)
+        daemon.example = Status(Status.State.On, device = "wlan0", kind = Status.Kind.Mobile)
         show { it.withServers().run { copy(settings = settings.copy(standIns = true)) } }
         val (first, second) = model.store.library.value!!.servers.map { it.id }
         daemon.traffic = Traffic(1, 5, server = first)
@@ -175,7 +174,7 @@ class ScreensTest {
 
     @Test
     fun `home tells that the core has made a mistake`() {
-        daemon.example = Status(Status.State.On, core = Core.Xes2ray, mistake = "src/flow.rs:12: index out of bounds")
+        daemon.example = Status(Status.State.On, mistake = "src/flow.rs:12: index out of bounds")
         show { it.withServers() }
         compose.runOnUiThread { model.proxy.enter(); model.proxy.switch(true) }
         until { model.proxy.state.value.run { isOn && wanted == null } }
@@ -185,17 +184,16 @@ class ScreensTest {
     }
 
     @Test
-    fun `another core can be used for now`() {
+    fun `home asks for a report when the core fails`() {
         val words = "XES2Ray Core ended with signal: 11 (SIGSEGV)"
         daemon.refuses = words
         show { Library().plus(listOf(VlessLink.read("vless://$ID@a.example.com:443?security=tls#${words.replace(" ", "%20")}"))) }
         compose.runOnUiThread { model.proxy.switch(true) }
         until { model.proxy.state.value.run { wanted == null && problem != null } }
         picture("home-core-failed")
-        daemon.refuses = null
-        open("Dùng tạm Xray")
-        until { model.proxy.state.value.run { isOn && wanted == null && problem == null } }
-        assertEquals(Core.Xray, model.store.library.value!!.settings.core)
+        compose.onNodeWithText("gửi báo cáo lỗi", substring = true).assertExists()
+        open("Mở nhật ký")
+        compose.onNodeWithText("Báo cáo lỗi").assertExists()
     }
 
     @Test

@@ -113,13 +113,13 @@ impl App {
             .map_or_else(describe, |_| "open".into())
     }
 
-    /// Asks a DNS server for the address of a name that only Xray knows.
+    /// Asks a DNS server for the address of a name that only the core knows.
     pub fn resolves(self, server: &str) -> String {
         self.looks_up("xes2ray.test", ADDRESS, server)
     }
 
     /// Asks a DNS server for something about a name. This tells which way the question went, unless the
-    /// answer comes from Xray.
+    /// answer comes from the core.
     pub fn looks_up(self, name: &str, kind: u16, server: &str) -> String {
         let question = question_about(name, kind);
         match self.asks_dns(&question, server.parse().unwrap()) {
@@ -198,7 +198,7 @@ pub fn fresh_name() -> String {
     format!("name-{}.example.org", NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
-/// A port that has not been used before. For two minutes Xray sends all UDP packets from one port the
+/// A port that has not been used before. For some time the core sends all UDP packets from one port the
 /// same way.
 pub fn fresh_port() -> u16 {
     static NEXT: AtomicU16 = AtomicU16::new(0);

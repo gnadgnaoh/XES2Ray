@@ -3,7 +3,6 @@ package io.github.gnadgnaoh.xes2ray.core.schema
 import io.github.gnadgnaoh.xes2ray.core.Text
 import io.github.gnadgnaoh.xes2ray.core.at
 import io.github.gnadgnaoh.xes2ray.core.link.inUse
-import io.github.gnadgnaoh.xes2ray.core.model.Core
 import io.github.gnadgnaoh.xes2ray.core.obj
 import io.github.gnadgnaoh.xes2ray.core.text
 import kotlin.math.pow
@@ -11,7 +10,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 
-/** Something the cores would refuse, or that would not work. [path] starts at the outbound. */
+/** Something the core would refuse, or that would not work. [path] starts at the outbound. */
 data class Problem(
     val section: String,
     val path: String,
@@ -20,8 +19,8 @@ data class Problem(
     val isWarning: Boolean = false,
 )
 
-/** Everything wrong with a server for this [core]. An empty list does not replace its `run -test`, it only comes first. */
-fun problemsOf(outbound: JsonObject, core: Core = Core.Xes2ray): List<Problem> = buildList {
+/** Everything wrong with a server. An empty list does not replace `run -test` of the core, it only comes first. */
+fun problemsOf(outbound: JsonObject): List<Problem> = buildList {
     for (section in sectionsOf(outbound)) {
         if (!section.shown(outbound)) continue
         val here = section.here(outbound)
@@ -30,7 +29,7 @@ fun problemsOf(outbound: JsonObject, core: Core = Core.Xes2ray): List<Problem> =
             if (field.shown(here)) problemOf(field, here)?.let { add(Problem(section.id, base + field.path, it)) }
         }
     }
-    addAll(conflicts(outbound, core))
+    addAll(conflicts(outbound))
 }
 
 private fun problemOf(field: Field, here: Here): Text? {
@@ -62,8 +61,8 @@ private fun problemIn(fields: List<Field>, value: JsonElement, outbound: JsonObj
     return fields.filter { it.shown(here) }.firstNotNullOfOrNull { problemOf(it, here) }
 }
 
-/** Rules between fields, as the cores check them when they load a config. */
-private fun conflicts(outbound: JsonObject, core: Core): List<Problem> = buildList {
+/** Rules between fields, as the core checks them when it loads a config. */
+private fun conflicts(outbound: JsonObject): List<Problem> = buildList {
     val stream = inUse(outbound).obj("streamSettings") ?: JsonObject(emptyMap())
     val network = stream.text("network") ?: "raw"
     val security = stream.text("security") ?: "none"
@@ -73,19 +72,11 @@ private fun conflicts(outbound: JsonObject, core: Core): List<Problem> = buildLi
     fun bad(section: String, path: String, en: String, vi: String) = add(Problem(section, path, t(en, vi)))
 
     if (security == "none" && !encrypted && !isPrivate(outbound.text("settings.address").orEmpty())) {
-        if (core == Core.Xray) {
-            bad(
-                "security", "streamSettings.security",
-                "Xray refuses VLESS without TLS, REALITY or VLESS encryption, except on a local network",
-                "Xray không cho dùng VLESS mà không có TLS, REALITY hoặc mã hóa VLESS, trừ khi trong mạng nội bộ",
-            )
-        } else {
-            val what = t(
-                "Without TLS or REALITY everyone on the way can see which sites you visit, and use your server",
-                "Không có TLS hoặc REALITY thì ai ở giữa đường truyền cũng thấy bạn vào trang nào và dùng được máy chủ của bạn",
-            )
-            add(Problem("security", "streamSettings.security", what, isWarning = true))
-        }
+        val what = t(
+            "Without TLS or REALITY everyone on the way can see which sites you visit, and use your server",
+            "Không có TLS hoặc REALITY thì ai ở giữa đường truyền cũng thấy bạn vào trang nào và dùng được máy chủ của bạn",
+        )
+        add(Problem("security", "streamSettings.security", what, isWarning = true))
     }
     if (security == "reality" && network !in setOf("raw", "xhttp", "grpc")) {
         bad("security", "streamSettings.security", "REALITY works with RAW, XHTTP and gRPC only", "REALITY chỉ dùng được với RAW, XHTTP và gRPC")
@@ -176,7 +167,7 @@ private val sessionTables = mapOf(
 
 internal fun JsonObject.isSet(path: String) = text(path).let { it != null && it != "0" }
 
-/** Whether Xray counts [address] as local and lets VLESS run there without encryption. */
+/** Whether [address] is nearby, where nobody else is on the way. */
 private fun isPrivate(address: String): Boolean {
     if (Checks.isIpv4(address)) {
         val (a, b) = address.split('.').map(String::toInt)
