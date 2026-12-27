@@ -145,7 +145,7 @@ impl Core {
                     false
                 }
                 Stage::Open if has_lost(flow.conn) => true,
-                Stage::Open if flow.posts.iter().flatten().any(|post| has_lost(post.0)) => true,
+                Stage::Open if flow.posts.iter().filter_map(|post| post.place).any(|place| has_lost(place.0)) => true,
                 Stage::Open if has_lost(flow.lane) => {
                     // Perhaps a part of its upload has been there.
                     let is_incomplete = flow.upload != 0;
@@ -219,7 +219,7 @@ impl Core {
                 continue;
             }
             let (conn, lane, stream) = (flow.conn, flow.lane, flow.stream);
-            let speaks = !flow.uploaded && (flow.readable || flow.waiting);
+            let speaks = !flow.uploaded && (flow.readable || flow.waiting) || flow.lost().is_some();
             let is_shared = flow.server.as_ref().is_some_and(|server| server.transport.http().is_some());
             let what = if flow.waiting && !waiting.contains(&(lane, token)) {
                 "waits for a connection that does not know it"

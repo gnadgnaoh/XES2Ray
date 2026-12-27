@@ -3,6 +3,10 @@
 ## 0.4.1
 
 - App mở nhanh hơn: gói cài cho Android biết trước những phần cần khi mở app, và xếp chúng cạnh nhau.
+- Khi CDN hoặc máy chủ đóng một kết nối đang dùng, những gì nó báo là chưa xem được nói lại trên kết nối mới, nên tải lên không còn bị đứt giữa chừng.
+- Máy chủ chỉ nhận vài yêu cầu cùng lúc không còn làm kết nối phải chờ mãi.
+- Trang web dùng ECH chỉ lộ tên chung `cloudflare-ech.com`, và đồ dùng thông minh của Xiaomi dùng tên không có thật. Khi không dùng DNS riêng tư, lõi giờ giữ đúng địa chỉ mà app đã chọn cho chúng.
+- Sửa lỗi lõi vấp khi một kết nối có lớp ngụy trang TCP bị ngắt lúc còn dữ liệu chưa gửi.
 
 ## 0.4.0
 

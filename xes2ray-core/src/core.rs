@@ -28,6 +28,7 @@ use crate::conn::Conn;
 use crate::flow::{Flow, Near, Stage};
 use crate::group::{Group, Watch};
 use crate::kcp::Kcp;
+use crate::keep::Store;
 use crate::mux::Bus;
 use crate::names::{Ask, Lookup, Names, Origin};
 use crate::pipe::Pipe;
@@ -177,6 +178,8 @@ pub struct Core {
     pub found: Vec<libc::iovec>,
     /// Bytes that apps have not taken yet.
     pub held: usize,
+    /// How much is kept of what servers have not confirmed.
+    pub said: Rc<Store>,
     pub random: SystemRandom,
     seed: u64,
     /// When we have made mistakes.
@@ -325,6 +328,7 @@ impl Core {
             receiver: Token::default(),
             found: Vec::new(),
             held: 0,
+            said: Rc::default(),
             random,
             seed: u64::from_ne_bytes(seed) | 1,
             mistakes: Vec::new(),
@@ -584,6 +588,7 @@ impl Core {
         self.batch = None;
         sys::give_back(&mut self.inbox);
         sys::give_back(&mut self.wire);
+        self.said.tidy();
         unsafe { trim() };
     }
 

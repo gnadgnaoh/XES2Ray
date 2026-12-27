@@ -251,6 +251,12 @@ impl Masks {
         Ok(true)
     }
 
+    /// Nobody hears us any more, so nothing of what was still to be sent is there now.
+    pub fn stop(&mut self) {
+        self.pieces.clear();
+        (self.at, self.done) = (None, 0);
+    }
+
     /// When there is something to do again.
     pub fn next(&self) -> Option<Instant> {
         self.at.filter(|_| !self.pieces.is_empty())
@@ -390,6 +396,27 @@ mod tests {
         let v6 = "[2001:db8::1]:5".parse().unwrap();
         assert_eq!(origin(1, v6, v6), b"PROXY TCP6 2001:db8::1 2001:db8::1 5 5\r\n");
         assert_eq!(origin(2, v6, v6).len(), 16 + 36);
+    }
+
+    #[test]
+    fn nothing_is_left_when_nobody_listens() {
+        for list in [
+            json!([{ "type": "sudoku", "settings": { "password": "secret" } }]),
+            json!([
+                { "type": "fragment", "settings": { "packets": "1-3", "length": 7, "delay": 30 } }
+            ]),
+        ] {
+            let (mut masks, socket, peer) = masks(&list);
+            let mut out = Vec::new();
+            assert!(masks.begin(&mut out).unwrap());
+            drop(peer);
+            masks.write(vec![1; 2000], &mut out);
+            assert!(masks.send(&socket, &mut out).is_err() && masks.next().is_none());
+            // What was to be sent is thrown away together with the places of its pieces.
+            out = Vec::new();
+            masks.stop();
+            assert!(masks.send(&socket, &mut out).unwrap() && masks.time() == 0);
+        }
     }
 
     #[test]

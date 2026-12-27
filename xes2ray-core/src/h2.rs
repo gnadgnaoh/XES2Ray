@@ -20,6 +20,8 @@ const PADDED: u8 = 8;
 const PRIORITY: u8 = 32;
 
 pub const CANCEL: u32 = 8;
+/// The server has not looked at a request.
+pub const REFUSED: u32 = 7;
 
 /// The windows of Chrome: how much the server may send without an answer.
 pub const STREAM_WINDOW: u32 = 6 << 20;
@@ -40,7 +42,6 @@ pub fn put(out: &mut Vec<u8>, kind: u8, flags: u8, stream: u32, body: &[u8]) {
     out.extend_from_slice(body);
 }
 
-/// Allows the server to send `count` more on a stream, or on the whole connection.
 /// Fields of a request, however many there are.
 pub fn put_fields(out: &mut Vec<u8>, stream: u32, block: &[u8], is_last: bool) {
     let mut kind = HEADERS;
@@ -52,6 +53,7 @@ pub fn put_fields(out: &mut Vec<u8>, stream: u32, block: &[u8], is_last: bool) {
     }
 }
 
+/// Allows the server to send `count` more on a stream, or on the whole connection.
 pub fn allow(out: &mut Vec<u8>, stream: u32, count: u32) {
     put(out, WINDOW, 0, stream, &count.to_be_bytes());
 }

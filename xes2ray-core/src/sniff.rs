@@ -6,6 +6,10 @@ use ring::aead::quic::{AES_128, HeaderProtectionKey};
 use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::hkdf::{HKDF_SHA256, KeyType, Prk, Salt};
 
+/// Names that do not tell where a connection has to go. Whoever hides the name that he really wants shows the first
+/// one (ECH). No DNS server knows the second one, which things of Xiaomi say.
+const FRONTS: [&str; 2] = ["cloudflare-ech.com", "dlg.io.mi.com"];
+
 #[derive(Debug, PartialEq)]
 pub enum Found {
     Name(Box<str>),
@@ -23,6 +27,11 @@ pub fn stream(data: &[u8]) -> Found {
         Some(first) if first.is_ascii_uppercase() => http(data),
         _ => Found::Nothing,
     }
+}
+
+/// Whether a name does not tell where a connection has to go, so that only the address does.
+pub fn is_front(name: &str) -> bool {
+    FRONTS.contains(&name)
 }
 
 fn name(text: &[u8]) -> Found {
@@ -401,6 +410,13 @@ mod tests {
     }
 
     /// The packet of a client in RFC 9001, A.2.
+    #[test]
+    fn some_names_tell_nothing() {
+        assert!(is_front("cloudflare-ech.com") && is_front("dlg.io.mi.com") && !is_front("www.mi.com"));
+        // This is no name at all, but others of these things say it.
+        assert_eq!(name(b"Mijia Cloud"), Found::Nothing);
+    }
+
     #[test]
     fn quic_says_the_name() {
         let mut plain = hex(

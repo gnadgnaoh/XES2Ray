@@ -4,13 +4,13 @@
 use std::fmt::Write as _;
 use std::mem;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 
 use crate::ask;
 use crate::config::{Http, Mode};
 use crate::conn::{Conn, Kind, MOVES, Role};
 use crate::core::{Core, FLOW};
-use crate::flow::{Flow, Repeat};
+use crate::flow::Flow;
 use crate::hpack::Outcome;
 use crate::slab::Token;
 use crate::upload::upload_role;
@@ -54,9 +54,8 @@ pub struct Web {
     pub is_last: bool,
     /// How many answers there were.
     pub answers: u32,
-    /// A part of an upload with everything around it, until the server shows that it has got it, and how often it
-    /// was said before.
-    pub said: Option<(Vec<u8>, u8)>,
+    /// A part of an upload is on its way, and the server has not shown yet that it has got it.
+    said: bool,
 }
 
 impl Web {
@@ -129,7 +128,7 @@ impl Web {
         let first = lines.next().unwrap_or_default();
         let status = first.strip_prefix("HTTP/1.").and_then(|rest| rest.split(' ').nth(1));
         let status: u16 = status.and_then(|status| status.parse().ok()).context("the server does not speak HTTP")?;
-        self.said = None;
+        self.said = false;
         if status < 200 {
             // The answer is still to come.
             return Ok(Part::Status(status));
@@ -208,8 +207,7 @@ impl Core {
             let is_whole = packets || http.is_question;
             let mut ask = ask::make(http, flow, role, is_whole.then_some(body), conn.keys.is_some(), || self.dice());
             if packets {
-                flow.number += 1;
-                flow.posts.push_back(Some((conn.token, stream)));
+                flow.posted(conn.token, stream);
             } else {
                 if !is_whole {
                     // Only then servers written in Go answer before they have heard everything.
@@ -239,31 +237,9 @@ impl Core {
         }
         conn.note_amount(body.len(), self.now);
         conn.say(&out)?;
-        if let Kind::H1(web) = &mut conn.kind
-            && packets
-        {
-            web.said = Some((out, 0));
+        if let Kind::H1(web) = &mut conn.kind {
+            web.said = packets;
         }
-        Ok(())
-    }
-
-    /// Says the parts of an upload again of which nobody knows whether the server has got them. It does not mind if it
-    /// gets one twice.
-    pub fn repeat(&mut self, conn: &mut Conn, flow: &mut Flow) -> Result<()> {
-        while let Some(last) = flow.repeat.pop() {
-            if !conn.may_open() {
-                flow.repeat.push(last);
-                return self.look_elsewhere(flow);
-            }
-            let stream = conn.open(flow, Role::Upload);
-            if let Some(post) = flow.posts.iter_mut().find(|post| **post == Some(last.post)) {
-                *post = Some((conn.token, stream));
-            }
-            conn.say(&last.words)?;
-            let Kind::H1(web) = &mut conn.kind else { bail!("the server speaks another version of HTTP now") };
-            web.said = Some((last.words, last.tries));
-        }
-        self.again.push((FLOW, flow.token));
         Ok(())
     }
 
@@ -271,8 +247,9 @@ impl Core {
     pub fn save(&mut self, flow: &mut Flow, web: &mut Web, (conn, stream): (Token, u32), role: Role) -> Result<bool> {
         match role {
             Role::Upload => {
-                let Some((words, tries)) = web.said.take().filter(|said| said.1 < TRIES) else { return Ok(false) };
-                flow.repeat.push(Repeat { post: (conn, stream), words, tries: tries + 1 });
+                if !mem::take(&mut web.said) || !flow.lose(conn, stream, TRIES) {
+                    return Ok(false);
+                }
                 if flow.lane == conn {
                     (flow.lane, flow.waiting) = (Token::default(), false);
                 }

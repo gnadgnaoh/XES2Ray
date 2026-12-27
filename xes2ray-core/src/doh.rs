@@ -11,6 +11,7 @@ use serde_json::json;
 
 use crate::browsers::Look;
 use crate::config::{self, Host, Options, Server, Site, Transport, Via};
+use crate::conn::STREAMS;
 use crate::core::{CONN, Core, FLOW};
 use crate::flow::{Flow, Near, TCP};
 use crate::handshake::{Config, Trust};
@@ -78,6 +79,7 @@ pub fn server(place: &Site, path: &str, is_secret: bool, via: Via, options: &Opt
         small: Cell::default(),
         last: Cell::default(),
         good: Cell::default(),
+        most: Cell::new(STREAMS),
     })
 }
 

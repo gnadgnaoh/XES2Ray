@@ -20,6 +20,7 @@ use socket2::{Socket, TcpKeepalive};
 
 use crate::agent::{AGENT, BRANDS};
 use crate::ask::{self, Habits, Spot};
+use crate::conn::{PLAIN_STREAMS, STREAMS};
 use crate::group::Watch;
 use crate::hpack::Constant;
 use crate::keys::Seek;
@@ -234,6 +235,14 @@ pub struct Carrier {
     pub login: Option<Login>,
 }
 
+impl Carrier {
+    /// How many requests a connection gets at once. After a login one is for all, as the speed counts for everything
+    /// together.
+    pub fn most(&self) -> usize {
+        if self.login.is_some() { PLAIN_STREAMS } else { STREAMS }
+    }
+}
+
 /// What a server of Hysteria hears first.
 pub struct Login {
     pub auth: String,
@@ -417,6 +426,8 @@ pub struct Server {
     pub last: Cell<u64>,
     /// When a flow has got something from it for the last time.
     pub good: Cell<u64>,
+    /// How many requests it takes at once on one connection, as it has said before.
+    pub most: Cell<usize>,
 }
 
 /// Where a DNS server is.
@@ -982,7 +993,8 @@ fn server(outbound: &Value) -> Result<Server> {
     let families = text(&sockets["domainStrategy"], "AsIs").to_lowercase();
     let eyes = &sockets["happyEyeballs"];
     only(eyes, "sockopt.happyEyeballs", &["prioritizeIPv6", "interleave", "tryDelayMs", "maxConcurrentTry"])?;
-    let is_quic = transport.http().is_some_and(|http| http.carrier.is_some());
+    let carrier = transport.http().and_then(|http| http.carrier.as_ref());
+    let (is_quic, most) = (carrier.is_some(), carrier.map_or(STREAMS, Carrier::most));
     let is_tcp = !is_quic && kcp.is_none();
     let masks = Mask::read(&stream["finalmask"]["tcp"])?;
     let masks = if is_tcp { masks } else { Rc::default() };
@@ -1022,6 +1034,7 @@ fn server(outbound: &Value) -> Result<Server> {
         small: Cell::default(),
         last: Cell::default(),
         good: Cell::default(),
+        most: Cell::new(most),
     })
 }
 

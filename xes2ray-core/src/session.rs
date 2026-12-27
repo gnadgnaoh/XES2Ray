@@ -324,7 +324,8 @@ impl Core {
         let Look { target, held, .. } = session.looks.swap_remove(at);
         let mut named = target.clone();
         if let Found::Name(name) = found {
-            (named.name, named.by_address) = (Some(name), self.doors[session.door].by_address);
+            named.by_address = self.doors[session.door].by_address || sniff::is_front(&name);
+            named.name = Some(name);
         }
         let road = self.find_road(session, &named);
         if let Some(course) = session.courses.get_mut(&target) {

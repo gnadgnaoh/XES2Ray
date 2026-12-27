@@ -8,12 +8,13 @@ use std::mem;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use crate::config::Transport;
-use crate::conn::{Conn, Kind, Role};
+use crate::conn::{Conn, Kind, MOVES, Role};
 use crate::core::{CONN, Core, FLOW};
 use crate::crypt::Found;
 use crate::flow::{Answer, Flow, Near};
 use crate::h2::{self, Frame};
 use crate::hpack::Outcome;
+use crate::slab::Token;
 use crate::sys::{self, part, room};
 use crate::upload::{AFTER_UPLOAD, TURNS};
 use crate::vision::Tail;
@@ -23,6 +24,8 @@ use crate::{note, tls, ws};
 const LONGEST_ANSWER: usize = 16 << 10;
 /// The most fields of an answer.
 const FIELDS: usize = 256 << 10;
+/// How often a part of an upload is said again that servers have not looked at.
+const PATIENT: u8 = 10;
 
 /// Leaves out the header in front of the answer. Returns the first part with something else.
 fn skip(answer: &mut Answer, parts: &mut [libc::iovec]) -> Result<usize> {
@@ -484,10 +487,13 @@ impl Core {
                     self.answered(conn, stream, first, &fields)?;
                 }
             }
-            h2::RESET => {
-                let code = u32::from_be_bytes(body.try_into()?);
-                self.broken_off(conn, stream, code == 0, &format!("the server has ended a request, code {code}"));
-            }
+            h2::RESET => match u32::from_be_bytes(body.try_into()?) {
+                h2::REFUSED => self.refused(conn, stream),
+                code => {
+                    let why = format!("the server has ended a request, code {code}");
+                    self.broken_off(conn, stream, code == 0, &why);
+                }
+            },
             h2::SETTINGS if flags & h2::ACK == 0 => {
                 let server = conn.server.clone();
                 let http = server.transport.http().context("nobody speaks HTTP/2 here")?;
@@ -496,7 +502,10 @@ impl Core {
                     let h2 = conn.h2();
                     match u16::from_be_bytes([*a, *b]) {
                         1 => h2.kept.limit(value as usize, &[&http.authority, &http.constant]),
-                        3 => conn.streams.most = value as usize,
+                        3 => {
+                            conn.streams.most = value as usize;
+                            server.most.set(conn.streams.most.max(1));
+                        }
                         4 => {
                             let more = i64::from(value) - h2.initial;
                             h2.initial = value.into();
@@ -511,6 +520,7 @@ impl Core {
                         _ => {}
                     }
                 }
+                conn.h2().is_known = true;
                 h2::put(&mut conn.control, h2::SETTINGS, h2::ACK, 0, &[]);
                 self.resume(conn);
             }
@@ -526,6 +536,7 @@ impl Core {
                     self.resume(conn);
                 } else if let Some((flow, Role::Both | Role::Long)) = conn.streams.find(stream) {
                     self.serve(conn, flow, |core, conn, flow| {
+                        flow.is_heard();
                         flow.window += more;
                         core.upload(conn, flow)
                     });
@@ -562,7 +573,7 @@ impl Core {
 
     /// The server tells whether it does what it was asked for.
     pub fn judge(&mut self, conn: &mut Conn, stream: u32, outcome: Outcome, is_last: bool) {
-        let Some((flow, _)) = conn.streams.find(stream) else { return };
+        let Some((flow, role)) = conn.streams.find(stream) else { return };
         // 1xx are not the answer yet. Fields at the end have no status, which counts as 0.
         if outcome.status > 200 {
             self.serve(conn, flow, |_, _, _| bail!("the server answers with {}", outcome.status));
@@ -572,6 +583,8 @@ impl Core {
         } else if is_last {
             self.deliver(conn);
             self.ended(conn, stream);
+        } else if let Some(flow) = self.flows.get(flow).filter(|_| matches!(role, Role::Both | Role::Long)) {
+            flow.is_heard();
         }
     }
 
@@ -588,6 +601,15 @@ impl Core {
         self.resume(conn);
     }
 
+    /// The server has not looked at a request, perhaps because there are too many of them.
+    pub fn refused(&mut self, conn: &mut Conn, stream: u32) {
+        self.deliver(conn);
+        let Some((flow, role)) = conn.remove(stream) else { return };
+        conn.streams.most = conn.streams.most.min(conn.streams.list.len()).max(1);
+        self.unheard(conn, (stream, flow, role), "the server refuses a request");
+        self.resume(conn);
+    }
+
     /// The server takes no new requests. It has not looked at those after `last`, so they can go elsewhere.
     pub fn takes_no_more(&mut self, conn: &mut Conn, last: u32) {
         conn.leaving = true;
@@ -595,20 +617,41 @@ impl Core {
         self.deliver(conn);
         let first = conn.streams.list.partition_point(|entry| entry.0 <= last);
         let lost: Vec<_> = conn.streams.list[first..].to_vec();
+        for (stream, ..) in &lost {
+            conn.remove(*stream);
+        }
         let mut seen = Vec::new();
-        for (stream, token, _) in lost {
-            conn.remove(stream);
+        for entry in lost {
             // A flow may have several streams, but moves only once.
-            if !seen.contains(&token)
-                && let Some(flow) = self.flows.take(token)
-            {
-                seen.push(token);
-                conn.forget(&flow, true);
-                self.go_elsewhere(flow, conn, &anyhow!("the server takes no more requests"));
+            if !seen.contains(&entry.1) && !self.unheard(conn, entry, "the server takes no more requests") {
+                seen.push(entry.1);
             }
         }
         // Those that have not begun find another connection.
         self.resume(conn);
+    }
+
+    /// The server has not looked at a request, which is removed already. If its flow cannot begin again as a whole, it
+    /// says only this once more. Returns whether everything else of it stays where it is.
+    fn unheard(&mut self, conn: &mut Conn, (stream, token, role): (u32, Token, Role), why: &'static str) -> bool {
+        let Some(mut flow) = self.flows.take(token) else { return false };
+        let stays = !flow.may_move(conn, true)
+            && match role {
+                Role::Upload => flow.lose(conn.token, stream, PATIENT),
+                Role::Answer if flow.moves < MOVES => {
+                    (flow.moves, flow.stream) = (flow.moves + 1, 0);
+                    self.find_answer(&mut flow).is_ok()
+                }
+                _ => false,
+            };
+        if stays {
+            self.flows.put(token, flow);
+            self.again.push((FLOW, token));
+        } else {
+            conn.forget(&flow, true);
+            self.go_elsewhere(flow, conn, true, &anyhow!(why));
+        }
+        stays
     }
 
     /// The server has said everything on this stream.

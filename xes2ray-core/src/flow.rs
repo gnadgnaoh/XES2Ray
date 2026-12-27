@@ -8,12 +8,14 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use bytes::Bytes;
 use socket2::SockRef;
 
 use crate::config::{Finds, Mode, Server};
 use crate::conn::{Conn, MOVES};
 use crate::core::{CONN, Core, FLOW, Timer};
 use crate::crypt::Crypt;
+use crate::keep::{Post, Sent, Words};
 use crate::log::{self, Level};
 use crate::names::{Origin, Reach, Waiter};
 use crate::rescue::stumble;
@@ -85,14 +87,6 @@ pub enum Answer {
     Left(usize),
 }
 
-/// A part of an upload that has to be said again.
-pub struct Repeat {
-    /// Where it was before.
-    pub post: (Token, u32),
-    pub words: Vec<u8>,
-    pub tries: u8,
-}
-
 pub struct Flow {
     pub token: Token,
     pub near: Near,
@@ -121,8 +115,8 @@ pub struct Flow {
     /// What waits to be sent, unless it is still in the socket of an app.
     pub queue: Vec<u8>,
     pub queued: bool,
-    /// Everything that was sent, as long as nobody minds if it is sent once more.
-    pub sent: Option<Vec<u8>>,
+    /// Everything that was sent, as long as it may be sent once more.
+    pub sent: Option<Sent>,
     pub started: bool,
     /// How often it has changed the connection because that was lost.
     pub moves: u8,
@@ -160,12 +154,9 @@ pub struct Flow {
     /// How much the server takes on the stream with the upload.
     pub window: i64,
     pub session: [u8; 16],
-    /// Requests with parts of the upload. Those since the first one that the server has not confirmed yet are here,
-    /// each with its connection and its stream, or nothing if it is confirmed.
+    /// The number of the next part of the upload, if that goes in requests of their own, and those before it.
     pub number: u32,
-    pub posts: VecDeque<Option<(Token, u32)>>,
-    /// Those whose connection is gone.
-    pub repeat: Vec<Repeat>,
+    pub posts: VecDeque<Post>,
     pub next: u64,
     pub since: u64,
     pub last: u64,
@@ -232,7 +223,6 @@ impl Flow {
             session: [0; 16],
             number: 0,
             posts: VecDeque::new(),
-            repeat: Vec::new(),
             next: 0,
             since: now,
             last: now,
@@ -287,10 +277,10 @@ impl Flow {
 
     /// The server has got a part of the upload.
     pub fn confirm(&mut self, conn: Token, stream: u32) {
-        if let Some(post) = self.posts.iter_mut().find(|post| **post == Some((conn, stream))) {
-            *post = None;
+        if let Some(post) = self.post_at(conn, stream) {
+            (post.place, post.words) = (None, None);
         }
-        while self.posts.front().is_some_and(Option::is_none) {
+        while self.posts.front().is_some_and(Post::is_done) {
             self.posts.pop_front();
         }
         if self.sent.is_none() {
@@ -299,15 +289,70 @@ impl Flow {
         }
     }
 
-    /// Whether it may begin once more on another connection, as nobody can have noticed anything of it.
-    pub fn may_move(&self, conn: &Conn) -> bool {
+    fn post_at(&mut self, conn: Token, stream: u32) -> Option<&mut Post> {
+        self.posts.iter_mut().find(|post| post.place == Some((conn, stream)))
+    }
+
+    /// The next part of the upload is on its way, or an earlier one once more.
+    pub fn posted(&mut self, conn: Token, stream: u32) {
+        let (number, place) = (self.number, Some((conn, stream)));
+        match self.posts.iter_mut().find(|post| post.number == number) {
+            Some(post) => post.place = place,
+            None => self.posts.push_back(Post { number, place, words: None, tries: 0 }),
+        }
+        self.number += 1;
+    }
+
+    /// Keeps what the part has said that is on its way since just now.
+    pub fn remember(&mut self, words: Option<Words>) {
+        let last = self.number.wrapping_sub(1);
+        if let Some(post) = self.posts.iter_mut().rev().find(|post| post.number == last) {
+            post.words = words;
+        }
+    }
+
+    /// The server has not got a part of the upload. Returns whether that can be said again, which happens `most` times.
+    pub fn lose(&mut self, conn: Token, stream: u32, most: u8) -> bool {
+        let Some(post) = self.post_at(conn, stream) else { return false };
+        (post.place, post.tries) = (None, post.tries + 1);
+        post.words.is_some() && post.tries <= most
+    }
+
+    /// The first part of the upload that has to be said again, and how long it is.
+    pub fn lost(&self) -> Option<(u32, usize)> {
+        self.posts.iter().find_map(|post| Some((post.number, post.lost()?)))
+    }
+
+    /// What a part of the upload has said.
+    pub fn recall(&mut self, number: u32) -> Bytes {
+        self.posts.iter_mut().find(|post| post.number == number).map(Post::recall).unwrap_or_default()
+    }
+
+    /// Whether it may begin once more on another connection, as nobody can have noticed anything of it. If the server
+    /// says that it `is_unheard`, that is sure.
+    pub fn may_move(&self, conn: &Conn, is_unheard: bool) -> bool {
         // The server may have closed the connection because of what was sent.
         // If it has two connections, both may be of no use.
         let has_two = self.server.as_ref().is_some_and(|server| server.down.is_some() || server.old_web.get());
         let most = if has_two { 2 } else { 1 };
-        let is_good = |sent: &Vec<u8>| self.moves < MOVES && (sent.is_empty() || self.moves < most && !conn.ended);
-        let is_over = self.downloaded || self.uploaded && !self.is_question();
+        let is_fine = |sent: &Sent| sent.is_harmless && self.moves < most && !conn.ended;
+        let is_good = |sent: &Sent| self.moves < MOVES && (is_unheard || sent.words.is_empty() || is_fine(sent));
+        // An app tells once more that this was all.
+        let is_over = self.downloaded || self.uploaded && !self.is_question() && !is_unheard;
         !(conn.is_final || is_over) && self.sent.as_ref().is_some_and(is_good)
+    }
+
+    /// The server has looked at what it has got.
+    pub fn is_heard(&mut self) {
+        self.sent = self.sent.take().filter(|sent| sent.is_harmless);
+    }
+
+    /// Whether all its words go into one long request, and the server can say that it has not looked at that.
+    pub fn is_long(&self) -> bool {
+        let Some(server) = self.server.as_ref().filter(|server| !self.rides && !server.old_web.get()) else {
+            return false;
+        };
+        server.transport.http().is_some_and(|http| http.mode != Mode::Packets)
     }
 
     /// Whether it is a single question for a DNS server.
@@ -329,12 +374,12 @@ impl Flow {
     /// has ended it, that may have been because of what was said.
     pub fn begins_again(&mut self, is_refused: bool) -> bool {
         let moves = self.moves;
-        let is_good = |sent: &Vec<u8>| moves < if sent.is_empty() { MOVES } else { u8::from(!is_refused) };
-        if self.downloaded || self.uploaded || !self.sent.as_ref().is_some_and(is_good) {
+        let most = |sent: &Sent| if sent.words.is_empty() { MOVES } else { u8::from(sent.is_harmless && !is_refused) };
+        if self.downloaded || self.uploaded || self.sent.as_ref().is_none_or(|sent| moves >= most(sent)) {
             return false;
         }
-        let sent = self.sent.replace(Vec::new()).unwrap_or_default();
-        self.put_back(sent);
+        let words = self.sent.as_mut().map(Sent::take).unwrap_or_default();
+        self.put_back(words);
         (self.started, self.waiting, self.readable) = (false, false, true);
         self.moves += 1;
         true
@@ -605,7 +650,7 @@ impl Core {
         }
         let is_waiting = |flow: &&mut Flow| {
             let has_more = !flow.uploaded && (flow.readable || !flow.head.is_empty());
-            flow.stage == Stage::Open && (has_more || !flow.repeat.is_empty())
+            flow.stage == Stage::Open && (has_more || flow.lost().is_some())
         };
         let Some(flow) = self.flows.get(token).filter(is_waiting) else { return };
         let lane = flow.lane;
@@ -675,7 +720,8 @@ impl Core {
                     // The next part tells itself when it has come.
                     Found::More if !late && !flow.hangup && count < room.len() => {}
                     Found::Name(name) => {
-                        (flow.target.name, flow.target.by_address) = (Some(name), self.doors[flow.door].by_address);
+                        flow.target.by_address = self.doors[flow.door].by_address || sniff::is_front(&name);
+                        flow.target.name = Some(name);
                         return Ok(true);
                     }
                     _ => return Ok(true),
@@ -932,7 +978,7 @@ impl Core {
         flow.server = Some(server);
         (flow.stage, flow.command, flow.since) = (Stage::Open, command, self.now);
         if flow.server.as_ref().is_some_and(|server| mux::is_rider(flow, server)) {
-            (flow.rides, flow.readable, flow.sent) = (true, true, Some(Vec::new()));
+            (flow.rides, flow.readable, flow.sent) = (true, true, Some(Sent::new(&self.said)));
             return self.board(flow);
         }
         self.start_again(flow, Vec::new())?;
@@ -945,7 +991,7 @@ impl Core {
         let server = flow.server.clone().context("there is no server")?;
         flow.head = if flow.is_question() { Vec::new() } else { header(&server, flow.command, &flow.target) };
         flow.put_back(sent);
-        flow.sent = Some(Vec::new());
+        flow.sent = Some(Sent::new(&self.said));
         flow.session = handshake::random()?;
         // The same as in a random UUID.
         flow.session[6] = flow.session[6] & 15 | 64;
@@ -970,7 +1016,6 @@ impl Core {
         (flow.stream, flow.upload, flow.window, flow.taken) = (0, 0, 0, 0);
         (flow.number, flow.next) = (0, 0);
         flow.posts.clear();
-        flow.repeat.clear();
         Ok(())
     }
 
@@ -1025,7 +1070,8 @@ impl Core {
     /// A flow needs nothing more from all its connections but `own`, or it `moves` to another one.
     pub fn withdraw(&mut self, flow: &Flow, own: Token, moves: bool) {
         let mut seen = vec![own];
-        for token in [flow.conn, flow.lane].into_iter().chain(flow.posts.iter().flatten().map(|post| post.0)) {
+        let posts = flow.posts.iter().filter_map(|post| post.place);
+        for token in [flow.conn, flow.lane].into_iter().chain(posts.map(|place| place.0)) {
             if !seen.contains(&token) {
                 seen.push(token);
                 if let Some(conn) = self.conns.get(token) {
@@ -1152,5 +1198,43 @@ impl Core {
             Ok(()) => self.flows.put(token, flow),
             Err(error) => self.end(None, *flow, &error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parts_that_a_server_has_not_looked_at_are_said_again() {
+        let nobody = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
+        let target = Target { ip: None, name: None, port: 0, by_address: false };
+        let mut flow = Flow::new(Token::default(), Near::Names(0), 0, nobody, target, 0);
+        let (one, other, store) = (Token::fixed(1), Token::fixed(2), Rc::default());
+        for (stream, words) in [(1, "first"), (3, "second"), (5, "third")] {
+            flow.posted(one, stream);
+            flow.remember(Words::keep(words.into(), &store));
+        }
+        assert_eq!((flow.number, flow.lost()), (3, None));
+
+        // Those behind it stay where they are, and may be confirmed before it is said again.
+        assert!(flow.lose(one, 3, 2) && !flow.lose(one, 3, 2));
+        flow.confirm(one, 1);
+        flow.confirm(one, 5);
+        assert_eq!((flow.lost(), flow.posts.len()), (Some((1, 6)), 2));
+        for (conn, stream) in [(other, 1), (one, 7)] {
+            assert_eq!((&flow.recall(1)[..], flow.lost()), (&b"second"[..], None));
+            let next = mem::replace(&mut flow.number, 1);
+            flow.posted(conn, stream);
+            flow.remember(Words::keep("second".into(), &store));
+            flow.number = next;
+            let is_last = conn == one;
+            assert_eq!((flow.posts[0].place, flow.lose(conn, stream, 2)), (Some((conn, stream)), !is_last));
+        }
+
+        // What nobody has kept is lost.
+        flow.posted(one, 9);
+        flow.remember(None);
+        assert_eq!((flow.posts.back().unwrap().number, flow.lose(one, 9, 2)), (3, false));
     }
 }

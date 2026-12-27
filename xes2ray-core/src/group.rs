@@ -478,9 +478,9 @@ impl Core {
 
     /// Has the flow of an app begin once more at another server, if nobody can have noticed anything of it.
     fn move_to(&mut self, flow: &mut Flow, server: &Rc<Server>) -> Result<()> {
-        let may_move = matches!(flow.near, Near::App(_)) && flow.sent.is_some() && !flow.uploaded;
-        ensure!(may_move, "another server has taken the place of its own");
-        let sent = flow.sent.take().unwrap_or_default();
+        let sent = flow.sent.take().filter(|sent| sent.is_harmless && !flow.uploaded);
+        let sent = sent.filter(|_| matches!(flow.near, Near::App(_)));
+        let sent = sent.context("another server has taken the place of its own")?.words;
         self.withdraw(flow, Token::default(), true);
         self.get_off(flow);
         flow.put_back(sent);

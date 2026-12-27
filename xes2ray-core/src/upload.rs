@@ -6,6 +6,7 @@ use std::io::Write as _;
 use std::mem;
 
 use anyhow::{Result, bail, ensure};
+use bytes::Bytes;
 
 use crate::ask;
 use crate::config::{Carrier, Http, Mode};
@@ -14,6 +15,7 @@ use crate::core::{Core, FLOW};
 use crate::flow::{Flow, Near};
 use crate::h1::LANES;
 use crate::hpack;
+use crate::keep::Words;
 use crate::sys::{self, part};
 use crate::{grpc, h2, h3, qpack, tls, ws};
 
@@ -115,13 +117,13 @@ impl Core {
         {
             return Ok(());
         }
-        if flow.lane != conn.token || flow.uploaded && flow.repeat.is_empty() {
+        if flow.lane != conn.token || flow.uploaded && flow.lost().is_none() {
             return Ok(());
         }
         let packets = http.is_some_and(|http| http.mode == Mode::Packets);
         if http.is_some() && conn.is_open() {
             self.check(conn);
-            if conn.leaving && (packets || flow.upload == 0) {
+            if (packets || flow.upload == 0) && (conn.leaving || conn.is_full()) {
                 return self.look_elsewhere(flow);
             }
         }
@@ -129,8 +131,8 @@ impl Core {
             conn.wait(flow);
             return Ok(());
         }
-        if !flow.repeat.is_empty() {
-            return self.repeat(conn, flow);
+        if !self.repeat(conn, flow, http)? {
+            return Ok(());
         }
         let is_web = matches!(conn.kind, Kind::H1(_));
         for _ in 0..TURNS {
@@ -188,7 +190,7 @@ impl Core {
     fn ask_for_answer(&mut self, conn: &mut Conn, flow: &mut Flow, http: &Http) -> Result<bool> {
         if conn.is_open() {
             self.check(conn);
-            if conn.leaving || matches!(conn.kind, Kind::H1(_)) && !conn.may_open() {
+            if conn.leaving || conn.is_full() || matches!(conn.kind, Kind::H1(_)) && !conn.may_open() {
                 if flow.lane == conn.token {
                     self.look_elsewhere(flow)?
                 } else {
@@ -219,6 +221,32 @@ impl Core {
             let mut control = mem::take(&mut conn.control);
             self.request(conn, http, &mut control, flow, (flow.stream, Role::Answer), None);
             conn.control = control;
+        }
+        Ok(true)
+    }
+
+    /// Says the parts of an upload again that the server has not got. It does not mind if it gets one twice. Returns
+    /// whether that is done.
+    fn repeat(&mut self, conn: &mut Conn, flow: &mut Flow, http: Option<&Http>) -> Result<bool> {
+        while let Some((number, size)) = flow.lost() {
+            if matches!(conn.kind, Kind::H1(_)) && !conn.may_open() {
+                return self.look_elsewhere(flow).map(|()| false);
+            }
+            let has_room = if let Kind::H2(h2) = &conn.kind {
+                ensure!(!h2.is_known || size as i64 <= h2.initial, "the server takes only smaller parts now");
+                size as i64 <= h2.window.min(h2.initial)
+            } else {
+                !is_full(conn, flow)
+            };
+            if !has_room || !conn.out.is_empty() || !conn.may_open() {
+                conn.wait(flow);
+                return Ok(false);
+            }
+            let words = flow.recall(number);
+            let next = mem::replace(&mut flow.number, number);
+            let result = self.send_body(conn, flow, http, words);
+            flow.number = next;
+            result?;
         }
         Ok(true)
     }
@@ -267,18 +295,35 @@ impl Core {
         let count = count.unwrap_or(0);
         // Only streams can tell that this was all.
         let is_something = count > 0 || !flow.head.is_empty() || flow.uploaded && is_stream;
-        let (start, size) = layout.place(0);
-        let wire = mem::take(&mut self.wire);
-        self.has_sent(flow, &wire[start..start + count.min(size)], count);
-        self.wire = wire;
+        // What may have to be said again will be encrypted right where it lies.
+        let may_repeat = (packets || flow.sent.is_some()) && self.said.has_room(count);
+        let words = if may_repeat { self.gather(layout, count) } else { Vec::new() };
+        self.has_sent(flow, &words, count);
         if is_something {
+            let is_part = packets && may_repeat;
+            let words = if is_part && !flow.head.is_empty() { [&flow.head[..], &words].concat() } else { words };
             self.send(conn, flow, http, count, layout)?;
+            if is_part {
+                flow.remember(Words::keep(words.into(), &self.said));
+            }
         }
         if let Some(http) = http.filter(|_| packets && count > 0) {
             // A small window must not make an upload slow.
             flow.next = if is_short { self.now } else { self.now + pause(http, flow) };
         }
         Ok(!flow.uploaded)
+    }
+
+    /// A copy of the `count` bytes that were read into the places of records.
+    fn gather(&self, layout: Layout, count: usize) -> Vec<u8> {
+        let mut words = self.said.buffer(count);
+        let mut record = 0;
+        while words.len() < count {
+            let (start, size) = layout.place(record);
+            words.extend_from_slice(&self.wire[start..start + size.min(count - words.len())]);
+            record += 1;
+        }
+        words
     }
 
     /// Sends the first words of the encryption of VLESS when it is time for them. Returns whether there may be more.
@@ -297,7 +342,7 @@ impl Core {
         };
         let words = flow.crypt.as_mut().map(|crypt| crypt.next_part(self.now, room)).unwrap_or_default();
         (flow.started, flow.last) = (true, self.now);
-        self.send_body(conn, flow, http, &words)?;
+        self.send_body(conn, flow, http, words.into())?;
         Ok(true)
     }
 
@@ -331,7 +376,7 @@ impl Core {
         self.wire = wire;
         // Only streams can tell that this was all.
         if !body.is_empty() || flow.uploaded && http.is_some() && !packets {
-            self.send_body(conn, flow, http, &body)?;
+            self.send_body(conn, flow, http, body.into())?;
         }
         if let Some(http) = http.filter(|_| packets && count > 0) {
             flow.next = if is_short { self.now } else { self.now + pause(http, flow) };
@@ -344,6 +389,11 @@ impl Core {
     fn wrap(&mut self, flow: &mut Flow, data: &[u8]) -> Vec<u8> {
         let mut front = mem::take(&mut flow.head);
         match &mut flow.crypt {
+            None if front.is_empty() => {
+                let mut body = self.said.buffer(data.len());
+                body.extend_from_slice(data);
+                body
+            }
             Some(crypt) if !crypt.is_bare_up() => crypt.write(front, data, || self.dice()),
             _ => {
                 front.extend_from_slice(data);
@@ -353,13 +403,15 @@ impl Core {
     }
 
     /// Sends `body` with everything that has to be around it.
-    fn send_body(&mut self, conn: &mut Conn, flow: &mut Flow, http: Option<&Http>, body: &[u8]) -> Result<()> {
+    fn send_body(&mut self, conn: &mut Conn, flow: &mut Flow, http: Option<&Http>, body: Bytes) -> Result<()> {
         if let Some((http, carrier)) = http.and_then(|http| Some((http, http.carrier.as_ref()?))) {
-            self.put_over_quic(conn, flow, http, carrier, [body, &[]]);
+            self.put_over_quic(conn, flow, http, carrier, [&body, &[]]);
             return Ok(());
         }
         if let (Some(http), Kind::H1(_)) = (http, &conn.kind) {
-            return self.send_web(conn, flow, http, body);
+            self.send_web(conn, flow, http, &body)?;
+            self.keep(flow, http, body);
+            return Ok(());
         }
         let mut out = mem::take(&mut conn.control);
         match http {
@@ -367,17 +419,17 @@ impl Core {
                 let key = (self.dice() as u32).to_ne_bytes();
                 ws::head(&mut out, ws::BINARY, body.len(), key);
                 let start = out.len();
-                out.extend_from_slice(body);
+                out.extend_from_slice(&body);
                 ws::mask(&mut out[start..], key, 0);
             }
-            None => out.extend_from_slice(body),
+            None => out.extend_from_slice(&body),
             Some(http) => {
                 let mut message = Vec::with_capacity(grpc::HEAD + body.len());
                 if http.mode == Mode::Grpc && !body.is_empty() {
                     grpc::head(&mut message, body.len());
                 }
-                message.extend_from_slice(body);
-                let stream = self.upload_stream(conn, flow, http, &mut out, Upload { size: body.len(), body });
+                message.extend_from_slice(&body);
+                let stream = self.upload_stream(conn, flow, http, &mut out, Upload { size: body.len(), body: &body });
                 if http.is_hidden() {
                     message.clear();
                 }
@@ -395,7 +447,18 @@ impl Core {
             }
         }
         conn.note_amount(body.len(), self.now);
-        conn.say(&out)
+        conn.say(&out)?;
+        if let Some(http) = http {
+            self.keep(flow, http, body);
+        }
+        Ok(())
+    }
+
+    /// Keeps a part of an upload that is on its way.
+    fn keep(&self, flow: &mut Flow, http: &Http, body: Bytes) {
+        if http.mode == Mode::Packets {
+            flow.remember(Words::keep(body, &self.said));
+        }
     }
 
     /// The request that takes the next part of an upload. The fields of a new one are added to `out`.
@@ -415,8 +478,7 @@ impl Core {
         let stream = conn.open(flow, role);
         self.request(conn, http, out, flow, (stream, role), (packets || http.is_question).then_some(upload));
         if packets {
-            flow.number += 1;
-            flow.posts.push_back(Some((conn.token, stream)));
+            flow.posted(conn.token, stream);
         } else {
             (flow.upload, flow.window) = (stream, conn.h2().initial);
             if role == Role::Both {
@@ -489,8 +551,7 @@ impl Core {
                 fields = self.fields(http, carrier, flow, role, packets.then_some(Upload { size, body: &body }));
             }
             if packets {
-                flow.number += 1;
-                flow.posts.push_back(Some((conn.token, stream)));
+                flow.posted(conn.token, stream);
             } else {
                 flow.upload = stream;
                 if role == Role::Both {
@@ -498,7 +559,7 @@ impl Core {
                 }
             }
         }
-        let mut out = Vec::with_capacity(fields.len() + all + 16);
+        let mut out = self.said.buffer(fields.len() + all + 16);
         if is_new && carrier.login.is_some() {
             out.extend_from_slice(&h3::PLAIN);
         } else if is_new {
@@ -511,6 +572,8 @@ impl Core {
             }
             parts.iter().for_each(|part| out.extend_from_slice(part));
         }
+        let out = Bytes::from(out);
+        self.keep(flow, http, if all > 0 { out.slice(out.len() - all..) } else { parts.concat().into() });
         conn.h3().write(stream, out, packets || flow.uploaded);
         conn.note_amount(size, self.now);
     }
@@ -554,27 +617,33 @@ impl Core {
         Ok(())
     }
 
-    /// Notes that an app has said `count` bytes more, which begin with `first`, or that this was all.
-    pub fn has_sent(&mut self, flow: &mut Flow, first: &[u8], count: usize) {
+    /// Notes that an app has said `count` bytes more, or that this was all. `words` is empty if there is no room for
+    /// that.
+    pub fn has_sent(&mut self, flow: &mut Flow, words: &[u8], count: usize) {
         if let Some(server) = &flow.server {
             server.counter.add(count, 0);
         }
-        self.note_sent(flow, first, count);
+        self.note_sent(flow, words, count);
         self.has_left(flow);
     }
 
     /// The same for a flow that only shares a connection.
-    pub fn note_sent(&mut self, flow: &mut Flow, first: &[u8], count: usize) {
+    pub fn note_sent(&mut self, flow: &mut Flow, words: &[u8], count: usize) {
         flow.up += count as u64;
         (flow.started, flow.last) = (true, self.now);
-        if count > 0 {
+        if count > 0
+            && let Some(mut sent) = flow.sent.take()
+        {
             // Whoever hears a hello of TLS twice does not mind, nor a DNS server.
-            let is_fine = match flow.near {
-                Near::App(_) => count <= FIRST_WORDS.min(first.len()) && first[0] == tls::HANDSHAKE,
-                Near::Question(..) | Near::Probe => count == first.len(),
+            let is_harmless = match flow.near {
+                Near::App(_) => count <= FIRST_WORDS && words.first() == Some(&tls::HANDSHAKE),
+                Near::Question(..) | Near::Probe => true,
                 _ => false,
             };
-            flow.sent = flow.sent.take().filter(|sent| sent.is_empty() && is_fine).map(|_| first.to_vec());
+            sent.is_harmless = is_harmless && sent.words.is_empty();
+            if words.len() == count && (sent.is_harmless || flow.is_long()) && sent.add(words) {
+                flow.sent = Some(sent);
+            }
         }
         if flow.uploaded {
             self.all_sent(flow);

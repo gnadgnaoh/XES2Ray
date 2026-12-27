@@ -13,7 +13,7 @@ use crate::conn::{Conn, Phase, Role};
 use crate::core::{CONN, Core};
 use crate::hpack::Outcome;
 use crate::qpack;
-use crate::quic::{CANCELLED, DONE, End, Heard, Quic};
+use crate::quic::{CANCELLED, DONE, End, Heard, Quic, REJECTED};
 use crate::slab::Token;
 use crate::sniff::Reader;
 
@@ -266,7 +266,7 @@ impl H3 {
     }
 
     /// Sends something with a request. If there is no room for all of it, the rest follows later.
-    pub fn write(&mut self, number: u32, data: Vec<u8>, is_last: bool) {
+    pub fn write(&mut self, number: u32, data: impl Into<Bytes>, is_last: bool) {
         let Some(request) = self.find(number) else { return };
         debug_assert!(request.rest.is_empty() && !request.is_last);
         (request.rest, request.is_last) = (data.into(), is_last);
@@ -433,7 +433,7 @@ impl Core {
             if let Some(code) = code {
                 conn.h3().reset(number, code);
                 is_free = true;
-                if let Some((flow, Role::Long | Role::Both)) = found {
+                if let Some((flow, Role::Long | Role::Both)) = found.filter(|_| code != REJECTED) {
                     // The server does not listen any more. Its answer may still go on.
                     self.serve(conn, flow, |core, _, flow| {
                         if !flow.uploaded {
@@ -545,6 +545,7 @@ impl Core {
             End::More => conn.h3().notice(number),
             End::Done if is_between => self.ended(conn, number),
             End::Done | End::Gone => self.broken_off(conn, number, false, "the answer is not complete"),
+            End::Reset(REJECTED) => self.refused(conn, number),
             End::Reset(code) => {
                 self.broken_off(conn, number, code == DONE, &format!("the server has ended a request, code {code:#x}"));
             }

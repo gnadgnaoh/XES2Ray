@@ -40,6 +40,11 @@ const MOST_ROOM: u64 = 8 << 20;
 /// Codes of HTTP/3: everything is done, and nobody needs this request any more.
 pub const DONE: u64 = 0x100;
 pub const CANCELLED: u64 = 0x10c;
+/// The server has not looked at a request.
+pub const REJECTED: u64 = 0x10b;
+/// Parameters: how long it waits for a sign of life, and how many streams it takes at once.
+const IDLE: u64 = 1;
+const STREAMS: u64 = 8;
 
 // Keys
 
@@ -201,6 +206,8 @@ struct News {
     why: RefCell<Option<anyhow::Error>>,
     /// After so many milliseconds without a word the server forgets the connection. 0 means never.
     idle: Cell<u64>,
+    /// How many streams of ours it takes at once.
+    streams: Cell<u64>,
     /// How many packets were from the server.
     read: Cell<u64>,
     /// The last one was not, as our keys do not fit. A server that does not know the connection any more, perhaps as
@@ -271,7 +278,9 @@ impl Talk {
                 Progress::Done { messages, client, server, .. } => {
                     ensure!(self.incoming.is_empty(), "something follows the last message of the handshake");
                     ensure!(self.handshake.protocol.is_some(), "the server does not say that it speaks HTTP/3");
-                    self.news.idle.set(patience(self.handshake.parameters.as_deref().unwrap_or_default()));
+                    let theirs = self.handshake.parameters.as_deref().unwrap_or_default();
+                    self.news.idle.set(parameter(theirs, IDLE));
+                    self.news.streams.set(parameter(theirs, STREAMS));
                     let suite = self.suite.context("there are no keys")?;
                     self.next.push_back((messages, Some(keys(&suite, &client, &server, &self.news))));
                     self.secrets = Some((client, server));
@@ -288,13 +297,13 @@ fn known(address: SocketAddr) -> SocketAddr {
     if address.ip().is_unspecified() { SocketAddr::new(example.into(), address.port()) } else { address }
 }
 
-/// How long a server waits for a sign of life, as its parameters say it.
-fn patience(parameters: &[u8]) -> u64 {
+/// One of the parameters of a server. What it does not mention is 0.
+fn parameter(parameters: &[u8], wanted: u64) -> u64 {
     let mut rest = Reader(parameters);
     while let (Some(name), Some(size)) = (rest.variable(), rest.length())
         && let Some(value) = rest.take(size)
     {
-        if name == 1 {
+        if name == wanted {
             return Reader(value).variable().unwrap_or(0);
         }
     }
@@ -442,6 +451,11 @@ impl Quic {
     /// Has epoll tell when something comes in.
     pub fn watch(&mut self, epoll: &Epoll, data: u64, again: bool) -> io::Result<()> {
         self.line.watch(epoll, data, again)
+    }
+
+    /// How many of our streams the server takes at once.
+    pub fn streams(&self) -> usize {
+        usize::try_from(self.news.streams.get()).unwrap_or(usize::MAX)
     }
 
     /// How many milliseconds the server waits for a sign of life. 0 means that it does not mind.
@@ -792,7 +806,8 @@ mod tests {
     #[test]
     fn the_patience_of_a_server_is_known() {
         // Something else, 30 seconds, and something else again.
-        assert_eq!(patience(b"\x04\x04\x80\x0f\x00\x00\x01\x04\x80\x00\x75\x30\x03\x02\x45\xac"), 30_000);
-        assert_eq!((patience(b"\x04\x04\x80\x0f\x00\x00"), patience(b"\x01\x04\x80\x00"), patience(b"")), (0, 0, 0));
+        let theirs = b"\x04\x04\x80\x0f\x00\x00\x01\x04\x80\x00\x75\x30\x08\x02\x40\x64\x03\x02\x45\xac";
+        assert_eq!((parameter(theirs, IDLE), parameter(theirs, STREAMS), parameter(theirs, 9)), (30_000, 100, 0));
+        assert_eq!((parameter(b"\x01\x04\x80\x00", IDLE), parameter(b"", IDLE)), (0, 0));
     }
 }

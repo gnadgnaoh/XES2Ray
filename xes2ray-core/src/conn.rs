@@ -11,7 +11,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use quinn_proto::Event;
 use socket2::{Domain, Socket, Type};
 
-use crate::config::{Host, Http, Mode, Server, Transport, Via};
+use crate::config::{Carrier, Host, Http, Mode, Server, Transport, Via};
 use crate::core::{self, CONN, Core, FLOW, Timer};
 use crate::crypt::Refused;
 use crate::flow::{Answer, Flow, Near, TCP};
@@ -33,7 +33,7 @@ use crate::vision::Vision;
 use crate::{dns, h2, log, note, ws};
 
 /// Streams of one connection until the server has said how many it allows.
-const STREAMS: usize = 100;
+pub const STREAMS: usize = 100;
 /// Among those is some room for uploads.
 const SPARE: usize = 10;
 
@@ -69,7 +69,7 @@ const SLOWEST_SIGN: u64 = 30_000;
 /// How much the kernel takes that it cannot send yet. What is urgent waits behind that.
 const UNSENT: u32 = 128 << 10;
 /// How many streams a server of Hysteria usually allows.
-const PLAIN_STREAMS: usize = 1024;
+pub const PLAIN_STREAMS: usize = 1024;
 /// So many servers may carry each other.
 const LONGEST_CHAIN: usize = 8;
 /// How often a flow may look for another connection, how long it waits before that, and how long it tries.
@@ -135,6 +135,11 @@ impl Streams {
         Self { next: 1, step, most: STREAMS, limits, ..Self::default() }
     }
 
+    /// The server takes as many at once as it did before, unless it says something else.
+    fn of(server: &Server, step: u32, limits: (u64, u64, u64)) -> Self {
+        Self { most: server.most.get(), ..Self::new(step, limits) }
+    }
+
     fn open(&mut self, flow: Token, role: Role) -> u32 {
         let stream = self.next;
         self.next += self.step;
@@ -165,6 +170,8 @@ pub struct H2 {
     /// How much the server takes on the connection, and on a new stream.
     pub window: i64,
     pub initial: i64,
+    /// It has told so itself.
+    pub is_known: bool,
     /// What has come in, but the server does not know yet.
     pub arrived: u32,
 }
@@ -178,6 +185,7 @@ impl H2 {
             fields: None,
             window: h2::INITIAL_WINDOW.into(),
             initial: h2::INITIAL_WINDOW.into(),
+            is_known: false,
             arrived: 0,
         }
     }
@@ -357,11 +365,19 @@ impl Conn {
         }
     }
 
+    /// Whether it takes no more requests until one of those ends that may take long. HTTP/1.1 is always like that.
+    pub fn is_full(&mut self) -> bool {
+        let is_short = |(.., role): &(u32, Token, Role)| *role == Role::Upload;
+        let list = &self.streams.list;
+        !matches!(self.kind, Kind::H1(_)) && !list.is_empty() && !list.iter().any(is_short) && !self.may_open()
+    }
+
     /// How many requests it gets at most.
     fn limit(&self, http: &Http) -> usize {
+        let most = self.streams.most;
         match self.kind {
             Kind::H1(_) => 1,
-            _ => self.streams.most.saturating_sub(SPARE).min(http.streams),
+            _ => (most - SPARE.min(most / 2)).min(http.streams),
         }
     }
 
@@ -498,9 +514,9 @@ impl Conn {
             }
             // Over HTTP/2 all parts of an upload are on their way already.
             let is_useful = moves || matches!(self.kind, Kind::H3(_)) && !flow.leaves;
-            for (conn, stream) in flow.posts.iter().flatten().filter(|_| is_useful) {
-                if *conn == self.token {
-                    self.cancel(*stream, flow.token);
+            for (conn, stream) in flow.posts.iter().filter_map(|post| post.place).filter(|_| is_useful) {
+                if conn == self.token {
+                    self.cancel(stream, flow.token);
                 }
             }
         } else if self.flow == flow.token {
@@ -541,6 +557,9 @@ impl Conn {
         self.fate.get_or_insert(error.context("sending"));
         (self.readable, self.hangup, self.leaving, self.writable) = (true, true, true, false);
         self.out = Vec::new();
+        if let Some(masks) = &mut self.masks {
+            masks.stop();
+        }
     }
 
     /// Sends something, or keeps what the kernel does not take.
@@ -1163,12 +1182,12 @@ impl Core {
         while let Some(token) = tokens.pop() {
             tokens.retain(|one| *one != token);
             let Some(flow) = self.flows.take(token) else { continue };
-            if !flow.may_move(conn) {
+            if !flow.may_move(conn, false) {
                 self.flows.put(token, flow);
                 continue;
             }
             conn.forget(&flow, true);
-            self.go_elsewhere(flow, conn, &anyhow!("the server does not answer"));
+            self.go_elsewhere(flow, conn, false, &anyhow!("the server does not answer"));
         }
     }
 
@@ -1181,16 +1200,9 @@ impl Core {
                     |(from, to): (u64, u64)| if to == u64::MAX { to } else { from + self.dice() % (to - from + 1) };
                 let limits = (between(http.requests), between(http.flows), between(http.age));
                 match &http.carrier {
-                    Some(carrier) => {
-                        let mut streams = Streams::new(1, limits);
-                        if carrier.login.is_some() {
-                            // One connection is for everything, as the speed counts for all together.
-                            streams.most = PLAIN_STREAMS;
-                        }
-                        (Kind::H3(Box::new(H3::new(carrier))), streams)
-                    }
+                    Some(carrier) => (Kind::H3(Box::new(H3::new(carrier))), Streams::of(server, 1, limits)),
                     None if server.old_web.get() => (Kind::H1(Box::default()), Streams::new(1, limits)),
-                    None => (Kind::H2(Box::new(H2::new())), Streams::new(2, limits)),
+                    None => (Kind::H2(Box::new(H2::new())), Streams::of(server, 2, limits)),
                 }
             }
             Transport::WebSocket(_) => (Kind::Ws(ws::Frames::default()), Streams::default()),
@@ -1447,9 +1459,11 @@ impl Core {
                             return self.connected(conn);
                         }
                         Try::Quic(quic) => {
-                            conn.h3().begin(quic)?;
                             let server = conn.server.clone();
                             let carrier = server.transport.http().and_then(|http| http.carrier.as_ref());
+                            conn.streams.most = quic.streams().clamp(1, carrier.map_or(STREAMS, Carrier::most));
+                            server.most.set(conn.streams.most);
+                            conn.h3().begin(quic)?;
                             return match carrier.and_then(|carrier| carrier.login.as_ref()) {
                                 Some(login) => self.log_in(conn, login),
                                 None => self.secured(conn),
@@ -1570,7 +1584,7 @@ impl Core {
         }
         let limits = conn.streams.limits;
         if !is_old {
-            (conn.kind, conn.streams) = (Kind::H2(Box::new(H2::new())), Streams::new(2, limits));
+            (conn.kind, conn.streams) = (Kind::H2(Box::new(H2::new())), Streams::of(&server, 2, limits));
             return Ok(());
         }
         (conn.kind, conn.streams) = (Kind::H1(Box::default()), Streams::new(1, limits));
@@ -1868,7 +1882,7 @@ impl Core {
                     }
                 }
             }
-            self.go_elsewhere(flow, &conn, why);
+            self.go_elsewhere(flow, &conn, false, why);
         }
         for token in waiting.into_iter().flatten() {
             let Some(mut flow) = self.flows.take(token) else { continue };
@@ -1889,19 +1903,23 @@ impl Core {
                 }
                 self.flows.put(token, flow);
             } else {
-                self.go_elsewhere(flow, &conn, why);
+                self.go_elsewhere(flow, &conn, false, why);
             }
         }
     }
 
-    /// The connection of a flow is gone. If nobody can have noticed anything of it, it starts again.
-    pub fn go_elsewhere(&mut self, mut flow: Box<Flow>, conn: &Conn, why: &anyhow::Error) {
+    /// The connection of a flow is gone, or the server `is_deaf` to it. If nobody can have noticed anything of it, it
+    /// starts again.
+    pub fn go_elsewhere(&mut self, mut flow: Box<Flow>, conn: &Conn, is_deaf: bool, why: &anyhow::Error) {
         let token = flow.token;
-        if flow.may_move(conn)
+        if flow.may_move(conn, is_deaf)
             && let Some(sent) = flow.sent.take()
         {
             self.withdraw(&flow, conn.token, true);
-            let result = self.start_again(&mut flow, sent).and_then(|()| {
+            if is_deaf {
+                (flow.uploaded, flow.timer.deadline) = (false, 0);
+            }
+            let result = self.start_again(&mut flow, sent.words).and_then(|()| {
                 if conn.has_begun() {
                     flow.moves += 1;
                     self.find_lane(&mut flow)
