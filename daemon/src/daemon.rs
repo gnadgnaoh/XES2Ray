@@ -17,6 +17,7 @@ use log::{debug, error, info, warn};
 use crate::android::{self, PackageWatch};
 use crate::engine::{self, Engine, Way};
 use crate::netlink::Netlink;
+use crate::private_dns;
 use crate::root::{self, Root};
 use crate::route;
 use crate::server::{self, Server};
@@ -68,6 +69,7 @@ pub fn work(last: Option<String>) -> Result<()> {
     if lock.try_lock().is_err() {
         bail!("another daemon is running");
     }
+    private_dns::put_back();
 
     let poll = Rc::new(Poll::new()?);
     let network = Netlink::listen(&route::CHANGES)?;

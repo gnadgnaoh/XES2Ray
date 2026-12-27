@@ -440,10 +440,12 @@ fn private_dns(daemon: &mut Daemon) -> Vec<Check> {
     netd::use_provider(Some(netd::FRIENDLY));
     daemon.start(plan("named")).unwrap();
     let between = eventually(|| !netd::is_strict());
+    let is_kept = netd::is_kept();
     run(&format!("kill -9 {}", processes(worker())[0]));
     checks.extend([
         expect("a crash comes while private DNS is off", between && !netd::is_strict()),
         expect("it is switched on all the same", eventually(netd::is_strict)),
+        expect("until then there is a note about it", is_kept && eventually(|| !netd::is_kept())),
     ]);
     netd::use_provider(None);
     let _ = daemon.process.wait();
@@ -1170,6 +1172,9 @@ fn worker() -> &'static str {
 
 fn daemon_crashes(daemon: &mut Daemon) -> Vec<Check> {
     let old = processes(worker())[0];
+    if !in_vpn() {
+        netd::stops_without();
+    }
     run(&format!("kill -9 {old}"));
     let _ = daemon.process.wait();
     if in_vpn() {
@@ -1181,6 +1186,7 @@ fn daemon_crashes(daemon: &mut Daemon) -> Vec<Check> {
         expect(format!("it goes on: {}", daemon.status()), daemon.status()["state"] == "on"),
         expect("the old core is gone", processes(CORE).len() == 1),
         expect("so is its helper", helper_is_right()),
+        expect("private DNS is what it was before", netd::is_automatic() && !netd::is_kept()),
         all_go(BROWSER, A),
     ]
 }

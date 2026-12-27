@@ -45,6 +45,7 @@ fn main() -> ExitCode {
         Some("vpn") => daemon::vpn(),
         Some("report") => report::write(std::env::args().skip(2)),
         Some("forget") => private_dns::forget(),
+        Some("remember") => private_dns::remember(std::env::args().nth(2)),
         _ => Err(anyhow::anyhow!("usage: xes2rayd ctl | boot | start | stop | toggle | vpn | report")),
     };
     match result {

@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::android;
 use crate::daemon::READY;
+use crate::private_dns;
 use crate::server::{frame, take_message};
 use crate::state::{self, State};
 use crate::sys::{Poll, check};
@@ -52,6 +53,7 @@ pub fn relay() -> Result<()> {
 /// Starts the daemon if the proxy was on when the phone was switched off, or replaces an old one
 /// after an update.
 pub fn boot() -> Result<()> {
+    private_dns::put_back();
     if State::load().resumes() { connect().map(drop) } else { Ok(()) }
 }
 

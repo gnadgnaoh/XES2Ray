@@ -8,6 +8,7 @@
 //! only starts over once it has been off. So if apps find no names, although the DNS servers of the
 //! network have an answer, it is switched off and on.
 
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsRawFd, RawFd};
@@ -15,9 +16,9 @@ use std::os::unix::net::UnixStream;
 use std::process::Command;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
-use std::{env, fs, thread};
+use std::{env, thread};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use log::{debug, info, warn};
 use socket2::{Domain, Socket, Type};
 
@@ -26,7 +27,7 @@ use crate::diag::{self, Connection};
 use crate::firewall::PROTECTED;
 use crate::names::{Kind, Source, ask, found};
 use crate::route::EXPLICIT;
-use crate::{android, sys};
+use crate::{android, state, sys};
 
 const MODE: &str = "private_dns_mode";
 const PROVIDER: &str = "private_dns_specifier";
@@ -35,6 +36,9 @@ const PROVIDER: &str = "private_dns_specifier";
 /// does without if there is nothing.
 const STRICT: &str = "hostname";
 const OFF: &str = "off";
+
+/// This file tells what the mode was while it is off for a moment, as the phone may stop right then.
+const BEFORE: &str = "private_dns";
 
 /// What the scripts have in common. For having Android look again at the network there is a program in our
 /// app. Up to Android 9 a program compiles the package that it is from, unless somebody has done so. That
@@ -64,11 +68,13 @@ case $before in
     null) back='delete global private_dns_mode' ;;
     *) exit ;;
 esac
+\"$XES2RAYD\" remember $before
 cmd settings put global private_dns_mode off || exit
 recheck anyway
 sleep 0.5
 \"$XES2RAYD\" forget
 until now=$(mode) && [ \"$now\" != off ]; do cmd settings $back || sleep 1; done
+rm \"$BEFORE\"
 ";
 
 /// How long the scripts need between these two. Android may be busy.
@@ -169,6 +175,31 @@ pub fn forget() -> Result<()> {
     Ok(())
 }
 
+/// Keeps the mode from before it is off, also if the phone stops in the next moment.
+pub fn remember(mode: Option<String>) -> Result<()> {
+    let mut file = File::create(state::path(BEFORE))?;
+    file.write_all(mode.context("which mode?")?.as_bytes())?;
+    Ok(file.sync_all()?)
+}
+
+/// Switches private DNS on again if the phone has stopped while it was off.
+pub fn put_back() {
+    let file = state::path(BEFORE);
+    let Ok(before) = fs::read_to_string(&file) else { return };
+    let result = android::setting(MODE).and_then(|mode| {
+        if mode != OFF {
+            // It has come back in time, or the user has done something about it.
+            return Ok(());
+        }
+        info!("private DNS is still off, and now it is {before} again");
+        android::change_setting(MODE, &before).map(drop)
+    });
+    match result {
+        Ok(()) => drop(fs::remove_file(file)),
+        Err(e) => warn!("nobody knows whether private DNS is still off: {e:#}"),
+    }
+}
+
 /// The proxy has gone before the provider has answered. Has Android start over without waiting for it.
 pub fn start_over() {
     info!("Android starts over with private DNS, now without the proxy");
@@ -183,7 +214,8 @@ fn run(script: &str) {
 
 fn shell(script: &str) -> Command {
     let mut command = Command::new("sh");
-    command.args(["-c", &format!("{TOOLS}{script}")]).env("XES2RAYD", env::current_exe().unwrap_or_default());
+    command.args(["-c", &format!("{TOOLS}{script}")]);
+    command.env("XES2RAYD", env::current_exe().unwrap_or_default()).env("BEFORE", state::path(BEFORE));
     command
 }
 

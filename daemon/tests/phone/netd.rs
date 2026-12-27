@@ -109,6 +109,24 @@ pub fn setting(name: &str) -> Option<String> {
     Some(fs::read_to_string(format!("{SETTINGS}/{name}")).ok()?.trim().to_owned())
 }
 
+/// Where the daemon keeps what private DNS was while it is off.
+const KEPT: &str = "/data/adb/xes2ray/private_dns";
+
+pub fn is_kept() -> bool {
+    fs::exists(KEPT).unwrap()
+}
+
+/// The phone has stopped while the daemon had private DNS off, although the user wants the automatic mode.
+pub fn stops_without() {
+    fs::write(KEPT, "null").unwrap();
+    fs::write(format!("{SETTINGS}/{MODE}"), "off").unwrap();
+}
+
+/// Whether nobody has chosen any mode, so that it is the automatic one.
+pub fn is_automatic() -> bool {
+    setting(MODE).is_none()
+}
+
 /// Whether private DNS is the way the user wants it.
 pub fn is_strict() -> bool {
     setting(MODE).as_deref() == Some(STRICT)

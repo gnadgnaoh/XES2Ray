@@ -8,6 +8,7 @@ Bản chính thức đầu tiên.
 - Có năm chế độ: TPROXY, REDIRECT + TPROXY, TUN và BPF2SOCKS cho máy đã root, VPN cho máy không root.
 - **DNS riêng tư của Android, trên máy dùng nhân 4.9 đến 5.15:** sau khi bật proxy hoặc đổi mạng, có lúc tên miền tìm được rồi lại mất tới một phút. Đó là do app bỏ sót những lần Android đã thử từ khi chưa có proxy. Giờ app chấm dứt hết những lần thử đó.
 - **DNS riêng tư lúc đổi mạng:** có lúc phải chờ tới nửa phút mới tìm được tên miền, vì Android bỏ qua yêu cầu kiểm tra lại mạng của app. Giờ yêu cầu đó luôn được nhận, nên chỉ mất vài giây.
+- **DNS riêng tư không bị kẹt ở "tắt":** khi cần Android dò lại nhà cung cấp, app tắt DNS riêng tư một hai giây rồi bật lại. Nếu máy sập nguồn đúng lúc đó, lần chạy sau app tự bật lại theo đúng cài đặt của bạn.
 - **Dữ liệu di động mất rồi nối lại:** nếu nhà mạng cấp đúng địa chỉ cũ, kết nối mới có thể kẹt tới 17 giây ở đường nối đã chết cùng mạng cũ. Giờ app bỏ những đường nối đó ngay khi có mạng lại.
 - **Cuộc gọi và tin nhắn hình qua 4G:** bật proxy hay đổi mạng đúng lúc máy đang mở kết nối riêng tới nhà mạng không còn làm nó phải kết nối lại.
 - **BPF2SOCKS:** một địa chỉ IPv6 tạm hết hạn không còn làm đứt kết nối của mọi app.
