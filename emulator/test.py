@@ -1146,7 +1146,11 @@ def main():
     prepare_programs()
     record_traffic()
     # Android first uses the mobile network, as it is faster to be there.
-    until(lambda: "wlan" in shell(f"ip route get {ADDRESS}"))
+    uses_wifi = lambda: "wlan" in shell(f"ip route get {ADDRESS}")
+    if not until(uses_wifi) and API > 29:
+        # It has started again before it had written the other one down.
+        print(shell("cmd wifi connect-network AndroidWifi open"))
+        until(uses_wifi)
     try:
         PARTS[sys.argv[4]](
             f"vless://{USER}@{SERVER}:{PORT}?encryption=none&type=xhttp&path=%2Fway"
