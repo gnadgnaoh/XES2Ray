@@ -494,11 +494,12 @@ pub fn default_network(name: &str) {
     lead(DEFAULT, name);
 }
 
-/// The network behind `name` is set up once more, with another number.
+/// The network behind `name` is set up once more, with another number. In between there is none at all, but never
+/// only the one with IPv6, as that would mean that the phone has lost its other address.
 pub fn renumber(name: &str, old: u32, new: u32) {
     let table = NETWORKS.iter().find(|network| network.0 == name).unwrap().2;
+    families().iter().rev().for_each(|family| leave_network(family));
     for family in families() {
-        leave_network(family);
         for (preference, chosen) in [(16000, EXPLICIT), (23000, 0)] {
             let rule = |id| format!("pref {preference} fwmark {:#x}/0x1ffff iif lo lookup {table}", chosen | id);
             run(&format!("ip {family} rule del {}", rule(old)));
