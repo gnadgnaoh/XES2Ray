@@ -35,7 +35,8 @@ use app::{ADDRESS, App, Line, Sniffer, TEXT, closing, fresh_name, meanwhile};
 use daemon::{Daemon, processes};
 use world::{
     Groups, Permissions, Phone, QUESTION, QUIC_PORT, SERVER, default_network, families, freeze_server, has_ipv6,
-    inside, is_since, kernel, netd_starts, offers_bbr, output, over_quic, packages, run, share_network, traces,
+    inside, is_since, kernel, leave_network, netd_starts, offers_bbr, output, over_quic, packages, run, share_network,
+    traces,
 };
 
 /// Addresses the proxy server connects from, for the two servers a and b.
@@ -731,6 +732,20 @@ fn servers_stand_in(daemon: &mut Daemon) -> Vec<Check> {
         all_go(BROWSER, B),
         arrives("a name", BROWSER.looks_up(&fresh_name(), ADDRESS, if in_vpn() { vpn::DNS } else { "10.0.0.1" }), B),
     ]);
+
+    // Another setting may need another process, which does not have to find out again either.
+    let before = processes(CORE);
+    pair["config"]["log"]["loglevel"] = "info".into();
+    let result = daemon.start(pair.clone());
+    checks.extend([
+        expect(format!("a new process takes over: {result:?}"), result.is_ok() && processes(CORE) != before),
+        all_go(BROWSER, B),
+    ]);
+    if has_ipv6() && !in_vpn() {
+        leave_network("-4");
+        daemon.catch_up();
+        thread::sleep(Duration::from_millis(600));
+    }
     move_to(daemon, "wlan0");
     daemon.wait_for(|daemon| daemon.status()["interface"] == "wlan0");
     checks.push(all_go(BROWSER, B));

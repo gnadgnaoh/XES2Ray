@@ -11,6 +11,7 @@ Bản chính thức đầu tiên.
 - **VPN:** khi nhiều kết nối cùng tải lên hết tốc lực, app khác không còn phải chờ 1–2 giây mới mở được kết nối, và tải lên cũng nhanh hơn.
 - **Máy cũ dùng nhân Linux 4.4:** IPv6 giờ đi được qua TPROXY và REDIRECT. Chọn BPF2SOCKS thì app tự chuyển sang TPROXY vì nhân này không chạy được nó, thay vì báo lỗi rồi dừng.
 - **Máy dùng nhân cũ hơn 4.9:** mỗi lần đổi mạng không còn để lại thêm một luật định tuyến thừa, và IPv6 vẫn chạy sau khi đổi từ TUN sang chế độ khác. Máy nào không dùng được IPv6 ở một chế độ thì khi đổi chế độ, IPv6 được thử lại.
+- **Tự chuyển máy chủ:** đang chạy bằng máy chủ dự phòng mà đổi một cài đặt thì app giữ luôn máy chủ đó, không quay lại máy chủ đang hỏng rồi mất vài giây mới chuyển tiếp. Trên máy dùng nhân cũ, lúc đổi mạng cũng vậy.
 - Bật proxy lúc máy đang rất bận (ví dụ vừa khởi động xong) không còn bị coi nhầm là "nhân không dùng được chế độ này" rồi tự đổi chế độ hoặc tắt IPv6.
 
 **Chọn tệp nào:** hầu hết điện thoại dùng `arm64-v8a`. Không rõ máy thuộc loại nào thì dùng `universal`. Module chỉ cần khi máy không cho app tự bật cùng máy.

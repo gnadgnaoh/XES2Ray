@@ -200,7 +200,9 @@ impl Engine {
     fn enter(&mut self, plan: Plan) -> Result<()> {
         journal::limit(plan.log_level());
         info!("{plan:?}");
-        if self.state.plan.as_ref().is_none_or(|old| core::best(&old.config) != core::best(&plan.config)) {
+        if self.state.plan.as_ref().is_some_and(|old| core::best(&old.config) == core::best(&plan.config)) {
+            self.remember();
+        } else {
             // The user wants another server.
             self.habits.clear();
         }
@@ -543,19 +545,24 @@ impl Engine {
             debug!("there is no network for the moment");
             return None;
         }
-        if network.place() != self.network.place()
-            && let Some(name) = self.core.as_ref().and_then(Core::used)
-        {
-            let place = self.network.place();
-            self.habits.retain(|habit| habit.0 != place);
-            self.habits.truncate(PLACES - 1);
-            self.habits.insert(0, (place, name));
+        if network != self.network {
+            self.remember();
         }
         let old = std::mem::replace(&mut self.network, network);
         if old != self.network {
             info!("{:?}", self.network);
         }
         Some(old)
+    }
+
+    /// Which server is in use where the phone is. The next core begins with it, also if it takes over right here.
+    fn remember(&mut self) {
+        if let Some(name) = self.core.as_ref().and_then(Core::used) {
+            let place = self.network.place();
+            self.habits.retain(|habit| habit.0 != place);
+            self.habits.truncate(PLACES - 1);
+            self.habits.insert(0, (place, name));
+        }
     }
 
     /// Apps were installed or removed. Returns whether ours is still there.

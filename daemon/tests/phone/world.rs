@@ -484,11 +484,19 @@ pub fn current_network() -> (u32, IpAddr) {
     (id, format!("{v4}.1").parse().unwrap())
 }
 
+/// The rule for everyone who does not ask for a certain network.
+const DEFAULT: &str = "pref 31000 fwmark 0x0/0xffff iif lo";
+
 pub fn default_network(name: &str) {
     let current = NETWORKS.iter().position(|network| network.0 == name).unwrap();
     CURRENT.store(current, Ordering::Relaxed);
     share_network(name);
-    lead("pref 31000 fwmark 0x0/0xffff iif lo", name);
+    lead(DEFAULT, name);
+}
+
+/// IPv4 and IPv6 do not always move at the same time.
+pub fn leave_network(family: &str) {
+    run(&format!("ip {family} rule del {DEFAULT}"));
 }
 
 /// Which of them clients of the hotspot use. Mostly it is the same.
