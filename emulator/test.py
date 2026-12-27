@@ -68,6 +68,13 @@ def root(command, **options):
 def wifi(change):
     """After a restart of Android 8 only root may do that."""
     root(f"svc wifi {change}")
+    if change == "disable":
+        # Who switches it on again too early may wait for minutes until Android looks for a network.
+        until(lambda: not is_on_wifi(), 20)
+
+
+def is_on_wifi():
+    return "inet " in root("ip -4 addr show wlan0")
 
 
 def version():
@@ -598,6 +605,8 @@ def without_root():
     shell("settings delete secure always_on_vpn_app")
 
     open_app()
+    # At first it only has the mobile network.
+    until(is_on_wifi, 60)
     choose("Networks", "Only Wi-Fi")
     wifi("disable")
     step("it pauses on the mobile network", until(lambda: not is_proxied()), situation)
