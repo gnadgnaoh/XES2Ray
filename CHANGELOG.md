@@ -15,6 +15,7 @@ Bản chính thức đầu tiên.
 - **Máy chủ đặt trong nhà, từ Android 17:** nút Thử và chế độ VPN giờ xin quyền vào mạng nội bộ. Trước đây Android lặng lẽ chặn, còn app chỉ báo là máy chủ không trả lời.
 - **TUN và VPN:** sửa một lỗi hiếm khiến app phải chờ tới một phút mới biết kết nối đã kết thúc, nếu nó ngừng đọc đúng lúc bộ đệm vừa đầy.
 - **VPN:** khi nhiều kết nối cùng tải lên hết tốc lực, app khác không còn phải chờ 1–2 giây mới mở được kết nối, và tải lên cũng nhanh hơn.
+- **Android 8:** sau khi bật proxy, Android xem lại mạng ngay, thay vì có thể báo "không có Internet" thêm vài phút.
 - **Máy cũ dùng nhân Linux 4.4:** IPv6 giờ đi được qua TPROXY và REDIRECT. Chọn BPF2SOCKS thì app tự chuyển sang TPROXY vì nhân này không chạy được nó, thay vì báo lỗi rồi dừng.
 - **Máy dùng nhân cũ hơn 4.9:** mỗi lần đổi mạng không còn để lại thêm một luật định tuyến thừa, và IPv6 vẫn chạy sau khi đổi từ TUN sang chế độ khác. Máy nào không dùng được IPv6 ở một chế độ thì khi đổi chế độ, IPv6 được thử lại.
 - **Tự chuyển máy chủ:** đang chạy bằng máy chủ dự phòng mà đổi một cài đặt thì app giữ luôn máy chủ đó, không quay lại máy chủ đang hỏng rồi mất vài giây mới chuyển tiếp. Trên máy dùng nhân cũ, lúc đổi mạng cũng vậy.

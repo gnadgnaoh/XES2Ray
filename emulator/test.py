@@ -553,6 +553,9 @@ def reports(mode, *more):
     step("there is a report with everything", until(lambda: not missing(), 90), missing)
     (RESULTS / f"report-{mode}.txt").write_text(text())
     step("nobody can use the server with it", USER not in text())
+    if mode != "VPN":
+        looks = re.findall(r"private_dns: recheck: (.*)", text())
+        step("Android has looked at the network again", looks and all("status(0)" in look for look in looks), lambda: looks)
     picture("share")
 
     def is_back():

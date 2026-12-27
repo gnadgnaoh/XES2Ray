@@ -42,11 +42,12 @@ const BEFORE: &str = "private_dns";
 
 /// What the scripts have in common. For having Android look again at the network there is a program in our
 /// app. Up to Android 9 a program compiles the package that it is from, unless somebody has done so. That
-/// must not be root, or the result does what is forbidden to apps, and then ours crashes.
+/// must not be root, or the result does what is forbidden to apps, and then ours crashes. Android 8 only
+/// tells where our app is with `pm`.
 const TOOLS: &str = "
 mode() { cmd settings get global private_dns_mode; }
 recheck() {
-    app=$(cmd package path io.github.gnadgnaoh.xes2ray)
+    app=$(pm path io.github.gnadgnaoh.xes2ray)
     [ \"$(getprop ro.build.version.sdk)\" -lt 29 ] && option=-Xnodex2oat
     CLASSPATH=${app#package:} app_process $option / io.github.gnadgnaoh.xes2ray.system.Recheck $1
 }

@@ -90,8 +90,8 @@ const MODE: &str = "PHONE_MODE";
 /// Names of the only sections that shall run, with commas in between.
 const PARTS: &str = "PHONE_PARTS";
 
-/// The program that carries the connections.
-const CORE: &str = "libxes2ray-core.so";
+/// The program that carries the connections. What only tells it something runs for a moment and does not count.
+const CORE: &str = "libxes2ray-core.so run -c";
 
 fn mode() -> &'static str {
     static NAME: LazyLock<String> = LazyLock::new(|| env::var(MODE).unwrap());

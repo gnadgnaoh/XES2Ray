@@ -26,16 +26,20 @@ pub const PROGRAMS: &str = "/data/bin";
 /// Where the settings of the phone are.
 const SETTINGS: &str = "/data/settings";
 
-/// Reads and writes them for whoever has the rights of root, and knows where our app is.
+/// Reads and writes them for whoever has the rights of root.
 const CMD: &str = "#!/bin/sh
 file=/data/settings/$4
 case \"$1 $2 $3\" in
     'settings get global') cat $file 2> /dev/null || echo null ;;
     'settings put global') echo $5 > $file.new && mv $file.new $file ;;
     'settings delete global') rm -f $file ;;
-    'package path io.github.gnadgnaoh.xes2ray') echo package:/data/app/base.apk ;;
     *) exit 1 ;;
 esac
+";
+
+/// Knows where our app is.
+const PM: &str = "#!/bin/sh
+[ \"$*\" = 'path io.github.gnadgnaoh.xes2ray' ] && echo package:/data/app/base.apk
 ";
 
 /// The last version in which programs compile the package that they are from, if they may.
@@ -159,7 +163,7 @@ pub fn serve() {
     for directory in [PROGRAMS, SETTINGS, "/dev/socket"] {
         fs::create_dir_all(directory).unwrap();
     }
-    for (name, script) in [("cmd", CMD), ("getprop", GETPROP), ("app_process", APP_PROCESS)] {
+    for (name, script) in [("cmd", CMD), ("pm", PM), ("getprop", GETPROP), ("app_process", APP_PROCESS)] {
         let program = format!("{PROGRAMS}/{name}");
         fs::write(&program, script).unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
