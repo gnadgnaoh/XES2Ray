@@ -278,6 +278,9 @@ impl Permissions {
 
     fn build() {
         const CREATE: [u64; 3] = [1 | 4 << 32, 1024 | 900 << 32, 0];
+        // Before Linux 5.11 such a table counts as locked memory.
+        let unlimited = libc::rlimit { rlim_cur: libc::RLIM_INFINITY, rlim_max: libc::RLIM_INFINITY };
+        unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &unlimited) };
         fs::create_dir(Path::new(Self::TABLE).parent().unwrap()).unwrap();
         let table = unsafe { OwnedFd::from_raw_fd(Self::bpf(0, &CREATE).unwrap()) };
         let path = CString::new(Self::TABLE).unwrap();

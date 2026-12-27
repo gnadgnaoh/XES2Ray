@@ -1,6 +1,7 @@
 //! Programs and tables inside of the kernel, by way of the `bpf` system call.
 
 use std::ffi::CString;
+use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
@@ -12,7 +13,6 @@ const BPF_MAP_UPDATE_ELEM: libc::c_int = 2;
 const BPF_MAP_DELETE_ELEM: libc::c_int = 3;
 const BPF_PROG_LOAD: libc::c_int = 5;
 const BPF_OBJ_GET: libc::c_int = 7;
-const BPF_OBJ_GET_INFO_BY_FD: libc::c_int = 15;
 
 /// What the kernel asks a program when there is a packet.
 pub enum Question {
@@ -89,23 +89,11 @@ pub fn look(table: &OwnedFd, key: &[u8], value: &mut [u8]) -> io::Result<()> {
     }
 }
 
-/// How long the keys of a table are, and its values.
+/// How long the keys of a table are, and its values. Older kernels only tell it this way.
 fn sizes(table: &OwnedFd) -> io::Result<[usize; 2]> {
-    #[repr(C)]
-    struct Attributes {
-        table: u32,
-        length: u32,
-        information: u64,
-    }
-    // Its kind, its number, and what is wanted here. More would follow.
-    let mut information = [0_u32; 4];
-    let attributes = Attributes {
-        table: table.as_raw_fd() as u32,
-        length: size_of_val(&information) as u32,
-        information: information.as_mut_ptr() as u64,
-    };
-    sys::check(call(BPF_OBJ_GET_INFO_BY_FD, &attributes))?;
-    Ok([information[2] as usize, information[3] as usize])
+    let text = fs::read_to_string(format!("/proc/self/fdinfo/{}", table.as_raw_fd()))?;
+    let find = |name| text.lines().find_map(|line| line.strip_prefix(name)?.trim().parse().ok());
+    Ok(["key_size:", "value_size:"].map(|name| find(name).unwrap_or_default()))
 }
 
 pub fn insert(table: &OwnedFd, key: &[u8], value: &[u8]) -> io::Result<()> {
