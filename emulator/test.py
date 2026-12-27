@@ -636,10 +636,12 @@ def with_tproxy():
     step("all of that with the same core", cores() == before, programs)
     follows_networks()
 
-    # Android 8 crashes if it gives up a network that netd has forgotten.
-    until(lambda: "lingering{true}" not in shell("dumpsys connectivity"), 40)
     root("setprop ctl.restart netd")
     time.sleep(3)
+    if API < 28:
+        # Android 8 does not tell the new netd about its networks, so there are none. As soon as it gives up one
+        # of them it crashes, and only then everything is fine again.
+        restart_android()
     # Android has to find its networks again, for which old versions need longer.
     step("it survives a restart of netd", until(is_proxied, 90), situation)
     install("-r")
