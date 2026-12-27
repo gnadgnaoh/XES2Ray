@@ -55,6 +55,7 @@ import io.github.gnadgnaoh.xes2ray.core.schema.summaryOf
 fun Servers(model: Model, library: Library, go: (Place) -> Unit) {
     val tested by model.checks.running.collectAsStateWithLifecycle()
     val read by model.subscriptions.running.collectAsStateWithLifecycle()
+    val withNearby = rememberNearbyPermission(library)
     var shared by rememberSaveable { mutableStateOf<String?>(null) }
     var edited by rememberSaveable { mutableStateOf<String?>(null) }
     val groups = remember(library.servers, library.subscriptions) {
@@ -69,8 +70,8 @@ fun Servers(model: Model, library: Library, go: (Place) -> Unit) {
                 { Text(t("Servers", "Máy chủ")) },
                 actions = {
                     if (library.servers.isNotEmpty()) {
-                        IconButton({ model.checks.start(library.servers.map { it.id }) }) { Icon(R.drawable.ic_speed, t("Test all", "Thử tất cả")) }
-                        ListMenu(model, library)
+                        IconButton({ model.test(library.servers, withNearby) }) { Icon(R.drawable.ic_speed, t("Test all", "Thử tất cả")) }
+                        ListMenu(model, library, withNearby)
                     }
                 },
                 colors = barColors,
@@ -90,10 +91,10 @@ fun Servers(model: Model, library: Library, go: (Place) -> Unit) {
         ) {
             for ((subscription, servers) in groups) {
                 if (subscription != null) {
-                    item(subscription.id) { SubscriptionHeader(model, subscription, subscription.id in read) { edited = subscription.id } }
+                    item(subscription.id) { SubscriptionHeader(model, subscription, servers, subscription.id in read, withNearby) { edited = subscription.id } }
                 }
                 itemsIndexed(servers, { _, server -> server.id }) { i, server ->
-                    ServerRow(model, library, server, i, servers.size, server.id in tested, go) { shared = server.id }
+                    ServerRow(model, library, server, i, servers.size, server.id in tested, withNearby, go) { shared = server.id }
                 }
             }
         }
@@ -113,14 +114,16 @@ private fun Nothing(padding: PaddingValues) =
         )
     }
 
+private fun Model.test(servers: List<Server>, withNearby: WithNearby) = withNearby(servers) { checks.start(servers.map { it.id }) }
+
 @Composable
-private fun ListMenu(model: Model, library: Library) = Menu(t("Options", "Tùy chọn")) {
+private fun ListMenu(model: Model, library: Library, withNearby: WithNearby) = Menu(t("Options", "Tùy chọn")) {
     Item(R.drawable.ic_bolt, t("Fastest first", "Xếp nhanh nhất lên đầu")) {
         model.undoable(Text("Sorted", "Đã sắp xếp")) { before ->
             before.copy(servers = before.servers.sortedBy { before.checks[it.id]?.delay ?: Int.MAX_VALUE })
         }
     }
-    if (library.servers.size > 1) Item(R.drawable.ic_speed, t("Use the fastest one", "Dùng máy nhanh nhất")) { model.useFastest() }
+    if (library.servers.size > 1) Item(R.drawable.ic_speed, t("Use the fastest one", "Dùng máy nhanh nhất")) { withNearby(library.servers, model::useFastest) }
     val failing = library.servers.filter { library.checks[it.id]?.problem != null }
     if (failing.isNotEmpty()) {
         Item(R.drawable.ic_delete, t("Delete the failing ones (${failing.size})", "Xóa máy chủ lỗi (${failing.size})")) {
@@ -130,7 +133,14 @@ private fun ListMenu(model: Model, library: Library) = Menu(t("Options", "Tùy c
 }
 
 @Composable
-private fun LazyItemScope.SubscriptionHeader(model: Model, subscription: Subscription, reading: Boolean, edit: () -> Unit) {
+private fun LazyItemScope.SubscriptionHeader(
+    model: Model,
+    subscription: Subscription,
+    servers: List<Server>,
+    reading: Boolean,
+    withNearby: WithNearby,
+    edit: () -> Unit,
+) {
     val context = LocalContext.current
     Row(READABLE.fillMaxWidth().animateItem().padding(start = 16.dp, top = 20.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f), Arrangement.spacedBy(4.dp)) {
@@ -149,9 +159,7 @@ private fun LazyItemScope.SubscriptionHeader(model: Model, subscription: Subscri
             if (reading) CircularWavyProgressIndicator(Modifier.size(24.dp)) else Icon(R.drawable.ic_refresh, t("Read again", "Cập nhật"))
         }
         Menu(t("Options for ${subscription.name}", "Tùy chọn của ${subscription.name}")) {
-            Item(R.drawable.ic_speed, t("Test all", "Thử tất cả")) {
-                model.checks.start(model.store.library.value!!.servers.filter { it.subscription == subscription.id }.map { it.id })
-            }
+            Item(R.drawable.ic_speed, t("Test all", "Thử tất cả")) { model.test(servers, withNearby) }
             Item(R.drawable.ic_edit, t("Edit", "Sửa"), edit)
             Item(R.drawable.ic_delete, t("Delete", "Xóa")) { model.undoable(Text("Deleted", "Đã xóa")) { it.minus(subscription) } }
         }
@@ -166,6 +174,7 @@ private fun LazyItemScope.ServerRow(
     index: Int,
     count: Int,
     testing: Boolean,
+    withNearby: WithNearby,
     go: (Place) -> Unit,
     share: () -> Unit,
 ) {
@@ -195,7 +204,7 @@ private fun LazyItemScope.ServerRow(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (testing) CircularWavyProgressIndicator(Modifier.size(24.dp)) else if (check?.delay != null) Delay(check)
                 Menu(t("Options for ${server.name}", "Tùy chọn của ${server.name}")) {
-                    Item(R.drawable.ic_speed, t("Test", "Thử")) { model.checks.start(listOf(server.id)) }
+                    Item(R.drawable.ic_speed, t("Test", "Thử")) { model.test(listOf(server), withNearby) }
                     Item(R.drawable.ic_edit, t("Edit", "Sửa")) { go(Place.Editor(server.id)) }
                     Item(R.drawable.ic_share, t("Share", "Chia sẻ"), share)
                     Item(R.drawable.ic_copy, t("Duplicate", "Nhân bản")) { model.duplicate(server) }

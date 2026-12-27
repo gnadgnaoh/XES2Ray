@@ -42,6 +42,27 @@ class LibraryTest {
     }
 
     @Test
+    fun `a server at home is nearby`() {
+        fun at(host: String) = VlessLink.read("vless://$ID@$host:443?type=ws&security=tls#$host")
+        val near = listOf("10.0.0.5", "100.64.0.1", "169.254.3.3", "172.31.0.1", "192.168.1.5", "[fe80::1]", "[fd12:3456::1]", "nas.local", "box.LAN")
+        val far = listOf("8.8.8.8", "100.128.0.1", "172.32.0.1", "192.167.1.5", "[2001:db8::1]", "[fc::1]", "local.example.com", "lan")
+        for (host in near + far) {
+            val library = Library().plus(listOf(at(host)))
+            assertEquals(host, host in near, library.isNearby(library.servers.single()))
+        }
+        // Only the one that is reached first counts.
+        val library = Library().plus(listOf(at("192.168.1.5"), at("a.example.com")))
+        val (home, other) = library.servers
+        for ((server, via, expected) in listOf(Triple(other, home, true), Triple(home, other, false))) {
+            val chained = server.copy(via = via.id)
+            assertEquals(expected, library.plus(chained).isNearby(chained))
+        }
+        // One that goes round in a circle has no end.
+        val circle = library.plus(home.copy(via = other.id)).plus(other.copy(via = home.id))
+        circle.isNearby(circle.servers.first())
+    }
+
+    @Test
     fun `a backup has everything but what belongs to one phone`() {
         val before = Library().plus(found("a" to 1, "b" to 2)).let {
             it.copy(selected = it.id("b"), checks = mapOf(it.id("a") to Check(1)), on = true, rooted = true, settings = Settings(directWifi = setOf("home")))

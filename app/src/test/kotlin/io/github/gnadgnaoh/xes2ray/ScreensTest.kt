@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.os.Looper
@@ -22,6 +23,8 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import androidx.test.core.app.ApplicationProvider
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
 import com.github.takahirom.roborazzi.ExperimentalRoborazziApi
 import com.github.takahirom.roborazzi.captureScreenRoboImage
 import io.github.gnadgnaoh.xes2ray.core.Text
@@ -42,6 +45,7 @@ import io.github.gnadgnaoh.xes2ray.core.model.Subscription
 import io.github.gnadgnaoh.xes2ray.core.model.toBackup
 import io.github.gnadgnaoh.xes2ray.data.isNewerThan
 import io.github.gnadgnaoh.xes2ray.proxy.FakeDaemon
+import io.github.gnadgnaoh.xes2ray.system.isShutOut
 import io.github.gnadgnaoh.xes2ray.ui.Screens
 import io.github.gnadgnaoh.xes2ray.ui.Theme
 import java.io.File
@@ -74,7 +78,7 @@ class ScreensTest {
     private val directory = kotlin.io.path.createTempDirectory("screens").toFile()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val daemon = FakeDaemon()
-    private val model = Model(directory, directory, CoreProgram(File("/nothing")), scope, vpn = { daemon.call() }) { daemon.call() }
+    private val model = Model(directory, directory, CoreProgram(File("/nothing")), scope, isShutOut = phone::isShutOut, vpn = { daemon.call() }) { daemon.call() }
 
     @After
     fun stop() {
@@ -257,6 +261,28 @@ class ScreensTest {
         open("Cài đặt", "Chế độ", "VPN")
         assertEquals("ask", shadowOf(phone).nextStartedActivity?.action)
         assertEquals(Mode.Tproxy, model.store.library.value!!.settings.mode)
+    }
+
+    @Test
+    fun `a server at home takes a permission`() {
+        show { it.withServers().plus(listOf(VlessLink.read("vless://$ID@192.168.1.5:443?type=ws&security=tls#Nhà"))) }
+        val home = model.store.library.value!!.servers.last().id
+        open("Máy chủ")
+        compose.onNodeWithContentDescription("Thử tất cả").performClick()
+        val activity = compose.runOnIdle { ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED).single() }
+        val question = shadowOf(activity).lastRequestedPermission
+        assertEquals(listOf(Manifest.permission.ACCESS_LOCAL_NETWORK), question.requestedPermissions.toList())
+        fun problems() = model.store.library.value!!.run { servers.map { checks[it.id]?.problem?.vi } }
+        assertEquals(listOf(null, null, null), problems())
+        // The others are tried also after a no.
+        compose.runOnUiThread { activity.onRequestPermissionsResult(question.requestCode, question.requestedPermissions, intArrayOf(PackageManager.PERMISSION_DENIED)) }
+        until { problems().all { it != null } }
+        assertEquals(1, problems().count { "Thiết bị ở gần" in it!! })
+        assertTrue("Thiết bị ở gần" in model.store.library.value!!.checks[home]!!.problem!!.vi)
+        // Nobody asks again after a yes.
+        shadowOf(phone).grantPermissions(Manifest.permission.ACCESS_LOCAL_NETWORK)
+        compose.onNodeWithContentDescription("Thử tất cả").performClick()
+        until { problems().none { "Thiết bị ở gần" in it.orEmpty() } }
     }
 
     @Test

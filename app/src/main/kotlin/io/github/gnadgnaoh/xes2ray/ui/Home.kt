@@ -77,6 +77,7 @@ import kotlinx.coroutines.flow.runningFold
 fun Home(model: Model, library: Library, go: (Place) -> Unit, showServers: () -> Unit) {
     val state by model.proxy.state.collectAsStateWithLifecycle()
     val withVpn = rememberVpnPermission(model)
+    val withNearby = rememberNearbyPermission(library)
     // Without it nobody hears when the proxy has failed. Android asks only until it got an answer.
     val notifications = rememberLauncherForActivityResult(RequestPermission()) {}
     fun switch(on: Boolean) {
@@ -87,7 +88,7 @@ fun Home(model: Model, library: Library, go: (Place) -> Unit, showServers: () ->
             if (server.id !in library.checks) model.checks.start(listOf(server.id))
             if (Build.VERSION.SDK_INT >= 33) notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
-        if (library.settings.mode.needsRoot) start() else withVpn(start)
+        withNearby(library.standIns + server) { if (library.settings.mode.needsRoot) start() else withVpn(start) }
     }
     Scaffold(
         topBar = {
@@ -108,7 +109,7 @@ fun Home(model: Model, library: Library, go: (Place) -> Unit, showServers: () ->
             Problems(model, library, state, go) { withVpn { model.proxy.use(Mode.Vpn, on = true) } }
             val rates = remember(state.isOn) { if (state.isOn) rates(model.proxy.traffic) else flowOf(null) }.collectAsStateWithLifecycle(null)
             val used by remember(rates) { derivedStateOf { rates.value?.total?.server } }
-            ServerCard(model, library, used, showServers)
+            ServerCard(model, library, used, withNearby, showServers)
             TrafficCard(rates)
         }
     }
@@ -350,7 +351,7 @@ fun ProblemCard(
 
 /** [used] is the id of the server that does the work, if that is known. */
 @Composable
-private fun ServerCard(model: Model, library: Library, used: String?, showServers: () -> Unit) {
+private fun ServerCard(model: Model, library: Library, used: String?, withNearby: WithNearby, showServers: () -> Unit) {
     val server = library.server
     val running by model.checks.running.collectAsStateWithLifecycle()
     if (server == null) {
@@ -372,7 +373,7 @@ private fun ServerCard(model: Model, library: Library, used: String?, showServer
             showServers,
             leadingContent = { Icon(R.drawable.ic_servers) },
             supportingContent = { Text(listOfNotNull(summaryOf(server.outbound), check?.country?.let { country(it) }).joinToString("\n")) },
-            trailingContent = { CheckButton(check, server.id in running) { model.checks.start(listOf(server.id)) } },
+            trailingContent = { CheckButton(check, server.id in running) { withNearby(listOf(server)) { model.checks.start(listOf(server.id)) } } },
             colors = entryColors,
         ) { Text(server.name, maxLines = 1, overflow = TextOverflow.Ellipsis) }
         if (check?.problem != null) {
@@ -381,7 +382,7 @@ private fun ServerCard(model: Model, library: Library, used: String?, showServer
                 supportingContent = check.details?.let { { Details(it) } },
                 colors = entryColors,
             ) { Text(check.problem!!.here) }
-            if (library.servers.size > 1) Entry(t("Use the fastest server", "Dùng máy chủ nhanh nhất"), t("Tests all of them first", "Thử tất cả rồi chọn"), R.drawable.ic_bolt) { model.useFastest() }
+            if (library.servers.size > 1) Entry(t("Use the fastest server", "Dùng máy chủ nhanh nhất"), t("Tests all of them first", "Thử tất cả rồi chọn"), R.drawable.ic_bolt) { withNearby(library.servers, model::useFastest) }
         }
         library.standIns.find { it.id == used }?.let { other ->
             Entry(

@@ -30,6 +30,7 @@ class Checks(
     private val directory: File,
     /** The DNS servers of the network. */
     private val resolvers: () -> List<String>,
+    private val isShutOut: () -> Boolean,
 ) {
     private val checks = ServerChecks(core, ::connect)
     private val current = MutableStateFlow(emptySet<String>())
@@ -63,11 +64,18 @@ class Checks(
         store.change { library ->
             // By now it may have other settings, or be gone.
             val same = library.servers.any { it.id == server.id && it.outbound == server.outbound }
-            if (same) library.copy(checks = library.checks + (server.id to check)) else library
+            // Then the core only finds out that nobody answers.
+            val isLocked = check.problem != null && isShutOut() && library.isNearby(server)
+            if (same) library.copy(checks = library.checks + (server.id to if (isLocked) check.copy(problem = LOCKED) else check)) else library
         }
         current.update { it - server.id }
     }
 }
+
+private val LOCKED = Text(
+    "Android does not let the app into the local network. Give it the permission “Nearby devices”.",
+    "Android chưa cho app vào mạng nội bộ. Hãy cấp quyền “Thiết bị ở gần” cho XES2Ray.",
+)
 
 private fun connect(door: String, limit: Int): Line {
     val socket = connectTo(door)

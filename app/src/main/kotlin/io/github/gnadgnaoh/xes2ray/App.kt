@@ -10,6 +10,7 @@ import io.github.gnadgnaoh.xes2ray.proxy.Listener
 import io.github.gnadgnaoh.xes2ray.proxy.Partner
 import io.github.gnadgnaoh.xes2ray.system.EarlyReceiver
 import io.github.gnadgnaoh.xes2ray.system.ToggleTile
+import io.github.gnadgnaoh.xes2ray.system.isShutOut
 import io.github.gnadgnaoh.xes2ray.system.keepNotes
 import io.github.gnadgnaoh.xes2ray.system.network
 import io.github.gnadgnaoh.xes2ray.system.note
@@ -29,7 +30,7 @@ import kotlinx.coroutines.launch
 open class App : Application() {
     /** Everything behind the screens. The process of the VPN does without it. */
     val model by lazy {
-        Model(filesDir, cacheDir, CoreProgram(File(programs.orEmpty(), "libxes2ray-core.so")), MainScope(), { network?.let(::resolvers).orEmpty() }, ::planOf, ::vpn, ::daemon)
+        Model(filesDir, cacheDir, CoreProgram(File(programs.orEmpty(), "libxes2ray-core.so")), MainScope(), { network?.let(::resolvers).orEmpty() }, ::isShutOut, ::planOf, ::vpn, ::daemon)
     }
 
     // Android only unpacks programs that look like libraries.

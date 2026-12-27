@@ -117,6 +117,24 @@ object Checks {
 
     fun isIp(text: String) = isIpv4(text) || isIpv6(text)
 
+    /** Whether [text] is an address in a private network, or a name that is only known in one. */
+    fun isNearby(text: String): Boolean {
+        if (isIpv6(text)) return nearbyIpv6.containsMatchIn(text)
+        if (!isIpv4(text)) return nearbyName.containsMatchIn(text)
+        val (first, second) = text.split('.').map { it.toInt() }
+        return when (first) {
+            10 -> true
+            100 -> second in 64..127
+            169 -> second == 254
+            172 -> second in 16..31
+            192 -> second == 168
+            else -> false
+        }
+    }
+
+    private val nearbyIpv6 = Regex("^f(e[89ab]|[cd][0-9a-f])[0-9a-f]:", RegexOption.IGNORE_CASE)
+    private val nearbyName = Regex("""\.(local|lan|home\.arpa)\.?$""", RegexOption.IGNORE_CASE)
+
     /** An address, or a range such as 10.0.0.0/8. */
     fun isIpRange(text: String): Boolean {
         val address = text.substringBefore('/')

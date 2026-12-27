@@ -2,8 +2,10 @@ package io.github.gnadgnaoh.xes2ray.core.model
 
 import io.github.gnadgnaoh.xes2ray.core.check.Check
 import io.github.gnadgnaoh.xes2ray.core.link.Imported
+import io.github.gnadgnaoh.xes2ray.core.schema.Checks
 import io.github.gnadgnaoh.xes2ray.core.schema.Problem
 import io.github.gnadgnaoh.xes2ray.core.schema.problemsOf
+import io.github.gnadgnaoh.xes2ray.core.text
 import java.security.SecureRandom
 import kotlinx.serialization.Serializable
 
@@ -50,6 +52,12 @@ data class Library(
             val others = servers.filter { it.id != selected && it.standsIn }.sortedBy { checks[it.id]?.problem != null }
             return others.asSequence().filter { problemsOf(it.outbound).all(Problem::isWarning) }.take(MOST_STAND_INS).toList()
         }
+
+    /** Whether the way to [server] begins in the local network, as far as the address that is reached first tells. */
+    fun isNearby(server: Server): Boolean {
+        val first = generateSequence(server) { one -> servers.find { it.id == one.via } }.take(servers.size + 1).last()
+        return first.outbound.text("settings.address")?.let(Checks::isNearby) ?: false
+    }
 
     /** With servers that were imported, except for those that are there already. */
     fun plus(imported: List<Imported>): Library {

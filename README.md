@@ -109,7 +109,7 @@ Mỗi ngày một lần, GitHub Actions xem [Xray-core](https://github.com/XTLS/
 - Chế độ VPN không chia sẻ được proxy cho máy khác qua điểm phát sóng, vì Android không cho kết nối của chúng vào VPN của app. Chế độ này cũng không biết tên Wi-Fi.
 - App tải gói đăng ký và thử máy chủ bằng kết nối thẳng. SIM hết dung lượng thì cần Wi-Fi để cập nhật gói đăng ký.
 - Wi-Fi có trang đăng nhập: hãy đăng nhập trước. Android tự kiểm tra Wi-Fi bằng kết nối thẳng, nên trang đó vẫn hiện ra được.
-- Từ Android 17, app chỉ kết nối được tới server nằm trong mạng nội bộ khi có thêm quyền. Server trên Internet không bị ảnh hưởng.
+- Từ Android 17, muốn dùng máy chủ nằm trong mạng nội bộ thì phải cho app quyền “Thiết bị ở gần”. App tự hỏi khi cần. Ở các chế độ dùng root, chỉ nút Thử cần quyền này.
 - Vài ROM của OPPO, OnePlus và realme tự chặn mạng của app Google bằng luật riêng. Proxy không gỡ được luật đó.
 
 ## Giấy phép

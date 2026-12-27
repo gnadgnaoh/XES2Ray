@@ -33,6 +33,8 @@ class Model(
     val scope: CoroutineScope,
     /** Whom to ask for names without the proxy. */
     resolvers: () -> List<String> = { emptyList() },
+    /** Whether Android keeps the app out of the local network. */
+    isShutOut: () -> Boolean = { false },
     /** What the daemon has to do on this phone, or null without a server. */
     planOf: (Library) -> Plan? = { Plan.of(it) },
     /** Calls the daemon of a VPN. If there is none, it is started or this returns null. */
@@ -42,7 +44,7 @@ class Model(
 ) {
     val store = Store(files, scope)
     val proxy = Proxy(store, scope, planOf) { mode, start -> if (mode.needsRoot) daemon("ctl") else vpn(start) }
-    val checks = Checks(store, scope, core, cache, resolvers)
+    val checks = Checks(store, scope, core, cache, resolvers, isShutOut)
     val subscriptions = Subscriptions(store, scope, "XES2Ray/${BuildConfig.VERSION_NAME}", ::tell)
 
     private val current = MutableSharedFlow<News>(extraBufferCapacity = 8)
