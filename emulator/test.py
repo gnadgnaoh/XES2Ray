@@ -208,23 +208,64 @@ def picture(name):
 picture.count = 0
 
 
-def prepare_fetch():
-    """Puts a program on the phone that uses the network like an app."""
+def prepare_programs():
+    """Puts one on the phone that uses the network like an app, and one that shares it."""
     sdk = pathlib.Path(os.environ["ANDROID_HOME"])
     d8 = max(sdk.glob("build-tools/*/d8"))
     android = max(sdk.glob("platforms/android-*/android.jar"))
     with tempfile.TemporaryDirectory() as work:
-        source = pathlib.Path(__file__).with_name("Fetch.java")
-        subprocess.run(["javac", "--release", "11", "-classpath", android, "-d", work, source], check=True)
-        subprocess.run([d8, "--min-api", "26", "--lib", android, "--output", f"{work}/fetch.jar", f"{work}/Fetch.class"], check=True)
-        adb("push", f"{work}/fetch.jar", "/data/local/tmp/fetch.jar")
+        sources = pathlib.Path(__file__).parent.glob("*.java")
+        subprocess.run(["javac", "--release", "11", "-nowarn", "-classpath", android, "-d", work, *sources], check=True)
+        classes = pathlib.Path(work).glob("*.class")
+        subprocess.run([d8, "--min-api", "26", "--lib", android, "--output", f"{work}/programs.jar", *classes], check=True)
+        adb("push", f"{work}/programs.jar", "/data/local/tmp/programs.jar")
 
 
-FETCH = "CLASSPATH=/data/local/tmp/fetch.jar app_process / Fetch"
+JAVA = "CLASSPATH=/data/local/tmp/programs.jar app_process /"
+FETCH = f"{JAVA} Fetch"
 
 
 def fetch(protocol, host, port=80):
     return shell(f"{FETCH} {protocol} {host} {port}").strip()
+
+
+class Laptop:
+    """It gets its network from Android itself, which believes that there is a cable. The other end of that is in
+    a network namespace of its own."""
+    TOOLS = "/data/local/tmp/busybox"
+
+    def __init__(self):
+        self.device = "avf_tap_fixed" if API >= 36 else "usb0"
+        root(f"ip link add {self.device} type veth peer name laptop")
+        # There is a namespace as long as someone is in it.
+        self.home = root(f"setsid {self.TOOLS} unshare -n sleep 3000 < /dev/null > /dev/null 2>&1 & echo $!").strip()
+        time.sleep(1)
+        print(root(f"ip link set laptop netns {self.home} && ip link set {self.device} up").strip())
+
+    def do(self, command, **options):
+        return root(f"{self.TOOLS} nsenter -t {self.home} -n sh -c {shlex.quote(command)}", **options)
+
+    def connects(self):
+        time.sleep(2)
+        print(shell("/system/xbin/su 1000 sh -c " + shlex.quote(f"{JAVA} Share {self.device}")).strip())
+        address = lambda: re.search(r"inet ((\d+\.\d+\.\d+)\.(\d+))/(\d+)", root(f"ip -4 address show dev {self.device}"))
+        if not until(address):
+            return False
+        self.gateway, net, last, length = address().groups()
+        own = 77 if last != "77" else 78
+        self.do(f"ip address add {net}.{own}/{length} dev laptop; ip link set lo up; ip link set laptop up; ip route add default via {self.gateway}")
+        # Then Android has also found a network for it.
+        return until(lambda: f"iif {self.device} " in root("ip rule"))
+
+    def fetch(self, protocol, host, port=80):
+        return self.do(f"{FETCH} {protocol} {host} {port}").strip()
+
+    def finds(self, name):
+        return self.do(f"{self.TOOLS} nslookup {name} {self.gateway}")
+
+    def state(self):
+        parts = ["ip address; ip route", "ip neighbour"]
+        return "\n".join([situation(), *map(self.do, parts), root("ip rule; ip address"), shell("dumpsys tethering | head -n 60")])
 
 
 def finds_names():
@@ -673,6 +714,54 @@ def without_screens():
     root(f"rm -r {files}")
 
 
+def hotspot(link):
+    """Somebody nearby uses the network of the phone, and the server may be nearby, too. Since Android 17 not
+    everyone may talk with those."""
+    install("-g")
+    allow(True)
+    open_link(link)
+    step("the link becomes a server", find("Test server", 60) is not None)
+    tap("Settings")
+    tap("Shared connection")
+    tap("Home")
+    laptop = Laptop()
+    if step("Android shares its network", laptop.connects(), laptop.state):
+        step("without the proxy the laptop does not reach the hidden host", GREETING not in laptop.fetch("tcp", ADDRESS))
+        for mode in ("TPROXY", *OTHERS[:2]):
+            attempt(with_laptop, mode, laptop)
+    attempt(with_server_nearby, link)
+
+
+def with_laptop(mode, laptop):
+    open_app()
+    choose("Mode", mode)
+    tap("Proxy")
+    if not step(f"{mode} works", until(is_proxied), situation):
+        return
+    step("the laptop is behind the proxy, too", until(lambda: GREETING in laptop.fetch("tcp", ADDRESS)), laptop.state)
+    step("so is its UDP", GREETING in laptop.fetch("udp", ADDRESS, 9), laptop.state)
+    name = f"{secrets.token_hex(4)}.{HIDDEN}"
+    step("it finds names", ADDRESS in laptop.finds(name), lambda: laptop.finds(name))
+    tap_again("Proxy")
+    step("it can be switched off", until(lambda: not is_proxied()))
+    step("the laptop notices that", GREETING not in laptop.fetch("tcp", ADDRESS))
+
+
+def with_server_nearby(link):
+    """To the phone 10.0.2.2 is this machine."""
+    open_link(link.replace(f"@{SERVER}:", "@10.0.2.2:").replace("Test%20server", "Server%20nearby"))
+    tap("Server nearby")
+    picture("nearby")
+    choose("Mode", "TPROXY")
+    tap("Proxy")
+    if step("a server nearby can be used", until(is_proxied), situation):
+        restart_android()
+        step("also when Android has started again", until(is_proxied, 90), situation)
+        open_app()
+    tap("Proxy")
+    step("it can be switched off", until(lambda: not is_proxied()))
+
+
 def with_direct_wifi():
     open_app()
     tap("Proxy")
@@ -1002,7 +1091,7 @@ def starts(link):
 
 PARTS = {
     "modes": everything, "other-modes": other_modes, "private-dns": private_dns, "other-private-dns": other_private_dns,
-    "profile": profile, "starts": starts,
+    "hotspot": hotspot, "profile": profile, "starts": starts,
 }
 
 
@@ -1012,7 +1101,7 @@ def main():
         shell(f"settings put global {animation} 0")
     certificate, fingerprint = new_certificate()
     server = serve(certificate)
-    prepare_fetch()
+    prepare_programs()
     record_traffic()
     # Android first uses the mobile network, as it is faster to be there.
     until(lambda: "wlan" in shell(f"ip route get {ADDRESS}"))

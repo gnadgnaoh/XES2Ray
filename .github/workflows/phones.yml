@@ -12,7 +12,7 @@ on:
         default: '["26", "30", "34", "37.2"]'
       parts:
         description: What to test on each of them
-        default: '["modes", "other-modes", "private-dns", "other-private-dns"]'
+        default: '["modes", "other-modes", "hotspot", "private-dns", "other-private-dns"]'
       options:
         description: More options for the emulator
 
