@@ -132,6 +132,9 @@ def scroll(direction):
 
 def tap(name, limit=20):
     node = find(name, limit)
+    if node is None:
+        # Notifications may be in front of it.
+        shell("cmd statusbar collapse")
     # The rest of the page may be past the edge of a small screen.
     for direction in ("down", "up", "up"):
         if node is None:
@@ -868,6 +871,8 @@ def profile(link):
     ones in the source, so this needs a package that R8 has not touched."""
     install("-g")
     allow(True)
+    # Whoever scrolls would open them instead.
+    shell("settings put global heads_up_notifications_enabled 0")
     # The package brings what its libraries think of themselves. Only what the app really uses counts here.
     print(profiles("SKIP_FILE", "-e EXTRA_SKIP_FILE_OPERATION WRITE_SKIP_FILE"))
 
@@ -910,6 +915,15 @@ def profile(link):
         for _ in names:
             back()
 
+    def glance(names, page, *entries):
+        """Opens things that are only in front of a page."""
+        for name in names:
+            turn_to(page, *entries)
+            tap(name)
+            # A phone that is busy may not have opened it yet.
+            time.sleep(2)
+            back()
+
     def settings():
         turn_to("Settings", "Mode", "QUIC in apps", "About")
         look("Apps")
@@ -917,9 +931,7 @@ def profile(link):
         look("About", "All licences")
         look("Log")
         # The names of the choices are on the screen, too.
-        for name in ("Mode", "Core", "Networks", "QUIC in apps"):
-            tap(name)
-            back()
+        glance(("Mode", "Core", "Networks", "QUIC in apps"), "Settings", "Mode", "QUIC in apps", "About")
 
     def servers():
         turn_to("Servers", "Test all")
@@ -928,9 +940,7 @@ def profile(link):
         look("Edit")
         tap("Options for Test server")
         tap("Duplicate")
-        for name in ("Options", "Add"):
-            tap(name)
-            back()
+        glance(("Options", "Add"), "Servers", "Test all")
 
     def home():
         tap("Home")
