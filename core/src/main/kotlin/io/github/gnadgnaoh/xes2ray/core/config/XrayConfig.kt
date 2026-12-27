@@ -31,11 +31,13 @@ class XrayConfig(
     private val ipv6: Boolean,
 ) {
     /**
-     * Config that sends everything to [server]. With other servers only the outbounds with [SERVER] and
-     * [HOP] in their tags differ, so that the daemon can change them while Xray goes on running.
+     * Config that sends everything to [server], or to one of the [standIns] while it does not work. With
+     * other servers only the outbounds with [SERVER] and [HOP] in their tags differ, so that the daemon can
+     * change them while Xray goes on running.
      */
-    fun of(server: Server): JsonObject {
+    fun of(server: Server, standIns: List<Server> = emptyList()): JsonObject {
         val names = namesForNetwork(servers + server)
+        val all = listOf(server) + standIns
         // Then the log also tells about each connection and each name.
         val everything = settings.logLevel == LogLevel.Debug
         return json(
@@ -54,8 +56,8 @@ class XrayConfig(
             ),
             "dns" to dns(names),
             "inbounds" to entrances() + metrics(),
-            "outbounds" to outbounds(route(server)) + fixedOutbounds(names),
-            "routing" to routing(server),
+            "outbounds" to all.flatMap { outbounds(route(it)) }.distinctBy { it.text("tag") } + fixedOutbounds(names),
+            "routing" to routing(all),
         )
     }
 
@@ -227,7 +229,8 @@ class XrayConfig(
         return full + settings.rules.filter { it.enabled && it.to == Route.Direct }.flatMap(::domains)
     }
 
-    private fun routing(server: Server): JsonObject {
+    /** The first one of the [servers] is the one to use. */
+    private fun routing(servers: List<Server>): JsonObject {
         val rules = buildList {
             add(rule(METRICS, "inboundTag" to listOf(METRICS_DOOR)))
             // Where the daemon knocks to see whether connections arrive here.
@@ -240,7 +243,7 @@ class XrayConfig(
             add(rule(PROXY, "port" to 853, "domain" to listOf("regexp:.")))
             add(rule(BLOCK, "port" to 853))
             // In the other modes the firewall refuses it, so that this does not depend on the server.
-            if (settings.mode in listOf(Mode.Bpf2socks, Mode.Vpn) && !allowsQuic(server)) add(rule(BLOCK_UDP, "network" to "udp", "port" to 443))
+            if (settings.mode in listOf(Mode.Bpf2socks, Mode.Vpn) && !servers.all(::allowsQuic)) add(rule(BLOCK_UDP, "network" to "udp", "port" to 443))
             if (settings.pushDirect) add(rule(DIRECT, "network" to "tcp", "port" to PUSH_PORTS))
             for (rule in settings.rules) if (rule.enabled) addAll(custom(rule))
             add(rule(PROXY, "network" to "tcp,udp"))
@@ -249,7 +252,7 @@ class XrayConfig(
             // Rules with addresses need them for connections known by name. The answer is in the DNS cache. With
             // IPIfNonMatch Xray would only look for them if no rule matched, but the last one always does.
             "domainStrategy" to if (settings.rules.any { it.enabled && it.ips.isNotEmpty() }) "IPOnDemand" else "AsIs",
-            "balancers" to listOf(json("tag" to PROXY, "selector" to listOf(SERVER))),
+            "balancers" to listOf(json("tag" to PROXY, "selector" to listOf(SERVER), "strategy" to FAILOVER.takeIf { servers.size > 1 })),
             "rules" to rules,
         )
     }
@@ -299,6 +302,9 @@ class XrayConfig(
         private const val DNS_LOOP = "dns-loop"
         private const val METRICS = "metrics"
         private const val METRICS_DOOR = "metrics-in"
+
+        /** Only our core knows this. If a server does not answer any more it goes on with the next one that does. */
+        private val FAILOVER = json("type" to "failover")
 
         /** Where Xray has no DNS server, but asks the system. The daemon knows better whom to ask. */
         private const val ANDROID = "localhost"

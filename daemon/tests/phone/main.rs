@@ -224,6 +224,9 @@ fn everything(test: &mut Test) {
     test.section("without QUIC and IPv6", without_quic_and_ipv6);
     test.section("another server", another_server);
     test.section("the server is dead", server_is_dead);
+    if !with_xray() {
+        test.section("servers stand in for each other", servers_stand_in);
+    }
     test.section("a config that no core knows", bad_config);
     if !with_xray() {
         test.section("the other core", other_core);
@@ -724,6 +727,55 @@ fn server_is_dead(daemon: &mut Daemon) -> Vec<Check> {
     ]);
     freeze_server(false);
     checks.extend([expect("back again", daemon.start(plan(A)).is_ok()), all_go(BROWSER, A)]);
+    checks
+}
+
+/// If a server does not answer, another one takes its place, and nobody has to ask for that.
+fn servers_stand_in(daemon: &mut Daemon) -> Vec<Check> {
+    let mut pair = plan("pair");
+    let settings = json!({ "url": format!("http://{HOST}/"), "back": 3 });
+    pair["config"]["routing"]["balancers"][0]["strategy"]["settings"] = settings;
+    let way = || BROWSER.asks(HOST, 80, Type::STREAM);
+    let used = |daemon: &mut Daemon| daemon.call("traffic", Value::Null).unwrap()["server"].take();
+    let result = daemon.start(pair.clone());
+    let mut checks = vec![expect(format!("it starts: {result:?}"), result.is_ok()), all_go(BROWSER, A)];
+    checks.push(expect("the app hears which one is in use", used(daemon) == A));
+
+    freeze_server(true);
+    let began = Instant::now();
+    let moves = eventually(|| way() == B);
+    checks.extend([
+        expect(format!("another one is in use after {:?}", began.elapsed()), moves),
+        expect("the app hears about it", used(daemon) == B),
+        all_go(BROWSER, B),
+        arrives("a name", BROWSER.looks_up(&fresh_name(), ADDRESS, if in_vpn() { vpn::DNS } else { "10.0.0.1" }), B),
+    ]);
+    move_to(daemon, "wlan0");
+    daemon.wait_for(|daemon| daemon.status()["interface"] == "wlan0");
+    checks.push(all_go(BROWSER, B));
+    freeze_server(false);
+    checks.push(expect("the first one is back", eventually(|| way() == A)));
+
+    // Where the phone has been before, it need not find out again who works there.
+    freeze_server(true);
+    move_to(daemon, "rmnet0");
+    daemon.wait_for(|daemon| daemon.status()["interface"] == "rmnet0");
+    checks.push(all_go(BROWSER, B));
+    freeze_server(false);
+    checks.push(expect("the first one is back here, too", eventually(|| way() == A)));
+
+    // A change of one server does not disturb those who use the other.
+    let mut download = Line::open(BROWSER, 80, Type::STREAM);
+    pair["config"]["outbounds"][1]["settings"]["email"] = "b@lab".into();
+    let before = processes(core());
+    let result = daemon.start(pair);
+    thread::sleep(Duration::from_secs(2));
+    checks.extend([
+        expect(format!("one of them changes: {result:?}"), result.is_ok() && processes(core()) == before),
+        arrives("an open connection goes on", download.ask(), A),
+        expect("back again", daemon.start(plan(A)).is_ok()),
+        all_go(BROWSER, A),
+    ]);
     checks
 }
 

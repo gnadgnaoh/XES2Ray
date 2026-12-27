@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Error, Result, bail, ensure};
 use quinn_proto::congestion::{BbrConfig, ControllerFactory, NewRenoConfig};
 use quinn_proto::{MtuDiscoveryConfig, TransportConfig, VarInt};
 use ring::digest::{self, SHA1_FOR_LEGACY_USE_ONLY};
@@ -48,6 +48,10 @@ pub struct Config {
     pub servers: Vec<Server>,
     /// Those that stand in for each other, the best one first. There are none if only the daemon decides.
     pub members: Vec<usize>,
+    /// Which of them it begins with.
+    pub used: usize,
+    /// Why some others have been left out.
+    pub complaints: Vec<Error>,
     pub watch: Watch,
     /// For connections that do not go through a server.
     pub direct: Options,
@@ -579,19 +583,7 @@ pub fn read(text: &[u8]) -> Result<Config> {
     };
     let api = all["api"]["listen"].as_str().map(file).transpose()?;
     let inbounds = list(&all["inbounds"]).map(inbound).collect::<Result<_>>()?;
-    let servers = servers(&all)?;
-    for server in &servers {
-        // It must be possible to get there.
-        let mut next = server;
-        for step in 0.. {
-            let Via::Tag(tag) = &next.via else { break };
-            ensure!(step < servers.len(), "{}: sockopt.dialerProxy leads in a circle", server.tag);
-            let found = servers.iter().find(|server| server.tag == *tag);
-            next =
-                found.with_context(|| format!("{}: there is no server {tag} for sockopt.dialerProxy", server.tag))?;
-        }
-    }
-
+    let (servers, complaints) = team(&all)?;
     let mut ways = vec![(all["metrics"]["tag"].as_str().unwrap_or("metrics").to_owned(), Way::Metrics)];
     let (mut direct, mut answers, mut detour) = (Options::default(), Vec::new(), "");
     for outbound in list(&all["outbounds"]) {
@@ -642,7 +634,7 @@ pub fn read(text: &[u8]) -> Result<Config> {
 
     let routing = &all["routing"];
     only(routing, "routing", &["domainStrategy", "balancers", "rules"])?;
-    let (members, watch) = group(&routing["balancers"][0], &servers)?;
+    let (members, used, watch) = group(&routing["balancers"][0], &servers)?;
     // Rules may name servers. All others mean the one that is in use.
     let mut chosen = Vec::new();
     for value in self::list(&routing["rules"]) {
@@ -660,6 +652,8 @@ pub fn read(text: &[u8]) -> Result<Config> {
         inbounds,
         servers,
         members,
+        used,
+        complaints,
         watch,
         direct,
         rules: Rules { list, chosen },
@@ -667,14 +661,54 @@ pub fn read(text: &[u8]) -> Result<Config> {
     })
 }
 
-/// Which servers may be in use, if we decide that, and how to find out whether they work.
-fn group(balancer: &Value, servers: &[Server]) -> Result<(Vec<usize>, Watch)> {
+/// All servers in the config `all`. If some of them stand in for the first one, it works without those that are
+/// wrong, and there are complaints about them.
+fn team(all: &Value) -> Result<(Vec<Server>, Vec<Error>)> {
+    let is_group = all["routing"]["balancers"][0]["strategy"]["type"] == "failover";
+    let (mut servers, mut complaints) = (Vec::new(), Vec::new());
+    for one in read_servers(all) {
+        match one {
+            Err(error) if is_group && !servers.is_empty() => complaints.push(error),
+            one => servers.push(one?),
+        }
+    }
+    let ways: Vec<_> = servers.iter().map(|server| check_way(server, &servers)).collect();
+    let mut kept = Vec::new();
+    for (server, way) in servers.into_iter().zip(ways) {
+        match way {
+            Ok(()) => kept.push(server),
+            Err(error) if is_group && !kept.is_empty() => complaints.push(error),
+            Err(error) => {
+                // The complaints may tell the reason.
+                let all: Vec<_> = [error].iter().chain(&complaints).map(|error| format!("{error:#}")).collect();
+                bail!("{}", all.join("; "));
+            }
+        }
+    }
+    Ok((kept, complaints))
+}
+
+/// It must be possible to get to a server that is behind others.
+fn check_way(server: &Server, all: &[Server]) -> Result<()> {
+    let mut next = server;
+    for step in 0.. {
+        let Via::Tag(tag) = &next.via else { break };
+        ensure!(step < all.len(), "{}: sockopt.dialerProxy leads in a circle", server.tag);
+        let found = all.iter().find(|server| server.tag == *tag);
+        next = found.with_context(|| format!("{}: there is no server {tag} for sockopt.dialerProxy", server.tag))?;
+    }
+    Ok(())
+}
+
+/// Which servers may be in use, if we decide that, with which of them it begins, and how to find out whether they
+/// work.
+fn group(balancer: &Value, servers: &[Server]) -> Result<(Vec<usize>, usize, Watch)> {
     only(balancer, "routing.balancers", &["tag", "selector", "strategy"])?;
     let strategy = &balancer["strategy"];
     only(strategy, "routing.balancers.strategy", &["type", "settings"])?;
     let settings = &strategy["settings"];
-    only(settings, "routing.balancers.strategy.settings", &["url", "back"])?;
-    let members = match text(&strategy["type"], "random") {
+    only(settings, "routing.balancers.strategy.settings", &["url", "back", "used"])?;
+    let members: Vec<_> = match text(&strategy["type"], "random") {
         "failover" => {
             let starts: Vec<_> = texts(&balancer["selector"]).collect();
             let is_one = |server: &Server| starts.iter().any(|start| server.tag.starts_with(start));
@@ -684,8 +718,9 @@ fn group(balancer: &Value, servers: &[Server]) -> Result<(Vec<usize>, Watch)> {
         "random" => Vec::new(),
         other => bail!("the strategy {other} is not supported"),
     };
+    let used = members.iter().position(|at| settings["used"] == *servers[*at].tag).unwrap_or(0);
     let back = settings["back"].as_u64().map(|seconds| seconds.saturating_mul(1000));
-    Ok((members, Watch::new(text(&settings["url"], group::USUAL), back)?))
+    Ok((members, used, Watch::new(text(&settings["url"], group::USUAL), back)?))
 }
 
 fn text_of<'a>(value: &'a Value, or: &'a str) -> &'a str {
@@ -805,8 +840,12 @@ pub fn options(value: &Value, place: &str) -> Result<Options> {
 
 /// The outbounds in `config` that lead to a server.
 pub fn servers(config: &Value) -> Result<Vec<Server>> {
+    read_servers(config).collect()
+}
+
+fn read_servers(config: &Value) -> impl Iterator<Item = Result<Server>> {
     let servers = list(&config["outbounds"]).filter(|outbound| outbound["protocol"] == "vless");
-    servers.map(|outbound| server(outbound).with_context(|| text(&outbound["tag"], "the server").to_owned())).collect()
+    servers.map(|outbound| server(outbound).with_context(|| text(&outbound["tag"], "the server").to_owned()))
 }
 
 fn server(outbound: &Value) -> Result<Server> {
@@ -1717,9 +1756,37 @@ mod tests {
         };
         assert!(read(json!(null)).unwrap().members.is_empty());
         let config = read(json!({ "type": "failover", "settings": { "back": 7 } })).unwrap();
-        assert_eq!((config.members, config.watch.back.0), (vec![0, 1, 3], 7_000));
+        assert_eq!((config.members, config.used, config.watch.back.0), (vec![0, 1, 3], 0, 7_000));
+        let begins = |used: &str| read(json!({ "type": "failover", "settings": { "used": used } })).unwrap().used;
+        assert_eq!([begins("px-d"), begins("hop-c")], [2, 0]);
         assert_eq!(config.watch.place, Target::named("www.gstatic.com", 80));
         assert!(read(json!({ "type": "leastPing" })).is_err());
+    }
+
+    #[test]
+    fn a_mistake_in_one_that_stands_in_does_no_harm() {
+        let named = |tag: &str, via: &str| {
+            let mut one = with(json!({ "sockopt": { "dialerProxy": via } }));
+            one["tag"] = tag.into();
+            one
+        };
+        let mut wrong = named("px-b", "");
+        wrong["settings"]["flow"] = "nonsense".into();
+        let mut hop = named("hop-e", "");
+        hop["settings"]["port"] = 0.into();
+        let read = |first: Value, strategy: &str| {
+            let others = [wrong.clone(), named("px-c", "hop-e"), hop.clone(), named("px-d", "")];
+            let outbounds: Vec<_> = [first].into_iter().chain(others).collect();
+            let balancer = json!({ "tag": "proxy", "selector": ["px-"], "strategy": { "type": strategy } });
+            read(json!({ "outbounds": outbounds, "routing": { "balancers": [balancer] } }).to_string().as_bytes())
+        };
+        let config = read(named("px-a", ""), "failover").unwrap();
+        assert_eq!(config.servers.iter().map(|server| &*server.tag).collect::<Vec<_>>(), ["px-a", "px-d"]);
+        assert_eq!((config.members, config.complaints.len()), (vec![0, 1], 3));
+        // Nobody can do without the first one.
+        assert!(read(wrong.clone(), "failover").is_err() && read(named("px-a", ""), "random").is_err());
+        let error = read(named("px-a", "hop-e"), "failover").map(drop).unwrap_err();
+        assert!(format!("{error:#}").contains("there is no server hop-e"));
     }
 
     #[test]

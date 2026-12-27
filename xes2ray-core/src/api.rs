@@ -117,9 +117,13 @@ impl Core {
                 };
                 let members = tags.iter().map(find).collect::<Result<Vec<_>>>()?;
                 let at = tags.iter().position(|tag| *tag == used).unwrap_or(0);
-                note!(Info, "new connections go to {}", tags.get(at).context("no server is named")?);
+                let next = members.get(at).context("no server is named")?;
+                note!(Info, "new connections go to {}", next.tag);
+                let is_same = self.chosen.as_ref().is_some_and(|chosen| Rc::ptr_eq(chosen, next));
                 self.stand_in(members, at);
-                self.leave_old_ways();
+                if !is_same {
+                    self.leave_old_ways();
+                }
             }
             // Servers that nobody needs any more.
             "rmo" => {

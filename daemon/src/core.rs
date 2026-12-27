@@ -13,7 +13,7 @@ use std::process::Command;
 use std::rc::Rc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use log::{debug, info};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -139,15 +139,26 @@ pub struct Core {
     config: Value,
     /// The DNS servers that it asks in place of Android.
     resolvers: Vec<SocketAddr>,
-    /// Tags of the outbounds of the current server.
-    server: Vec<String>,
+    /// What it has of servers: the one in use, or several that stand in for each other.
+    servers: Vec<Outbound>,
     changes: u32,
+}
+
+/// Something that leads to a server.
+#[derive(Clone, Debug, PartialEq)]
+struct Outbound {
+    /// Its name in the plan.
+    name: String,
+    /// What the core calls it.
+    tag: String,
+    /// All of it, with the names of the plan.
+    content: Value,
 }
 
 impl Core {
     /// Starts a core and waits until it takes connections. If there is another one at the same port, all
     /// new ones go to this one from then on. It asks `resolvers` where the config wants it to ask
-    /// Android, unless there are none.
+    /// Android, unless there are none. If there are several servers it begins with the one called `used`.
     pub fn start(
         cores: &Cores,
         make: Make,
@@ -155,6 +166,7 @@ impl Core {
         directory: PathBuf,
         inlet: Inlet,
         resolvers: Vec<SocketAddr>,
+        used: Option<&str>,
     ) -> Result<Self> {
         let user = match inlet {
             // Without ambient capabilities only root can use transparent sockets.
@@ -175,6 +187,8 @@ impl Core {
             replace_device(&mut complete);
         }
         prepare_outbounds(&mut complete, user.is_some(), congestion_control());
+        let servers = servers(&complete);
+        begin_with(&mut complete, used);
         // Xray cannot use addresses that only hold for one interface.
         let usable: Vec<_> =
             resolvers.iter().copied().filter(|resolver| is_ours || scope(resolver).is_none()).collect();
@@ -222,9 +236,10 @@ impl Core {
         let mut process = Process::start(&program, command, &serde_json::to_vec(&complete)?, rights)?;
         process.wait_until(ready)?;
 
-        let server = tags(&complete);
+        let tags = tags(&servers);
         info!(
-            "{make} takes connections at port {port}, with IPv6: {ipv6}. It asks {resolvers:?} for names, and uses {server:?}"
+            "{make} takes connections at port {port}, with IPv6: {ipv6}. It asks {resolvers:?} for names, and uses {tags:?}, \
+             first of all {used:?}"
         );
         Ok(Self {
             make,
@@ -238,7 +253,7 @@ impl Core {
             ipv6,
             config: config.clone(),
             resolvers,
-            server,
+            servers,
             changes: 0,
         })
     }
@@ -257,24 +272,57 @@ impl Core {
         self.config == *config
     }
 
-    /// Moves new connections to the server in `config`. Open ones stay with the old one until
-    /// [`Self::forget`] gets what this returns.
+    /// Moves new connections to the server in `config`, or to those that stand in for each other. Open ones
+    /// stay with the old ones until [`Self::forget`] gets what this returns.
     pub fn change_server(&mut self, config: &Value) -> Result<Vec<String>> {
         self.changes += 1;
         let mut complete = config.clone();
         prepare_outbounds(&mut complete, self.user.is_some(), congestion_control());
         // The same server can come back with other settings, so its tags have to be new ones.
-        rename(&mut complete, &format!("~{}", self.changes));
-        let new = tags(&complete);
-        let first = new.iter().find(|tag| tag.starts_with(SERVER_TAGS[0])).context("the config has no server")?.clone();
-        let outbounds: Vec<_> =
-            outbounds(&complete).filter(|outbound| new.iter().any(|name| tag(outbound) == name)).collect();
+        let mut servers = servers(&complete);
+        let new = take_over(&self.servers, &mut servers, &format!("~{}", self.changes));
+        let choice = choice(&servers);
+        ensure!(!choice.is_empty(), "the config has no server");
+        // The user has picked another one, or the one in use may go on.
+        let used = if best(&self.config) == best(config) { self.used() } else { None };
 
-        info!("{} gets another server: {new:?} instead of {:?}", self.make, self.server);
-        self.api("ado", &[], &serde_json::to_vec(&json!({ "outbounds": outbounds }))?)?;
-        self.api("bo", &["-b", BALANCER, &first], &[])?;
+        info!("{} gets other servers: {:?} instead of {:?}", self.make, tags(&servers), tags(&self.servers));
+        if !new.is_empty() {
+            self.api("ado", &[], &serde_json::to_vec(&json!({ "outbounds": new }))?)?;
+        }
+        self.choose(&choice, used.as_deref())?;
         self.config = config.clone();
-        Ok(std::mem::replace(&mut self.server, new))
+        let old = std::mem::replace(&mut self.servers, servers);
+        Ok(tags(&old).into_iter().filter(|tag| self.servers.iter().all(|server| server.tag != *tag)).collect())
+    }
+
+    /// Has new connections go to the first one in `choice` or to the one called `used`, for which the
+    /// others may stand in.
+    fn choose(&self, choice: &[&Outbound], used: Option<&str>) -> Result<()> {
+        let mut arguments = vec!["-b", BALANCER];
+        if let Some(server) = choice.iter().find(|server| Some(&*server.name) == used) {
+            arguments.extend(["-u", &server.tag]);
+        }
+        arguments.extend(choice.iter().map(|server| &*server.tag));
+        self.api("bo", &arguments, &[])
+    }
+
+    /// Goes on with the server called `name`, which has worked best where the phone is now.
+    pub fn go_on_with(&self, name: &str) -> Result<()> {
+        let choice = choice(&self.servers);
+        if choice.iter().all(|server| server.name != name) || self.used().as_deref() == Some(name) {
+            return Ok(());
+        }
+        info!("{} goes on with {name}, which was in use here before", self.make);
+        self.choose(&choice, Some(name))
+    }
+
+    /// The name of the server in use, if there are several.
+    pub fn used(&self) -> Option<String> {
+        if choice(&self.servers).len() < 2 {
+            return None;
+        }
+        self.numbers().inspect_err(|e| debug!("nobody knows which server is in use: {e:#}")).ok()?.1
     }
 
     /// Closes everything that still goes through an old server.
@@ -305,7 +353,8 @@ impl Core {
         sys::run(&mut command, input, Duration::from_secs(10)).map(drop)
     }
 
-    pub fn traffic(&self) -> Result<Traffic> {
+    /// What went through it, and the name of the server in use if it tells that.
+    pub fn numbers(&self) -> Result<(Traffic, Option<String>)> {
         let mut socket = UnixStream::connect(self.directory.join(METRICS))?;
         socket.set_read_timeout(Some(Duration::from_secs(2)))?;
         socket.write_all(b"GET /debug/vars HTTP/1.0\r\n\r\n")?;
@@ -319,7 +368,8 @@ impl Core {
         }
         // The connection may stay open for a while, so the end of the answer is where the JSON ends.
         let numbers = Value::deserialize(&mut serde_json::Deserializer::from_reader(answer))?;
-        Ok(Traffic::of(&numbers["stats"]["outbound"]))
+        let used = self.servers.iter().find(|server| numbers["used"] == *server.tag);
+        Ok((Traffic::of(&numbers["stats"]["outbound"]), used.map(|server| server.name.clone())))
     }
 }
 
@@ -580,9 +630,32 @@ fn is_server(outbound: &Value) -> bool {
     SERVER_TAGS.iter().any(|start| tag(outbound).starts_with(start))
 }
 
-/// Tags of the outbounds that belong to the server.
-fn tags(config: &Value) -> Vec<String> {
-    outbounds(config).filter(|outbound| is_server(outbound)).map(|outbound| tag(outbound).to_owned()).collect()
+/// The outbounds that belong to servers.
+fn servers(config: &Value) -> Vec<Outbound> {
+    let known = |outbound: &Value| {
+        let name = tag(outbound).to_owned();
+        Outbound { tag: name.clone(), name, content: outbound.clone() }
+    };
+    outbounds(config).filter(|outbound| is_server(outbound)).map(known).collect()
+}
+
+fn tags(servers: &[Outbound]) -> Vec<String> {
+    servers.iter().map(|server| server.tag.clone()).collect()
+}
+
+/// What the app calls a server that has this `name` in the config.
+pub fn id(name: &str) -> &str {
+    name.strip_prefix(SERVER_TAGS[0]).unwrap_or(name)
+}
+
+/// The name of the server that the user wants. Others only stand in for it.
+pub fn best(config: &Value) -> Option<&str> {
+    outbounds(config).map(tag).find(|tag| tag.starts_with(SERVER_TAGS[0]))
+}
+
+/// Those that connections can go to, the best one first. The others are only on the way to them.
+fn choice(servers: &[Outbound]) -> Vec<&Outbound> {
+    servers.iter().filter(|server| server.name.starts_with(SERVER_TAGS[0])).collect()
 }
 
 fn without_server(config: &Value) -> Value {
@@ -593,18 +666,49 @@ fn without_server(config: &Value) -> Value {
     rest
 }
 
-/// Adds `end` to the tags of the server's outbounds, also where they refer to each other.
-fn rename(config: &mut Value, end: &str) {
-    let names = tags(config);
-    let new = |name: &mut Value| {
-        if let Some(text) = name.as_str().filter(|text| names.iter().any(|known| known == text)) {
-            *name = format!("{text}{end}").into();
-        }
+/// Where an outbound says through which other one it goes.
+fn links() -> [String; 2] {
+    ["/streamSettings", DOWNLOAD].map(|stream| format!("{stream}/sockopt/dialerProxy"))
+}
+
+/// Lets `servers` keep the tags of those among `old` that are just the same, and gives the others new ones
+/// with this `end`. Returns those as the core has to know them.
+fn take_over(old: &[Outbound], servers: &mut [Outbound], end: &str) -> Vec<Value> {
+    let links = links();
+    for server in servers.iter_mut() {
+        let same = old.iter().find(|one| (&one.name, &one.content) == (&server.name, &server.content));
+        server.tag = same.map_or_else(|| format!("{}{end}", server.name), |one| one.tag.clone());
+    }
+    // Who goes through a new one has to be new as well.
+    let is_behind = |server: &Outbound, all: &[Outbound]| {
+        let is_new = |name: &Value| all.iter().any(|other| *name == *other.name && other.tag.ends_with(end));
+        links.iter().filter_map(|link| server.content.pointer(link)).any(is_new)
     };
-    for outbound in config["outbounds"].as_array_mut().into_iter().flatten() {
-        for path in ["/tag", "/streamSettings/sockopt/dialerProxy", &format!("{DOWNLOAD}/sockopt/dialerProxy")] {
-            outbound.pointer_mut(path).map(new);
+    while let Some(at) = servers.iter().position(|server| !server.tag.ends_with(end) && is_behind(server, servers)) {
+        servers[at].tag = format!("{}{end}", servers[at].name);
+    }
+    let complete = |server: &Outbound| {
+        let mut outbound = server.content.clone();
+        outbound["tag"] = server.tag.clone().into();
+        for link in &links {
+            if let Some(name) = outbound.pointer_mut(link)
+                && let Some(other) = servers.iter().find(|other| *name == *other.name)
+            {
+                *name = other.tag.clone().into();
+            }
         }
+        outbound
+    };
+    servers.iter().filter(|server| server.tag.ends_with(end)).map(complete).collect()
+}
+
+/// Has a core that chooses among several servers begin with the one called `used`.
+fn begin_with(config: &mut Value, used: Option<&str>) {
+    let used = used.filter(|used| outbounds(config).any(|outbound| tag(outbound) == *used));
+    if let Some(used) = used
+        && let Some(strategy) = config.pointer_mut("/routing/balancers/0/strategy")
+    {
+        strategy["settings"]["used"] = used.into();
     }
 }
 
@@ -710,13 +814,56 @@ mod tests {
 
     #[test]
     fn renamed_outbounds_still_find_each_other() {
-        let mut config = config("a");
-        rename(&mut config, "~2");
-        assert_eq!(tags(&config), ["px-a~2", "hop-x~2"]);
-        let stream = &config["outbounds"][0]["streamSettings"];
-        assert_eq!(stream["sockopt"]["dialerProxy"], "hop-x~2");
-        assert_eq!(stream["xhttpSettings"]["downloadSettings"]["sockopt"]["dialerProxy"], "hop-x~2");
-        assert_eq!(config["outbounds"][2]["tag"], "direct");
+        let (old, mut new) = (servers(&config("a")), servers(&config("b")));
+        // The one on the way is the same.
+        let added = take_over(&old, &mut new, "~2");
+        assert_eq!((tags(&new), added.len()), (vec!["px-b~2".to_owned(), "hop-x".to_owned()], 1));
+        let stream = &added[0]["streamSettings"];
+        assert_eq!((&added[0]["tag"], &stream["sockopt"]["dialerProxy"]), (&json!("px-b~2"), &json!("hop-x")));
+
+        // Now it is another one, so what goes through it is no longer the same either.
+        let mut last = new.clone();
+        last[1].content["settings"] = json!({ "port": 5 });
+        let added = take_over(&new, &mut last, "~3");
+        assert_eq!((tags(&last), added.len()), (vec!["px-b~3".to_owned(), "hop-x~3".to_owned()], 2));
+        let stream = &added[0]["streamSettings"];
+        assert_eq!(stream["sockopt"]["dialerProxy"], "hop-x~3");
+        assert_eq!(stream["xhttpSettings"]["downloadSettings"]["sockopt"]["dialerProxy"], "hop-x~3");
+        assert_eq!(last[0].content["tag"], "px-b");
+    }
+
+    #[test]
+    fn only_other_servers_are_replaced() {
+        let server = |id: &str, port: u16| {
+            let content = json!({ "tag": id, "settings": { "port": port } });
+            Outbound { name: id.into(), tag: id.into(), content }
+        };
+        let mut old = vec![server("px-a", 1), server("px-b", 2)];
+        // Another order, a change, and a new one.
+        let mut new = vec![server("px-b", 2), server("px-a", 3), server("px-c", 4)];
+        let added = take_over(&old, &mut new, "~1");
+        assert_eq!(tags(&new), ["px-b", "px-a~1", "px-c~1"]);
+        assert_eq!(added.iter().map(tag).collect::<Vec<_>>(), ["px-a~1", "px-c~1"]);
+        old = new.clone();
+        assert!(take_over(&old, &mut new, "~2").is_empty() && new == old);
+        assert_eq!(choice(&new)[0].name, "px-b");
+    }
+
+    #[test]
+    fn it_begins_with_the_server_that_has_worked_here() {
+        let mut config = json!({
+            "outbounds": [{ "tag": "px-a" }, { "tag": "px-b" }],
+            "routing": { "balancers": [{ "strategy": { "type": "failover" } }] },
+        });
+        begin_with(&mut config, Some("px-c"));
+        begin_with(&mut config, None);
+        assert_eq!(config["routing"]["balancers"][0]["strategy"], json!({ "type": "failover" }));
+        begin_with(&mut config, Some("px-b"));
+        assert_eq!(config["routing"]["balancers"][0]["strategy"]["settings"]["used"], "px-b");
+        // Where there is only one, nobody has to choose.
+        let mut config = json!({ "outbounds": [{ "tag": "px-a" }], "routing": { "balancers": [{ "tag": "proxy" }] } });
+        begin_with(&mut config, Some("px-a"));
+        assert_eq!(config["routing"]["balancers"], json!([{ "tag": "proxy" }]));
     }
 
     #[test]

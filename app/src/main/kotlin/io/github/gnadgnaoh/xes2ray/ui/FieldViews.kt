@@ -97,13 +97,16 @@ private fun FieldView(draft: Draft<*>, field: Field, here: Here, path: String, s
 }
 
 @Composable
-private fun Toggle(field: Field, checked: Boolean, onChange: (Boolean) -> Unit) = Row(
+private fun Toggle(field: Field, checked: Boolean, onChange: (Boolean) -> Unit) = Toggle(field.name.here, field.help?.here, checked, onChange)
+
+@Composable
+fun Toggle(name: String, help: String?, checked: Boolean, onChange: (Boolean) -> Unit) = Row(
     Modifier.fillMaxWidth().toggleable(checked, role = Role.Switch, onValueChange = onChange).padding(vertical = 4.dp),
     Arrangement.spacedBy(16.dp), Alignment.CenterVertically,
 ) {
     Column(Modifier.weight(1f)) {
-        Text(field.name.here, style = MaterialTheme.typography.bodyLarge)
-        field.help?.let { Text(it.here, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall) }
+        Text(name, style = MaterialTheme.typography.bodyLarge)
+        help?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall) }
     }
     Switch(checked, null)
 }

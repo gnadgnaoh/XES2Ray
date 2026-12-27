@@ -169,7 +169,7 @@ impl Client {
                 engine.use_network(serde_json::from_value(params)?);
                 Ok(Value::Null)
             }
-            "traffic" => Ok(json!(engine.traffic()?)),
+            "traffic" => Ok(json!(engine.numbers()?)),
             // Answers with everything so far. What comes later is sent as events.
             "log" => {
                 self.follows_log = params["follow"] == true;

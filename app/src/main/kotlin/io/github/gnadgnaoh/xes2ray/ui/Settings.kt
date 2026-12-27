@@ -73,6 +73,16 @@ fun SettingsPage(model: Model, library: Library, go: (Place) -> Unit) {
                     if (it.needsRoot || !isOn) model.proxy.use(it) else withVpn { model.proxy.use(it) }
                 }
                 ChoiceEntry(t("Core", "Lõi"), R.drawable.ic_core, cores(), settings.core) { model.set { copy(core = it) } }
+                if (settings.core == Core.Xes2ray && (library.servers.size > 1 || settings.standIns)) {
+                    SwitchEntry(
+                        t("Stand-in servers", "Tự chuyển máy chủ"),
+                        t(
+                            "While the chosen server does not work, the next one in the list that does takes its place. It may use data that you pay for.",
+                            "Khi máy chủ đang chọn bị lỗi, app dùng tạm máy kế tiếp trong danh sách còn chạy được. Máy đó có thể bị tính cước data.",
+                        ),
+                        R.drawable.ic_servers, settings.standIns,
+                    ) { model.set { copy(standIns = it) } }
+                }
                 ChoiceEntry(t("Networks", "Mạng áp dụng"), R.drawable.ic_wifi, networks(), settings.networks) { model.set { copy(networks = it) } }
                 // Without root only apps that may know where the phone is hear the name of the Wi-Fi.
                 if (settings.mode.needsRoot && settings.networks != Networks.Mobile) {

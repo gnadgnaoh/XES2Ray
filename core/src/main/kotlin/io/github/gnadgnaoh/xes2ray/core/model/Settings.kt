@@ -123,6 +123,8 @@ data class Dns(
 data class Settings(
     val mode: Mode = Mode.Tproxy,
     val core: Core = Core.Xes2ray,
+    /** Whether other servers take the place of the chosen one while it does not work. Only our core can do that. */
+    val standIns: Boolean = false,
     val networks: Networks = Networks.All,
     /** Names of Wi-Fi networks that do without the proxy. */
     val directWifi: Set<String> = emptySet(),

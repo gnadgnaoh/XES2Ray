@@ -131,6 +131,38 @@ class ScreensTest {
     }
 
     @Test
+    fun `home tells which server stands in`() {
+        daemon.example = Status(Status.State.On, device = "wlan0", kind = Status.Kind.Mobile, core = Core.Xes2ray)
+        show { it.withServers().run { copy(settings = settings.copy(standIns = true)) } }
+        val (first, second) = model.store.library.value!!.servers.map { it.id }
+        daemon.traffic = Traffic(1, 5, server = first)
+        compose.runOnUiThread { model.proxy.enter(); model.proxy.switch(true) }
+        until { model.proxy.state.value.run { isOn && wanted == null } }
+        compose.mainClock.advanceTimeBy(1500)
+        compose.onNodeWithText("Đang dùng tạm", substring = true).assertDoesNotExist()
+        daemon.traffic = Traffic(2, 6, server = second)
+        compose.mainClock.advanceTimeBy(1500)
+        until { compose.onAllNodesWithText("Đang dùng tạm Hà Nội").fetchSemanticsNodes().isNotEmpty() }
+        picture("home-stand-in")
+        open("Đang dùng tạm Hà Nội")
+        until { model.store.library.value!!.selected == second }
+    }
+
+    @Test
+    fun `the user decides who stands in`() {
+        show { it.withServers() }
+        open("Cài đặt", "Tự chuyển máy chủ")
+        until { model.store.library.value!!.standIns.size == 1 }
+        open("Máy chủ")
+        compose.onNodeWithContentDescription("Tùy chọn của Hà Nội").performClick()
+        open("Sửa", "Được thay tạm cho máy khác")
+        picture("editor-stand-in")
+        open("Lưu")
+        until { model.store.library.value!!.standIns.isEmpty() }
+        until { compose.onAllNodesWithText("không thay máy khác", substring = true).fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    @Test
     fun `home tells that private dns does not answer`() {
         daemon.example = Status(Status.State.On, device = "wlan0", kind = Status.Kind.Wifi, silentProvider = "dns.example.com")
         show { it.withServers() }

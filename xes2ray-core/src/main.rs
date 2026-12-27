@@ -86,6 +86,9 @@ fn run(arguments: &[String]) -> Result<()> {
     drop(text);
     log::prepare();
     log::set(config.level, config.access);
+    for complaint in &config.complaints {
+        note!(Warning, "{complaint:#}, so it cannot stand in for others");
+    }
     rescue::watch();
     sys::allow_many_files();
     core::Core::new(config)?.run()

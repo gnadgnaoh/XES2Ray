@@ -36,6 +36,7 @@ import io.github.gnadgnaoh.xes2ray.core.PrettyJson
 import io.github.gnadgnaoh.xes2ray.core.Text
 import io.github.gnadgnaoh.xes2ray.core.json
 import io.github.gnadgnaoh.xes2ray.core.link.tidy
+import io.github.gnadgnaoh.xes2ray.core.model.Core
 import io.github.gnadgnaoh.xes2ray.core.model.Library
 import io.github.gnadgnaoh.xes2ray.core.model.Server
 import io.github.gnadgnaoh.xes2ray.core.model.newId
@@ -177,6 +178,13 @@ private fun About(draft: Draft<Server>, library: Library) = Column(verticalArran
             t("First connects to that server, and from there to this one.", "Kết nối tới máy chủ đó trước, rồi từ đó mới tới máy chủ này."),
             listOf(none) + others.map { it.name },
         ) { draft.now = server.copy(via = others.getOrNull(it - 1)?.id) }
+    }
+    if (library.settings.standIns && library.settings.core == Core.Xes2ray) {
+        Toggle(
+            t("May stand in for others", "Được thay tạm cho máy khác"),
+            t("The app may go on with this server when the chosen one does not work.", "App được chuyển sang máy này khi máy đang chọn bị lỗi."),
+            server.standsIn,
+        ) { draft.now = server.copy(standsIn = it) }
     }
 }
 

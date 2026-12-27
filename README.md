@@ -39,6 +39,7 @@ Xray-core nguyên bản, không fork và không vá, tạm thời vẫn có tron
 - **Chọn app, chọn mạng:** loại trừ từng app hoặc chỉ cho vài app đi qua proxy; chạy trên mọi mạng, chỉ Wi-Fi hoặc chỉ mạng di động. Các chế độ root còn bỏ qua được từng mạng Wi-Fi theo tên, và cho máy khác dùng chung proxy qua điểm phát sóng và USB.
 - **Tùy chỉnh mọi trường của server VLESS** mà lõi hiểu, có giải thích và kiểm lỗi. Bộ test đối chiếu từng trường với cả XES2Ray Core lẫn Xray.
 - **Thử máy chủ có lý do rõ ràng:** đo độ trễ từng máy, chọn máy nhanh nhất, và nói bằng tiếng Việt vì sao một máy không dùng được.
+- **Tự chuyển máy chủ** (tùy chọn, mặc định tắt): máy chủ đang dùng không trả lời thì lõi dùng tạm máy kế tiếp còn chạy được, rồi tự quay về khi máy đầu chạy lại. Lõi chỉ hỏi thăm khi có kết nối bị treo, nên không tốn pin và data cho việc thăm dò định kỳ. App nhớ máy nào chạy được ở mạng nào.
 - **Sao lưu và khôi phục** máy chủ cùng cài đặt bằng một tệp.
 - Android 8.0 trở lên, đủ 4 kiến trúc: `arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`.
 

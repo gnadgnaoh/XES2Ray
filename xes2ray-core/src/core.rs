@@ -330,7 +330,7 @@ impl Core {
             mistakes: Vec::new(),
         };
         if !members.is_empty() {
-            core.stand_in(members, 0);
+            core.stand_in(members, config.used);
         }
         Ok(core)
     }
@@ -385,6 +385,8 @@ impl Core {
             while let Some(token) = self.dirty.pop() {
                 self.flush(token);
             }
+            #[cfg(feature = "mistakes")]
+            self.audit();
         }
     }
 

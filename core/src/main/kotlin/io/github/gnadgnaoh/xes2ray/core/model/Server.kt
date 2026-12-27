@@ -20,6 +20,8 @@ data class Server(
     val subscription: String? = null,
     /** Id of the server this one is reached through. */
     val via: String? = null,
+    /** Whether it may take the place of another one that does not work. */
+    val standsIn: Boolean = true,
     /** Link parameters that mean nothing to Xray, kept so that exporting gives them back. */
     val extras: Map<String, String> = emptyMap(),
 )

@@ -100,7 +100,15 @@ pub struct Network {
     pub silent: Option<String>,
 }
 
+/// What tells one network from another when the phone comes back to it.
+pub type Place = (Option<Kind>, Option<String>);
+
 impl Network {
+    /// Where the phone is. SIM cards mostly get interfaces of their own.
+    pub fn place(&self) -> Place {
+        (self.kind, self.wifi.as_ref().or(self.interface.as_ref()).cloned())
+    }
+
     /// The network that user `uid` has. `rules` are the ones the kernel routes by.
     pub fn look(netlink: &mut Netlink, uid: u32, rules: &[Rule]) -> io::Result<Self> {
         let addresses = route::addresses(netlink)?;

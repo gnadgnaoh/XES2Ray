@@ -38,6 +38,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -110,8 +112,10 @@ fun Home(model: Model, library: Library, go: (Place) -> Unit, showServers: () ->
                 Headline(state, on, library.settings.mode)
             }
             Problems(model, library, state, go) { withVpn { model.proxy.use(Mode.Vpn, on = true) } }
-            ServerCard(model, library, showServers)
-            TrafficCard(model, state)
+            val rates = remember(state.isOn) { if (state.isOn) rates(model.proxy.traffic) else flowOf(null) }.collectAsStateWithLifecycle(null)
+            val used by remember(rates) { derivedStateOf { rates.value?.total?.server } }
+            ServerCard(model, library, used, showServers)
+            TrafficCard(rates)
         }
     }
 }
@@ -362,8 +366,9 @@ fun ProblemCard(
     }
 }
 
+/** [used] is the id of the server that does the work, if that is known. */
 @Composable
-private fun ServerCard(model: Model, library: Library, showServers: () -> Unit) {
+private fun ServerCard(model: Model, library: Library, used: String?, showServers: () -> Unit) {
     val server = library.server
     val running by model.checks.running.collectAsStateWithLifecycle()
     if (server == null) {
@@ -396,6 +401,16 @@ private fun ServerCard(model: Model, library: Library, showServers: () -> Unit) 
             ) { Text(check.problem!!.here) }
             if (library.servers.size > 1) Entry(t("Use the fastest server", "Dùng máy chủ nhanh nhất"), t("Tests all of them first", "Thử tất cả rồi chọn"), R.drawable.ic_bolt) { model.useFastest() }
         }
+        library.standIns.find { it.id == used }?.let { other ->
+            Entry(
+                t("${other.name} stands in", "Đang dùng tạm ${other.name}"),
+                t(
+                    "The chosen server does not answer, and is used again once it does. Tap to stay with this one.",
+                    "Máy chủ đã chọn không trả lời, khi nào chạy lại app sẽ tự quay về. Chạm để dùng hẳn máy này.",
+                ),
+                R.drawable.ic_refresh,
+            ) { model.store.change { it.copy(selected = other.id) } }
+        }
     }
 }
 
@@ -422,9 +437,8 @@ private fun rates(traffic: Flow<Traffic>): Flow<Rates?> = traffic.runningFold(nu
 }
 
 @Composable
-private fun TrafficCard(model: Model, state: ProxyState) {
-    val rates by remember(state.isOn) { if (state.isOn) rates(model.proxy.traffic) else flowOf(null) }.collectAsStateWithLifecycle(null)
-    val now = rates ?: return
+private fun TrafficCard(rates: State<Rates?>) {
+    val now = rates.value ?: return
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Amount(R.drawable.ic_down, t("Download", "Tải xuống"), now.down, now.total.down, Modifier.weight(1f))
         Amount(R.drawable.ic_up, t("Upload", "Tải lên"), now.up, now.total.up, Modifier.weight(1f))

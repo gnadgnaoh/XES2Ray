@@ -180,7 +180,10 @@ private fun LazyItemScope.ServerRow(
         colors = entryColors,
         supportingContent = {
             val about = check?.country?.let { "${flag(it)} " }.orEmpty() +
-                listOfNotNull(summaryOf(server.outbound), via?.let { t("through $it", "qua $it") }).joinToString(" · ")
+                listOfNotNull(
+                    summaryOf(server.outbound), via?.let { t("through $it", "qua $it") },
+                    t("does not stand in", "không thay máy khác").takeIf { library.settings.standIns && !server.standsIn },
+                ).joinToString(" · ")
             val error = MaterialTheme.colorScheme.error
             Text(
                 buildAnnotatedString {

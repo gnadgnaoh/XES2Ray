@@ -2,6 +2,8 @@ package io.github.gnadgnaoh.xes2ray.core.model
 
 import io.github.gnadgnaoh.xes2ray.core.check.Check
 import io.github.gnadgnaoh.xes2ray.core.link.Imported
+import io.github.gnadgnaoh.xes2ray.core.schema.Problem
+import io.github.gnadgnaoh.xes2ray.core.schema.problemsOf
 import java.security.SecureRandom
 import kotlinx.serialization.Serializable
 
@@ -37,6 +39,17 @@ data class Library(
 ) {
     /** The server in use. */
     val server: Server? get() = servers.find { it.id == selected }
+
+    /**
+     * Those that take its place while it does not work, the best one first. The user puts them in order. One
+     * that has failed when it was tried may still work in another network.
+     */
+    val standIns: List<Server>
+        get() {
+            if (!settings.standIns || settings.core != Core.Xes2ray) return emptyList()
+            val others = servers.filter { it.id != selected && it.standsIn }.sortedBy { checks[it.id]?.problem != null }
+            return others.asSequence().filter { problemsOf(it.outbound).all(Problem::isWarning) }.take(MOST_STAND_INS).toList()
+        }
 
     /** With servers that were imported, except for those that are there already. */
     fun plus(imported: List<Imported>): Library {
@@ -95,6 +108,9 @@ data class Library(
 
     private fun serverOf(imported: Imported) = Server(newId(), imported.name, imported.outbound, extras = imported.extras)
 }
+
+/** When none of them answers it takes a second for each to find that out. */
+private const val MOST_STAND_INS = 8
 
 /** A short name that nothing else has. */
 fun newId(): String {

@@ -45,21 +45,34 @@ data class Plan(
 ) {
     companion object {
         /** What the user has chosen, or null without a server. */
-        fun of(library: Library, privateDns: Boolean = false): Plan? =
-            library.server?.let { of(library.settings, it, library.servers, library.checks[it.id]?.ipv6, privateDns) }
+        fun of(library: Library, privateDns: Boolean = false): Plan? {
+            val server = library.server ?: return null
+            val standIns = library.standIns
+            // What apps get must not depend on which of them is in use.
+            val reachesIpv6 = (standIns + server).all { library.checks[it.id]?.ipv6 == true }
+            return of(library.settings, server, library.servers, reachesIpv6, privateDns, standIns)
+        }
 
         /**
          * [reachesIpv6] tells whether [server] can connect to IPv6 addresses, as far as that is known, and
-         * [privateDns] whether the user has chosen a provider for it.
+         * [privateDns] whether the user has chosen a provider for it. The [standIns] take the place of the
+         * server while it does not work.
          */
-        fun of(settings: Settings, server: Server, servers: List<Server>, reachesIpv6: Boolean?, privateDns: Boolean = false): Plan {
+        fun of(
+            settings: Settings,
+            server: Server,
+            servers: List<Server>,
+            reachesIpv6: Boolean?,
+            privateDns: Boolean = false,
+            standIns: List<Server> = emptyList(),
+        ): Plan {
             // Not knowing it is no reason to try: apps would wait for each address in vain.
             val ipv6 = settings.ipv6.or(reachesIpv6 == true)
             val config = XrayConfig(settings, servers, ipv6)
             val plan = Plan(
                 name = server.name,
                 core = settings.core,
-                config = config.of(server).let { if (privateDns) withoutNames(it) else it },
+                config = config.of(server, standIns).let { if (privateDns) withoutNames(it) else it },
                 mode = settings.mode,
                 networks = settings.networks,
                 directWifi = settings.directWifi.sorted(),
@@ -67,7 +80,7 @@ data class Plan(
                 onlyApps = settings.appFilter == AppFilter.Include,
                 hotspot = settings.hotspot,
                 ipv6 = ipv6,
-                quic = config.allowsQuic(server),
+                quic = (standIns + server).all(config::allowsQuic),
                 directPorts = if (settings.pushDirect) listOf(XrayConfig.PUSH_PORTS.replace('-', ':')) else emptyList(),
                 strict = settings.whenDown == WhenDown.Block,
                 autostart = settings.autostart,

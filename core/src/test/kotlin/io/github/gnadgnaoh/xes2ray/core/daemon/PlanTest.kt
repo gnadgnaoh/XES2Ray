@@ -51,8 +51,13 @@ class PlanTest {
                 "b" to Plan.of(settings, servers[1], servers, null),
                 "named" to Plan.of(settings, named, servers + named, null, privateDns = true),
                 "careful" to Plan.of(settings.copy(ipv6 = Auto.Auto, quic = Auto.Auto), servers[0], servers, null),
+                "pair" to Plan.of(settings, servers[0], servers, null, standIns = listOf(servers[1])),
             )
-            for (plan in plans.values) for (core in Core.entries) assertNull("$mode $core", complaint(core, plan.config))
+            for ((name, plan) in plans) {
+                // Only our core goes on with another server by itself.
+                val cores = if (name == "pair") listOf(Core.Xes2ray) else Core.entries
+                for (core in cores) assertNull("$mode $core $name", complaint(core, plan.config))
+            }
             val text = PrettyJson.encodeToString(JsonObject(plans.mapValues { PrettyJson.encodeToJsonElement(it.value) })) + "\n"
             assertSameAsFile("../daemon/tests/plans/${mode.name.lowercase()}.json", text)
         }

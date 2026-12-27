@@ -68,9 +68,9 @@ data class Status(
     }
 }
 
-/** Bytes since the proxy was switched on, through it and past it. */
+/** Bytes since the proxy was switched on, through it and past it, and the id of the server in use. */
 @Serializable
-data class Traffic(val up: Long = 0, val down: Long = 0, val directUp: Long = 0, val directDown: Long = 0)
+data class Traffic(val up: Long = 0, val down: Long = 0, val directUp: Long = 0, val directDown: Long = 0, val server: String? = null)
 
 /** What comes from the daemon. */
 sealed interface Message {

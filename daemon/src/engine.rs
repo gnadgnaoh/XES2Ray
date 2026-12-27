@@ -10,9 +10,9 @@ use log::{debug, error, info, warn};
 use serde::Serialize;
 
 use crate::android;
-use crate::core::{Core, Cores, HIDDEN_ADDRESS, Traffic};
+use crate::core::{self, Core, Cores, HIDDEN_ADDRESS, Traffic};
 use crate::journal;
-use crate::network::{Kind, Network};
+use crate::network::{Kind, Network, Place};
 use crate::plan::{Make, Mode, Plan};
 use crate::process::hear;
 use crate::root::{Root, Situation};
@@ -39,6 +39,9 @@ const STABLE: Duration = Duration::from_secs(60);
 
 /// After this many failures in a row apps are no longer kept waiting for the next attempt.
 const PATIENCE: u32 = 3;
+
+/// It remembers so many places where the phone has been.
+const PLACES: usize = 20;
 
 const FIRST_BREAK: Duration = Duration::from_secs(5);
 const LONGEST_BREAK: Duration = Duration::from_secs(600);
@@ -118,6 +121,16 @@ pub struct Engine {
     look: Option<(Instant, Instant)>,
     /// What went through processes that have ended.
     traffic: Traffic,
+    /// Which of several servers was in use at each place. They need not all work everywhere.
+    habits: Vec<(Place, String)>,
+}
+
+/// What went through the proxy and past it, and the server in use if there are several.
+#[derive(Serialize)]
+pub struct Numbers {
+    #[serde(flatten)]
+    traffic: Traffic,
+    server: Option<String>,
 }
 
 impl Engine {
@@ -142,6 +155,7 @@ impl Engine {
             retry: None,
             look: None,
             traffic: Traffic::default(),
+            habits: Vec::new(),
         })
     }
 
@@ -178,6 +192,10 @@ impl Engine {
     fn enter(&mut self, plan: Plan) -> Result<()> {
         journal::limit(plan.log_level());
         info!("{plan:?}");
+        if self.state.plan.as_ref().is_none_or(|old| core::best(&old.config) != core::best(&plan.config)) {
+            // The user wants another server.
+            self.habits.clear();
+        }
         if let Way::Root(root) = &mut self.way
             && self.core.is_none()
         {
@@ -278,7 +296,9 @@ impl Engine {
         if let Some(core) = self.core.as_mut().filter(|core| core.make == make && core.can_become(config)) {
             match core.change_server(config) {
                 Ok(old) => {
-                    self.replaced(Old::Server(old));
+                    if !old.is_empty() {
+                        self.replaced(Old::Server(old));
+                    }
                     return Ok(());
                 }
                 Err(e) => warn!("cannot change the server in place: {e:#}"),
@@ -314,7 +334,8 @@ impl Engine {
             Way::Vpn(vpn) => (self.network.dns.clone(), vpn.inlet(make)?),
         };
         let directory = PathBuf::from(if self.turn { "run-1" } else { "run-0" });
-        let core = Core::start(&self.cores, make, &plan.config, directory, inlet, resolvers)?;
+        let used = habit(&self.habits, &self.network.place());
+        let core = Core::start(&self.cores, make, &plan.config, directory, inlet, resolvers, used)?;
         self.poll.add(&core.process, CORE)?;
         self.turn = !self.turn;
         Ok(core)
@@ -342,7 +363,7 @@ impl Engine {
     }
 
     fn end(&mut self, core: Core) {
-        if let Ok(traffic) = core.traffic() {
+        if let Ok((traffic, _)) = core.numbers() {
             self.traffic += traffic;
         }
     }
@@ -476,6 +497,12 @@ impl Engine {
         }
         let network = root.network()?;
         let Some(old) = self.move_to(network) else { return Ok(()) };
+        if old.place() != self.network.place()
+            && let (Some(core), Some(name)) = (&self.core, habit(&self.habits, &self.network.place()))
+            && let Err(e) = core.go_on_with(name)
+        {
+            warn!("the core stays with its server: {e:#}");
+        }
         // Connections to the server would stay on the old network until it is gone for good. IPv4 and
         // IPv6 do not always move at the same time, so the interface does not tell.
         let mut left = old.addresses;
@@ -529,6 +556,14 @@ impl Engine {
         if network.interface.is_none() && self.network.interface.is_some() {
             debug!("there is no network for the moment");
             return None;
+        }
+        if network.place() != self.network.place()
+            && let Some(name) = self.core.as_ref().and_then(Core::used)
+        {
+            let place = self.network.place();
+            self.habits.retain(|habit| habit.0 != place);
+            self.habits.truncate(PLACES - 1);
+            self.habits.insert(0, (place, name));
         }
         let old = std::mem::replace(&mut self.network, network);
         if old != self.network {
@@ -601,14 +636,15 @@ impl Engine {
     }
 
     /// What went through the proxy and past it since the daemon started.
-    pub fn traffic(&self) -> Result<Traffic> {
+    pub fn numbers(&self) -> Result<Numbers> {
         let core = self.core.as_ref().context("the core does not run")?;
-        let mut sum = self.traffic;
-        sum += core.traffic()?;
+        let (now, used) = core.numbers()?;
+        let mut traffic = self.traffic;
+        traffic += now;
         if let Some((Old::Process(old), _)) = &self.old {
-            sum += old.traffic()?;
+            traffic += old.numbers()?.0;
         }
-        Ok(sum)
+        Ok(Numbers { traffic, server: used.map(|name| core::id(&name).to_owned()) })
     }
 
     /// Our app is gone, so nothing of it may stay.
@@ -616,6 +652,11 @@ impl Engine {
         self.stop();
         std::fs::remove_dir_all(state::DIRECTORY).context("cannot clean up")
     }
+}
+
+/// The server that was in use at `place`, or else the last one that was in use anywhere.
+fn habit<'a>(habits: &'a [(Place, String)], place: &Place) -> Option<&'a str> {
+    habits.iter().find(|habit| habit.0 == *place).or(habits.first()).map(|habit| &*habit.1)
 }
 
 /// After too many failures it takes a break. Until then nothing goes to the core, whether it runs or not.
