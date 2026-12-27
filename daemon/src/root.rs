@@ -135,6 +135,10 @@ impl Root {
             // Everything that Android has learned through the last server may be different with this one.
             (self.watch, self.asks) = (None, None);
         }
+        if self.tested != Some(plan.mode) {
+            // What does not work with IPv6 in one mode may do so in another.
+            self.kernel.without_ipv6 = None;
+        }
         self.count_apps(plan);
         kernel::tune(&mut state.settings, plan.mode == Mode::Tun);
         set_hardware_offload(!plan.hotspot, state);

@@ -866,7 +866,10 @@ fn server_over_quic(daemon: &mut Daemon) -> Vec<Check> {
     let sockets = config["outbounds"][0]["streamSettings"]["sockopt"].take();
     config["outbounds"][0]["streamSettings"] = with(over_quic(), json!({ "sockopt": sockets }));
     let result = daemon.start(with(plan(A), json!({ "config": config })));
-    let mut old = Line::open(BROWSER, 80, Type::STREAM);
+    // Where nobody can close connections over UDP, the core has to find out by itself. All kernels of Android
+    // since version 8 can, also older ones than this.
+    let patience = if is_since(4, 9) { BROWSER.patience } else { Duration::from_secs(20) };
+    let mut old = Line::open(App { patience, ..BROWSER }, 80, Type::STREAM);
     let mut checks = vec![
         expect(format!("it works: {result:?}"), result.is_ok()),
         all_go(BROWSER, A),

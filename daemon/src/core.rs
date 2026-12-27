@@ -4,7 +4,7 @@ use std::fs::{self, Permissions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::AddAssign;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -16,6 +16,7 @@ use anyhow::{Context, Result, bail, ensure};
 use log::{debug, info};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use socket2::{Domain, Socket, Type};
 
 use crate::bpf::{self, Question};
 use crate::diag::{self, Connection};
@@ -485,19 +486,29 @@ fn share_ports(config: &mut Value) {
     }
 }
 
+const SO_ATTACH_REUSEPORT_EBPF: libc::c_int = 52;
+
 /// Lets a new process take over from an old one at the port for SOCKS. As long as both listen there,
 /// the kernel leads new connections to the one that came last.
 fn lead_to_newest(config: &mut Value, command: &mut Command) {
-    const SO_ATTACH_REUSEPORT_EBPF: libc::c_int = 52;
     let mut inbounds = config["inbounds"].as_array_mut().into_iter().flatten();
     let Some(socks) = inbounds.find(|inbound| tag(inbound) == SOCKS) else { return };
     // The kernel counts them from 0, and makes its own choice if there is no second one. Without
     // programs bpf2socks does not work either, and can say what is missing.
-    let Ok(second) = bpf::always(Question::Socket, 1) else { return };
+    let Some(second) = bpf::always(Question::Socket, 1).ok().filter(may_choose) else { return };
     if let Some(options) = socks["streamSettings"]["sockopt"]["customSockopt"].as_array_mut() {
         options.push(socket_option(SO_ATTACH_REUSEPORT_EBPF, &second.as_raw_fd().to_string()));
         sys::pass_on(command, second);
     }
+}
+
+/// Whether a program may choose one of the sockets at a port. Linux 4.4 has programs, but not for that.
+fn may_choose(program: &OwnedFd) -> bool {
+    let Ok(socket) = Socket::new(Domain::IPV4, Type::STREAM, None) else { return false };
+    let (number, level) = (program.as_raw_fd(), libc::SOL_SOCKET);
+    let (value, size) = ((&raw const number).cast(), size_of_val(&number) as libc::socklen_t);
+    socket.set_reuse_port(true).is_ok()
+        && unsafe { libc::setsockopt(socket.as_raw_fd(), level, SO_ATTACH_REUSEPORT_EBPF, value, size) } == 0
 }
 
 fn socket_option(name: libc::c_int, value: &str) -> Value {

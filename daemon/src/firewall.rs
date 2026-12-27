@@ -442,6 +442,9 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
     // are already open, so they need no rule of their own.
     table.chain("XES_IN", &[]);
     if let Some(port) = port {
+        if family == Family::V6 && forgets_openings(&sys::kernel_version()) {
+            table.rule("XES_IN", format_args!("-p tcp ! --syn -g XES_MARK"));
+        }
         let address = loopback(family);
         let ways = [("tcp", port), ("udp --dport 53", dns_port(port)), ("udp", port)];
         for (packets, port) in ways.into_iter().skip(policy.redirects(family).into()) {
@@ -500,6 +503,12 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
         }
     }
     table
+}
+
+/// From Linux 4.4 to 4.8, TPROXY takes a connection over IPv6 that is just being opened for one of someone
+/// else, and throws its packets away. All but the first one find their way without help there.
+fn forgets_openings(kernel: &[u32]) -> bool {
+    (4, 4) <= (kernel[0], kernel[1]) && (kernel[0], kernel[1]) < (4, 9)
 }
 
 /// Ports of IPsec. Phones use it for calls over Wi-Fi, which only work from the network they are on.
@@ -595,6 +604,12 @@ COMMIT
 -A XES_OUT -p tcp -g XES_OLD
 COMMIT
 ";
+
+    #[test]
+    fn only_some_kernels_need_help_with_ipv6() {
+        let with_help = [[3, 18, 91], [4, 3, 0], [4, 4, 124], [4, 8, 17], [4, 9, 0], [4, 14, 357], [6, 12, 69]];
+        assert_eq!(with_help.map(|kernel| forgets_openings(&kernel)), [false, false, true, true, false, false, false]);
+    }
 
     #[test]
     fn old_rules_are_replaced_and_those_of_others_stay() {
