@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io;
+use std::iter;
 use std::mem;
 use std::net::SocketAddr;
 use std::ops::Range;
@@ -46,7 +47,9 @@ const TRIES: u8 = 8;
 /// What nobody needs any more ends after so long: if the app does not take the rest, and if it only does not close it.
 const LAST_WORDS: u64 = 300_000;
 const FAREWELL: u64 = 60_000;
-/// So many gaps there may be in what an app says.
+/// If it takes longer than this until something is confirmed, more would only wait somewhere on the way.
+const LATE: u64 = 40;
+/// So many gaps there may be in what an app says, or hears.
 const GAPS: usize = 64;
 
 // What epoll would say.
@@ -95,24 +98,30 @@ struct Wishes {
     gaps: bool,
 }
 
-fn wishes(mut options: &[u8]) -> Wishes {
+fn wishes(options: &[u8]) -> Wishes {
     let mut wishes = Wishes { mss: None, scale: None, gaps: false };
-    while let [kind, rest @ ..] = options {
-        let size = match (kind, rest.first()) {
-            (1, _) => 1,
-            (0, _) | (_, None) => break,
-            (_, Some(size)) => usize::from(*size),
-        };
-        let Some(option) = options.get(..size).filter(|option| !option.is_empty()) else { break };
+    for option in each(options) {
         match option {
             [2, 4, high, low] => wishes.mss = Some(u16::from_be_bytes([*high, *low])),
             [3, 3, scale] => wishes.scale = Some(*scale.min(&14)),
             [4, 2] => wishes.gaps = true,
             _ => {}
         }
-        options = &options[size..];
     }
     wishes
+}
+
+/// What there is in the options of a segment.
+fn each(mut options: &[u8]) -> impl Iterator<Item = &[u8]> {
+    iter::from_fn(move || {
+        while let [1, rest @ ..] = options {
+            options = rest;
+        }
+        let size = usize::from(*options.get(1).filter(|_| options[0] != 0)?);
+        let option = options.get(..size).filter(|option| option.len() >= 2)?;
+        options = &options[size..];
+        Some(option)
+    })
 }
 
 /// How far one number is behind another one. After the largest they begin again.
@@ -231,7 +240,13 @@ pub struct Stream {
     /// How often it has confirmed the same, and until where something had to be said once more because of that.
     repeats: u8,
     recovers: Option<u32>,
-    /// How long it takes until something is confirmed, on average, and how much that differs.
+    /// What it has got behind a gap, from the first to the last, and until where gaps were filled since then.
+    there: Vec<(u32, u32)>,
+    filled: u32,
+    /// Until where everything is said once more, because nothing was confirmed for too long.
+    again: Option<u32>,
+    /// How long it takes until something is confirmed: the last time, on average, and how much that differs.
+    took: u64,
     delay: Option<(u64, u64)>,
     timed: Option<(u32, u64)>,
     patience: u64,
@@ -298,6 +313,10 @@ impl Stream {
             limit: MOST,
             repeats: 0,
             recovers: None,
+            there: Vec::new(),
+            filled: sent,
+            again: None,
+            took: 0,
             delay: None,
             timed: Some((sent, device.now.get())),
             patience: FIRST,
@@ -521,6 +540,7 @@ impl Stream {
         let now = self.now();
         let count = after(segment.confirms, self.first);
         let window = usize::from(segment.window) << self.scale;
+        let arrived = self.learn(segment, count.max(0) as u32);
         if count > 0 {
             let count = count as usize;
             let data = count.min(self.kept.len());
@@ -531,16 +551,17 @@ impl Stream {
             if after(self.first, self.sent) > 0 {
                 self.sent = self.first;
             }
+            self.again = self.again.filter(|end| after(self.first, *end) < 0);
             if let Some((_, since)) = self.timed.take_if(|(number, _)| after(segment.confirms, *number) >= 0) {
                 self.measure(now - since);
             }
-            self.speed_up(count);
+            self.speed_up(count, arrived);
             (self.tries, self.timer.wake) = (0, 0);
             if self.stage == Stage::Left {
                 self.set_deadline();
             }
-        } else if count == 0 && segment.size() == 0 && window == self.window && self.flight() > 0 {
-            self.slow_down();
+        } else if count == 0 && self.flight() > 0 && (arrived > 0 || segment.size() == 0 && window == self.window) {
+            self.slow_down(arrived);
         }
         if count >= 0 && after(segment.number, self.told) >= 0 {
             (self.window, self.told) = (window, segment.number);
@@ -554,8 +575,61 @@ impl Stream {
         }
     }
 
+    /// Finds out what has arrived behind gaps, if the app confirms `count` more. Returns how much there is altogether that
+    /// we did not know.
+    fn learn(&mut self, segment: &Segment, count: u32) -> usize {
+        if self.there.is_empty() && segment.options.is_empty() {
+            return count as usize;
+        }
+        let (known, first) = (self.arrived(), self.first.wrapping_add(count));
+        self.there.retain(|(start, _)| after(*start, first) > 0);
+        for option in each(segment.options).filter(|option| option[0] == 5) {
+            for place in option[2..].as_chunks::<8>().0 {
+                let both = u64::from_be_bytes(*place);
+                let (mut start, mut end) = ((both >> 32) as u32, both as u32);
+                // It may be an old one, or say what has come twice.
+                let [from, to, all] = [start, end, self.highest].map(|place| place.wrapping_sub(first));
+                if from == 0 || from >= to || to > all {
+                    continue;
+                }
+                self.there.retain(|(other, last)| {
+                    let is_apart = after(*other, end) > 0 || after(start, *last) > 0;
+                    if !is_apart {
+                        start = if after(*other, start) < 0 { *other } else { start };
+                        end = if after(*last, end) > 0 { *last } else { end };
+                    }
+                    is_apart
+                });
+                let at = self.there.partition_point(|(other, _)| after(*other, start) < 0);
+                if self.there.len() < GAPS {
+                    self.there.insert(at, (start, end));
+                }
+            }
+        }
+        (count as usize + self.arrived()).saturating_sub(known)
+    }
+
+    /// How much there is behind gaps.
+    fn arrived(&self) -> usize {
+        self.there.iter().map(|(start, end)| end.wrapping_sub(*start) as usize).sum()
+    }
+
+    /// The next segment that is missing in front of something that has arrived.
+    fn gap(&self) -> Option<(u32, usize)> {
+        let mut start = if after(self.filled, self.first) > 0 { self.filled } else { self.first };
+        for (there, end) in &self.there {
+            match after(*there, start) {
+                missing @ 1.. => return Some((start, self.mss.min(missing as usize))),
+                _ if after(*end, start) > 0 => start = *end,
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// Learns how long the app takes to confirm something, as in RFC 6298.
     fn measure(&mut self, time: u64) {
+        self.took = time;
         // Eighths and quarters of a millisecond.
         let (delay, differs) = match self.delay {
             None => (8 * time, 2 * time),
@@ -565,35 +639,62 @@ impl Stream {
         self.patience = (delay / 8 + differs).clamp(SHORTEST, LONGEST);
     }
 
-    /// So much has arrived.
-    fn speed_up(&mut self, count: usize) {
+    /// So much more is confirmed, and so much has `arrived` that we did not know.
+    fn speed_up(&mut self, count: usize, arrived: usize) {
         match self.recovers {
             Some(end) if after(self.first, end) < 0 => {
-                // The next gap is where this one was, at the start.
-                self.pace = (self.pace.saturating_sub(count) + self.mss).max(self.mss);
-                return self.repeat();
+                self.pace = self.pace.saturating_sub(count);
+                // Without gaps we know about each of them when something has come after it.
+                return self.mend(if self.there.is_empty() { 0 } else { arrived });
             }
             Some(_) => (self.pace, self.recovers) = (self.limit, None),
             // It says nothing about the way if there was not much on it.
-            None if self.flight() + count < self.pace / 2 => {}
+            None if self.flight() + count < self.pace / 2 || self.took > LATE => {}
             None if self.pace < self.limit => self.pace += count,
             None => self.pace += (self.mss * count / self.pace).max(1),
         }
         (self.repeats, self.pace) = (0, self.pace.min(MOST));
     }
 
-    /// The app says the same as before, because something has come after a gap.
-    fn slow_down(&mut self) {
-        self.repeats = self.repeats.saturating_add(1);
-        match (self.repeats, self.recovers) {
-            (3, None) => {
-                self.limit = (self.flight() / 2).max(2 * self.mss);
-                (self.pace, self.recovers) = (self.limit + 3 * self.mss, Some(self.highest));
-                self.repeat();
-            }
-            (_, Some(_)) => self.pace = (self.pace + self.mss).min(MOST),
-            _ => {}
+    /// The app confirms the same as before, because something has come after a gap. So much of that is new.
+    fn slow_down(&mut self, arrived: usize) {
+        if self.recovers.is_some() {
+            return self.mend(arrived);
         }
+        if self.again.is_some() {
+            // It gets some things twice.
+            return;
+        }
+        self.repeats = self.repeats.saturating_add(1);
+        let there = self.arrived();
+        // If only one is missing, nothing more tells us.
+        if self.repeats >= 3 || there >= 3 * self.mss || there > 0 && there + self.mss >= self.flight() {
+            self.limit = (self.flight() / 2).max(2 * self.mss);
+            (self.recovers, self.filled) = (Some(self.highest), self.first);
+            self.pace = if there > 0 { self.flight() } else { self.limit + 2 * self.mss };
+            self.mend(there);
+        }
+    }
+
+    /// Something was lost. For all that has arrived since the last time half as much goes out, and first of all what is
+    /// missing.
+    fn mend(&mut self, arrived: usize) {
+        let mut room = self.mss.max(arrived / 2);
+        if self.there.is_empty() && after(self.filled, self.first) <= 0 {
+            // The app does not tell what is missing, but that begins here.
+            self.repeat();
+            self.filled = self.first.wrapping_add(self.mss as u32);
+        }
+        while room > 0
+            && let Some((start, count)) = self.gap()
+        {
+            let at = start.wrapping_sub(self.first) as usize;
+            self.timed = None;
+            self.say(PSH, start, at..at + count);
+            self.filled = start.wrapping_add(count as u32);
+            room = room.saturating_sub(count);
+        }
+        self.pace = (self.pace + room).min(MOST);
     }
 
     /// Takes what comes next, and keeps what comes after a gap.
@@ -691,6 +792,9 @@ impl Stream {
                     (self.pace, self.largest) = (self.mss, self.device.largest_again(self.mss));
                 }
                 (self.recovers, self.repeats, self.timed) = (None, 0, None);
+                // An app may forget what comes after a gap.
+                self.there.clear();
+                self.again = Some(self.highest).filter(|end| after(self.first, *end) < 0);
                 self.sent = self.first;
                 self.push(true);
                 if self.flight() == 0 {
@@ -1058,6 +1162,14 @@ mod tests {
             self.say_with(ACK, number, confirms, 500, data);
         }
 
+        /// Confirms something, and tells what has come after it.
+        fn miss(&self, confirms: u32, there: &[(u32, u32)]) {
+            let mut options = vec![1, 1, 5, 2 + 8 * there.len() as u8];
+            options.extend(there.iter().flat_map(|(start, end)| [start.to_be_bytes(), end.to_be_bytes()]).flatten());
+            let segment = Segment { number: 1000, confirms, flags: ACK, window: 500, options: &options, data: &[] };
+            self.stream.change(|stream| stream.hear(&segment));
+        }
+
         fn news(&self) -> u32 {
             self.device.heard.borrow_mut().clear();
             match self.stream.change(Stream::news) {
@@ -1096,6 +1208,78 @@ mod tests {
 
     fn short(heard: &[Heard]) -> Vec<(u8, u32, u32, usize)> {
         heard.iter().map(|heard| (heard.flags, heard.number, heard.confirms, heard.data.len())).collect()
+    }
+
+    #[test]
+    fn all_gaps_are_filled_soon() {
+        let (app, mss) = (App::new(), 1460);
+        let at = |count: u32| 5000 + count * mss;
+        assert_eq!(app.write(&vec![7; 30 * mss as usize]), Some(30 * mss as usize));
+        app.settle();
+        // One is late, or it is missing.
+        app.miss(5000, &[(at(2), at(3))]);
+        assert_eq!(app.settle(), []);
+        // Four are missing, and perhaps some at the end.
+        app.miss(5000, &[(at(7), at(20)), (at(2), at(5))]);
+        let one = |count: u32| (ACK, at(count), 1000, 1460);
+        assert_eq!(short(&app.settle()), [one(0), one(1), one(5), one(6)]);
+        // What has arrived is not said again.
+        app.miss(at(5), &[(at(7), at(20))]);
+        app.miss(at(5), &[(at(7), at(24)), (at(26), at(27))]);
+        assert_eq!(short(&app.settle()), [one(24), one(25)]);
+        app.miss(at(27), &[]);
+        assert_eq!(short(&app.settle()), [one(27)]);
+        app.say(1000, at(30), &[]);
+        assert_eq!(app.settle(), []);
+        app.stream.change(|stream| {
+            assert_eq!((stream.recovers, stream.pace, stream.there.len()), (None, 15 * mss as usize, 0));
+        });
+    }
+
+    #[test]
+    fn nothing_more_tells_that_the_last_one_but_one_is_missing() {
+        let app = App::new();
+        app.write(&[7; 2000]);
+        app.settle();
+        app.miss(5000, &[(6460, 7000)]);
+        assert_eq!(short(&app.settle()), [(ACK, 5000, 1000, 1460)]);
+        app.say(1000, 7000, &[]);
+        assert_eq!(app.settle(), []);
+        // After a long silence some things are said twice, and that has the app repeat itself.
+        assert_eq!(app.write(&[7; 20_000]), Some(2920));
+        app.settle();
+        app.wait(1_000);
+        assert_eq!(short(&app.settle()), [(ACK, 7000, 1000, 1460)]);
+        for _ in 0..5 {
+            app.say(1000, 7000, &[]);
+        }
+        assert_eq!(app.settle(), []);
+        app.say(1000, 9920, &[]);
+        app.stream.change(|stream| assert_eq!((stream.again, stream.repeats), (None, 0)));
+    }
+
+    #[test]
+    fn strange_gaps_are_no_problem() {
+        let app = App::new();
+        app.write(&[7; 20_000]);
+        app.settle();
+        let strange = [(4000, 6000), (6000, 5500), (5000, 5000), (5000, 6000), (20_000, 25_001), (9, 3_000_000_000)];
+        app.miss(5000, &strange);
+        app.stream.change(|stream| assert_eq!(stream.there, []));
+        app.miss(5000, &[(9000, 9500), (8000, 8500), (8400, 9000), (12_000, 25_000), (7000, 7001)]);
+        app.stream.change(|stream| assert_eq!(stream.there, [(7000, 7001), (8000, 9500), (12_000, 25_000)]));
+        nonsense::feed(3_000, &[&[1, 1, 5, 18, 0, 0, 0x20, 0, 0, 0, 0x21, 0, 0, 0, 0x30, 0, 0, 0, 0x31, 0]], |data| {
+            let segment = Segment { number: 1000, confirms: 5000, flags: ACK, window: 500, options: data, data: &[] };
+            app.stream.change(|stream| {
+                stream.hear(&segment);
+                let mut last = stream.first;
+                for (start, end) in &stream.there {
+                    assert!(after(*start, last) > 0 && after(*end, *start) > 0 && after(*end, stream.highest) <= 0);
+                    last = *end;
+                }
+            });
+            app.settle();
+        });
     }
 
     #[test]
