@@ -25,6 +25,7 @@ use crate::names::{Known, Reach, Waiter};
 use crate::quic::{CANCELLED, Quic};
 use crate::rescue::stumble;
 use crate::route::Target;
+use crate::side::Side;
 use crate::slab::Token;
 use crate::sys::{self, Epoll, part};
 use crate::tls::{self, Keys};
@@ -1393,13 +1394,13 @@ impl Core {
         let (own, other) = Socket::pair(Domain::UNIX, Type::STREAM.nonblocking().cloexec(), None)?;
         let token = self.flows.reserve();
         let nobody = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0);
-        let mut flow = Flow::new(token, Near::App(other.into()), 0, nobody, target, self.now);
+        let result = self
+            .epoll
+            .add(&other, sys::IN, token.pack(FLOW))
+            .and_then(|()| self.epoll.add(&own, sys::IN | sys::OUT, owner.pack(CONN)));
+        let mut flow = Flow::new(token, Near::App(Side::Socket(other.into())), 0, nobody, target, self.now);
         (flow.owner, flow.server) = (owner, Some(next));
-        let result = flow
-            .socket()
-            .and_then(|other| Ok(self.epoll.add(other, sys::IN, token.pack(FLOW))?))
-            .and_then(|()| Ok(self.epoll.add(&own, sys::IN | sys::OUT, owner.pack(CONN))?))
-            .and_then(|()| self.send_to_server(&mut flow, TCP));
+        let result = result.map_err(Into::into).and_then(|()| self.send_to_server(&mut flow, TCP));
         if let Err(error) = result {
             self.flows.release(token);
             return Err(error);

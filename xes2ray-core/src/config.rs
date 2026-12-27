@@ -74,11 +74,17 @@ pub enum Kind {
     Http,
     /// Whoever comes here wants to see numbers.
     Metrics,
+    /// Everything comes in packets.
+    Device,
+    /// Somebody wants us to end.
+    End,
 }
 
 pub enum Place {
     Port(SocketAddr),
     File(PathBuf, u32),
+    /// A file of whoever has started us, the size of packets, and whether the kernel cuts them for us.
+    Device(i32, usize, bool),
 }
 
 pub struct Inbound {
@@ -775,12 +781,22 @@ fn inbound(value: &Value) -> Result<Inbound> {
             accounts = self::accounts(settings)?;
             Kind::Http
         }
+        // Xray opens a device itself. Ours has only what the daemon knows.
+        ("tun", _) => {
+            only(settings, tag, &["file", "mtu", "offload"])?;
+            Kind::Device
+        }
         (protocol, _) => bail!("the inbound {protocol} is not supported"),
     };
     let sniffing = &value["sniffing"];
     only(sniffing, tag, &["enabled", "destOverride", "routeOnly"])?;
     let (sniffs, by_address) = (sniffing["enabled"] == true, sniffing["routeOnly"] == true);
-    let place = if listen.starts_with('/') {
+    let place = if kind == Kind::Device {
+        let file = settings["file"].as_i64().and_then(|file| file.try_into().ok()).context("there is no device")?;
+        let mtu = number(&settings["mtu"], 1500)?;
+        ensure!((1280..=65_000).contains(&mtu), "{tag} cannot have packets of {mtu} bytes");
+        Place::Device(file, mtu as usize, settings["offload"] == true)
+    } else if listen.starts_with('/') {
         let (path, rights) = file(listen)?;
         Place::File(path, rights)
     } else {
@@ -1806,6 +1822,25 @@ mod tests {
         assert!(read(wrong.clone(), "failover").is_err() && read(named("px-a", ""), "random").is_err());
         let error = read(named("px-a", "hop-e"), "failover").map(drop).unwrap_err();
         assert!(format!("{error:#}").contains("there is no server hop-e"));
+    }
+
+    #[test]
+    fn a_device_has_packets() {
+        let read = |settings: Value| {
+            let inbound =
+                json!({ "tag": "tun", "protocol": "tun", "settings": settings, "sniffing": { "enabled": true } });
+            read(json!({ "inbounds": [inbound] }).to_string().as_bytes()).map(|config| {
+                let Place::Device(file, mtu, cuts) = config.inbounds[0].place else { panic!() };
+                assert!(config.inbounds[0].kind == Kind::Device && config.inbounds[0].sniffs);
+                (file, mtu, cuts)
+            })
+        };
+        assert_eq!(read(json!({ "file": 7 })).unwrap(), (7, 1500, false));
+        assert_eq!(read(json!({ "file": 7, "mtu": 9000, "offload": true })).unwrap(), (7, 9000, true));
+        for wrong in [json!({}), json!({ "file": "7" }), json!({ "file": 7, "mtu": 1000 }), json!({ "name": "xray0" })]
+        {
+            assert!(read(wrong).is_err());
+        }
     }
 
     #[test]

@@ -69,6 +69,14 @@ pub fn receive(from: &impl AsRawFd, data: &mut [u8]) -> io::Result<Option<usize>
     unsafe { read(from, &[room(data)]) }
 }
 
+/// Writes to something that is no socket.
+///
+/// # Safety
+/// The parts must be readable.
+pub unsafe fn write(to: &impl AsRawFd, parts: &[libc::iovec]) -> io::Result<Option<usize>> {
+    check(|| unsafe { libc::writev(to.as_raw_fd(), parts.as_ptr(), parts.len() as i32) })
+}
+
 /// Looks at what has come in, and leaves it there.
 pub fn peek(from: &impl AsRawFd, room: &mut [u8]) -> io::Result<Option<usize>> {
     let (room, size) = (room.as_mut_ptr(), room.len());
@@ -377,6 +385,32 @@ pub fn give_back(room: &mut [u8]) {
     }
 }
 
+/// Takes over a file that whoever has started us has left open.
+pub fn inherit(number: i32) -> io::Result<OwnedFd> {
+    let flags = unsafe { libc::fcntl(number, libc::F_GETFL) };
+    if flags < 0
+        || unsafe { libc::fcntl(number, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+        || unsafe { libc::fcntl(number, libc::F_SETFD, libc::FD_CLOEXEC) } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(number) })
+}
+
+/// Tells when somebody wants this process to end, which then has time for that.
+pub fn ends() -> io::Result<OwnedFd> {
+    unsafe {
+        let mut signals: libc::sigset_t = mem::zeroed();
+        libc::sigemptyset(&mut signals);
+        libc::sigaddset(&mut signals, libc::SIGTERM);
+        let fd = libc::signalfd(-1, &signals, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
+        if fd < 0 || libc::sigprocmask(libc::SIG_BLOCK, &signals, std::ptr::null_mut()) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedFd::from_raw_fd(fd))
+    }
+}
+
 /// Lets this process have as many open files as it may.
 pub fn allow_many_files() {
     unsafe {
@@ -424,6 +458,10 @@ impl Epoll {
 
     pub fn change(&self, socket: &impl AsRawFd, events: u32, data: u64) -> io::Result<()> {
         self.control(libc::EPOLL_CTL_MOD, socket, events, data)
+    }
+
+    pub fn remove(&self, socket: &impl AsRawFd) {
+        let _ = self.control(libc::EPOLL_CTL_DEL, socket, 0, 0);
     }
 
     pub fn wait(&self, events: &mut [libc::epoll_event], limit: Option<Duration>) -> io::Result<usize> {

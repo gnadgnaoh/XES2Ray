@@ -2,14 +2,11 @@
 
 use std::collections::VecDeque;
 use std::mem;
-use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr};
-use std::os::fd::OwnedFd;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::rc::Rc;
-use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bytes::Bytes;
-use socket2::SockRef;
 
 use crate::config::{Finds, Mode, Server};
 use crate::conn::{Conn, MOVES, PATIENT};
@@ -20,6 +17,7 @@ use crate::log::{self, Level};
 use crate::names::{Origin, Reach, Waiter};
 use crate::rescue::stumble;
 use crate::route::{Target, Way};
+use crate::side::Side;
 use crate::slab::Token;
 use crate::sniff::{self, Found, Reader};
 use crate::sys::{self, Epoll, part};
@@ -45,7 +43,7 @@ pub const SHARED: u8 = 3;
 /// Whose data this is.
 pub enum Near {
     /// A connection of an app.
-    App(OwnedFd),
+    App(Side),
     /// Datagrams of an app.
     Session(Token),
     /// Our own questions to a DNS server.
@@ -168,8 +166,8 @@ pub struct Flow {
 impl Flow {
     /// Lets epoll tell again what is there.
     pub fn watch_again(&self, epoll: &Epoll) -> Result<()> {
-        if let Near::App(socket) = &self.near {
-            epoll.change(socket, if self.watched { sys::IN | sys::OUT } else { sys::IN }, self.token.pack(FLOW))?;
+        if let Near::App(side) = &self.near {
+            side.watch(epoll, if self.watched { sys::IN | sys::OUT } else { sys::IN }, self.token.pack(FLOW))?;
         }
         Ok(())
     }
@@ -267,11 +265,11 @@ impl Flow {
         }
     }
 
-    /// The socket of the app, if there is one.
-    pub fn socket(&self) -> Result<&OwnedFd> {
+    /// Where the app is, if there is one.
+    pub fn side(&self) -> Result<&Side> {
         match &self.near {
-            Near::App(socket) => Ok(socket),
-            _ => bail!("it has no socket"),
+            Near::App(side) => Ok(side),
+            _ => bail!("it has no app"),
         }
     }
 
@@ -394,7 +392,7 @@ impl Flow {
 
     /// How much waits to be sent.
     pub fn available(&self) -> usize {
-        self.queue.len() + if let Near::App(socket) = &self.near { sys::available(socket) } else { 0 }
+        self.queue.len() + if let Near::App(side) = &self.near { side.available() } else { 0 }
     }
 
     /// Whether an app that has reset its connection has said something before that. The server gets it if it is
@@ -408,10 +406,10 @@ impl Flow {
     /// # Safety
     /// The parts must be writable.
     pub unsafe fn fetch(&mut self, parts: &[libc::iovec]) -> Result<Option<usize>> {
-        if let Near::App(socket) = &self.near
+        if let Near::App(side) = &self.near
             && self.queue.is_empty()
         {
-            let count = unsafe { sys::read(socket, parts) }?;
+            let count = unsafe { side.read(parts) }?;
             // If it was less than possible, there is no more. Epoll tells if something comes, but not twice
             // that the app has closed the connection.
             if count.is_none_or(|count| count < sys::size(parts) && !self.hangup) {
@@ -452,7 +450,7 @@ impl Flow {
             let mut kept: Vec<_> = self.pending.iter().take(64).map(|data| part(data)).collect();
             kept[0] = part(&self.pending[0][self.offset..]);
             let all = sys::size(&kept);
-            let mut count = unsafe { sys::send(self.socket()?, &kept, 0) }?.unwrap_or(0);
+            let mut count = unsafe { self.side()?.send(&kept) }?.unwrap_or(0);
             self.taken += count as i64;
             self.held -= count;
             self.writable = count == all;
@@ -478,7 +476,7 @@ impl Flow {
             first.iov_base = unsafe { first.iov_base.cast::<u8>().add(offset).cast() };
             first.iov_len -= offset;
             let parts = if offset == 0 { &parts[at..] } else { std::slice::from_ref(&first) };
-            let count = unsafe { sys::send(self.socket()?, parts, 0) }?;
+            let count = unsafe { self.side()?.send(parts) }?;
             self.writable = count.is_some();
             done += count.unwrap_or(0);
             self.taken += count.unwrap_or(0) as i64;
@@ -495,7 +493,7 @@ impl Flow {
         }
         if !self.writable && !self.watched {
             self.watched = true;
-            epoll.change(self.socket()?, sys::IN | sys::OUT, self.token.pack(FLOW))?;
+            self.side()?.watch(epoll, sys::IN | sys::OUT, self.token.pack(FLOW))?;
         }
         Ok(())
     }
@@ -549,7 +547,7 @@ fn header(server: &Server, command: u8, target: &Target) -> Vec<u8> {
 }
 
 fn reply(flow: &Flow, data: &[u8]) -> Result<()> {
-    let count = unsafe { sys::send(flow.socket()?, &[part(data)], 0) }?;
+    let count = unsafe { flow.side()?.send(&[part(data)]) }?;
     ensure!(count == Some(data.len()), "the app does not take an answer");
     Ok(())
 }
@@ -685,17 +683,15 @@ impl Core {
     fn prepare(&mut self, flow: &mut Flow) -> Result<bool> {
         if matches!(flow.stage, Stage::Greeting | Stage::Login | Stage::Request | Stage::Command) {
             if flow.stage == Stage::Command { self.obey(flow) } else { self.greet(flow) }?;
-            if flow.stage == Stage::Look && !self.doors[flow.door].sniffs {
-                return Ok(true);
-            }
         }
         match flow.stage {
+            Stage::Look if !self.doors[flow.door].sniffs => Ok(true),
             Stage::Look => self.look(flow),
             Stage::Questions => self.take_questions(flow).map(|()| false),
             Stage::Relay(_) | Stage::Closing => {
                 // Nobody wants to hear that any more.
                 while flow.readable {
-                    match sys::receive(flow.socket()?, &mut self.inbox)? {
+                    match flow.side()?.receive(&mut self.inbox)? {
                         Some(0) => bail!("both sides have ended it"),
                         Some(_) => {}
                         None => flow.readable = false,
@@ -715,7 +711,7 @@ impl Core {
         let late = self.now >= flow.since + PATIENCE;
         if flow.readable {
             let room = &mut self.inbox[..16 << 10];
-            match sys::peek(flow.socket()?, room)? {
+            match flow.side()?.peek(room)? {
                 None => flow.readable = false,
                 Some(0) => bail!("the app has said nothing"),
                 Some(count) => match sniff::stream(&room[..count]) {
@@ -742,7 +738,7 @@ impl Core {
         while flow.readable && matches!(flow.stage, Stage::Greeting | Stage::Login | Stage::Request) {
             let mut room = [0; 600];
             // What follows the request belongs to the connection, and stays where it is.
-            let Some(count) = sys::peek(flow.socket()?, &mut room)? else {
+            let Some(count) = flow.side()?.peek(&mut room)? else {
                 flow.readable = false;
                 return Ok(());
             };
@@ -763,7 +759,7 @@ impl Core {
                 ensure!(!flow.hangup, "the app has closed the connection");
                 return Ok(());
             };
-            sys::skip(flow.socket()?, done)?;
+            flow.side()?.skip(done)?;
             let accounts = &self.doors[flow.door].accounts;
             match (flow.stage, data[1]) {
                 (Stage::Greeting, _) => {
@@ -809,7 +805,7 @@ impl Core {
             return Ok(());
         }
         let mut room = [0; 2048];
-        let Some(count) = sys::peek(flow.socket()?, &mut room)? else {
+        let Some(count) = flow.side()?.peek(&mut room)? else {
             flow.readable = false;
             return Ok(());
         };
@@ -841,7 +837,7 @@ impl Core {
             };
             flow.user = accounts.iter().position(is_same).context("someone without the right password")?;
         }
-        sys::skip(flow.socket()?, end + 4)?;
+        flow.side()?.skip(end + 4)?;
         reply(flow, b"HTTP/1.1 200 Connection established\r\n\r\n")?;
         (flow.stage, flow.since) = (Stage::Look, self.now);
         Ok(())
@@ -850,7 +846,7 @@ impl Core {
     /// Reads questions about names that come over TCP.
     fn take_questions(&mut self, flow: &mut Flow) -> Result<()> {
         while flow.readable {
-            match sys::receive(flow.socket()?, &mut self.inbox[..4096])? {
+            match flow.side()?.receive(&mut self.inbox[..4096])? {
                 None => flow.readable = false,
                 Some(0) => {
                     // It may still wait for an answer.
@@ -970,10 +966,10 @@ impl Core {
         }
     }
 
-    /// Has a flow use the server in place of the way that it has tried. `socket` is the one of the app.
-    pub fn place_again(&mut self, mut flow: Box<Flow>, socket: OwnedFd) {
+    /// Has a flow use the server in place of the way that it has tried. `side` is the one of the app.
+    pub fn place_again(&mut self, mut flow: Box<Flow>, side: Side) {
         let token = self.flows.reserve();
-        (flow.token, flow.near, flow.timer) = (token, Near::App(socket), Timer::default());
+        (flow.token, flow.near, flow.timer) = (token, Near::App(side), Timer::default());
         (flow.way, flow.server, flow.readable) = (Some(Way::Proxy), self.chosen.clone(), true);
         if let Err(error) = flow.watch_again(&self.epoll) {
             return self.end(None, *flow, &error);
@@ -1127,10 +1123,10 @@ impl Core {
         self.get_off(&flow);
         match (&flow.near, flow.stage) {
             (Near::App(_), Stage::Relay(relay)) => self.close_relay(relay),
-            (Near::App(socket), stage) => {
+            (Near::App(side), stage) => {
                 if !flow.downloaded && stage != Stage::Questions {
                     // The app has to know that this was not the end of the data.
-                    let _ = SockRef::from(socket).set_linger(Some(Duration::ZERO));
+                    side.cut();
                 }
             }
             // It finds out when it wants to send something.
@@ -1184,8 +1180,8 @@ impl Core {
             self.heard.push((server, message));
             bail!("it has its answer");
         }
-        let Near::App(socket) = &flow.near else { bail!("the server has ended it") };
-        let _ = SockRef::from(socket).shutdown(Shutdown::Write);
+        let Near::App(side) = &flow.near else { bail!("the server has ended it") };
+        side.end();
         flow.stage = Stage::Closing;
         flow.readable = true;
         flow.timer.deadline = self.now + AFTER_DOWNLOAD;

@@ -101,6 +101,7 @@ impl Core {
                 self.again.push((LOOKUP, token));
             }
         }
+        self.recover_streams();
         self.recover_flows(&named);
         self.recover_buses();
         for token in self.kcps.tokens() {

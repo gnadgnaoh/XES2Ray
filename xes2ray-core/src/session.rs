@@ -22,6 +22,7 @@ use crate::names::Origin;
 use crate::note;
 use crate::rescue::stumble;
 use crate::route::{Target, Way};
+use crate::side::Side;
 use crate::slab::Token;
 use crate::sniff::{self, Found, Quic};
 use crate::sys::{self, part};
@@ -55,13 +56,15 @@ pub enum Back {
     Voice(u32),
     /// Through the socket of an association of SOCKS.
     Relay(Token),
+    /// As a packet that seems to come from whoever answers.
+    Device,
 }
 
 impl Back {
     /// Where the address of an app counts.
     fn place(self) -> Token {
         match self {
-            Self::Voice(_) => Token::default(),
+            Self::Voice(_) | Self::Device => Token::default(),
             Self::Relay(token) => token,
         }
     }
@@ -533,6 +536,9 @@ impl Core {
                 let datagrams: Vec<_> = datagrams.iter().map(|data| [part(&head), *data]).collect();
                 Ok(unsafe { sys::send_datagrams(&relay.socket, client, &datagrams) }?)
             }),
+            Back::Device => self.device.as_ref().context("there is no device").and_then(|device| {
+                datagrams.iter().try_for_each(|data| device.speak(from, client, unsafe { sys::slice(data) }))
+            }),
         };
         if let Err(error) = result {
             note!(Info, "an answer of {from} to {client} gets lost: {error:#}");
@@ -570,7 +576,8 @@ impl Core {
 
     /// Opens a socket for the datagrams of an app that has asked for it over the connection `flow`.
     pub fn open_relay(&mut self, flow: &Flow) -> Result<(Token, SocketAddr)> {
-        let own = SockRef::from(flow.socket()?).local_addr()?.as_socket().context("it has no address")?;
+        let Side::Socket(own) = flow.side()? else { bail!("it has no socket") };
+        let own = SockRef::from(own).local_addr()?.as_socket().context("it has no address")?;
         let socket = Socket::new(Domain::for_address(own), Type::DGRAM.nonblocking().cloexec(), Some(Protocol::UDP))?;
         self.doors[flow.door].options.mark(&socket)?;
         // Nobody else may get the same port.

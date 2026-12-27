@@ -2,9 +2,7 @@
 
 use std::io::{self, ErrorKind};
 use std::mem;
-use std::net::{IpAddr, Shutdown, SocketAddr};
-use std::os::fd::OwnedFd;
-use std::time::Duration;
+use std::net::{IpAddr, SocketAddr};
 
 use anyhow::{Result, anyhow, ensure};
 use socket2::SockRef;
@@ -14,6 +12,7 @@ use crate::flow::{Flow, Near};
 use crate::note;
 use crate::rescue::stumble;
 use crate::route::Target;
+use crate::side::Side;
 use crate::slab::Token;
 use crate::sys::{self, Epoll, part};
 
@@ -28,7 +27,7 @@ const PATIENCE: u64 = 3000;
 const DETOUR: u64 = 600_000;
 
 struct End {
-    socket: OwnedFd,
+    side: Side,
     readable: bool,
     writable: bool,
     hangup: bool,
@@ -42,15 +41,15 @@ struct End {
 }
 
 impl End {
-    fn new(socket: OwnedFd, readable: bool, writable: bool) -> Self {
-        Self { socket, readable, writable, hangup: false, ended: false, kept: Vec::new(), done: 0, fate: None }
+    fn new(side: Side, readable: bool, writable: bool) -> Self {
+        Self { side, readable, writable, hangup: false, ended: false, kept: Vec::new(), done: 0, fate: None }
     }
 
     /// Writes as much as it takes.
     fn send(&mut self, data: &[u8]) -> usize {
         let mut done = 0;
         while done < data.len() && self.writable {
-            match unsafe { sys::send(&self.socket, &[part(&data[done..])], 0) } {
+            match unsafe { self.side.send(&[part(&data[done..])]) } {
                 Ok(None) => self.writable = false,
                 Ok(Some(count)) => done += count,
                 Err(error) => {
@@ -81,7 +80,7 @@ impl End {
 
     /// Reads what it says. After the last of that comes the reason why it takes nothing, unless it has ended properly.
     fn read(&mut self, room: &mut [u8]) -> io::Result<Option<usize>> {
-        let result = sys::receive(&self.socket, room);
+        let result = self.side.receive(room);
         if self.fate.is_none() || matches!(result, Ok(Some(1..))) {
             return result;
         }
@@ -122,7 +121,7 @@ impl Pipe {
     /// Lets epoll tell again what is there.
     pub fn watch_again(&self, epoll: &Epoll, token: Token) -> Result<()> {
         for (end, kind) in [(&self.app, APP), (&self.peer, PEER)] {
-            epoll.change(&end.socket, sys::IN | sys::OUT, token.pack(kind))?;
+            end.side.watch(epoll, sys::IN | sys::OUT, token.pack(kind))?;
         }
         Ok(())
     }
@@ -142,7 +141,8 @@ impl Pipe {
     /// Whether somebody has accepted the connection.
     fn is_open(&mut self) -> Result<bool> {
         if !self.open {
-            let peer = SockRef::from(&self.peer.socket);
+            let Side::Socket(peer) = &self.peer.side else { return Ok(true) };
+            let peer = SockRef::from(peer);
             if let Some(error) = peer.take_error()? {
                 return Err(error.into());
             }
@@ -160,17 +160,17 @@ impl Pipe {
                 return Ok(false);
             }
             while self.app.readable && self.peer.writable {
-                let count = sys::peek(&self.app.socket, room)?.unwrap_or(0);
+                let count = self.app.side.peek(room)?.unwrap_or(0);
                 if count <= said {
                     self.app.readable = false;
                     break;
                 }
-                match unsafe { sys::send(&self.peer.socket, &[part(&room[said..count])], 0) }? {
+                match unsafe { self.peer.side.send(&[part(&room[said..count])]) }? {
                     None => self.peer.writable = false,
                     Some(count) => said += count,
                 }
             }
-            let answer = if self.peer.readable { sys::peek(&self.peer.socket, &mut [0])? } else { None };
+            let answer = if self.peer.readable { self.peer.side.peek(&mut [0])? } else { None };
             ensure!(answer != Some(0), "it was closed without an answer");
             if answer.is_none() {
                 self.peer.readable = false;
@@ -180,7 +180,7 @@ impl Pipe {
         }
         self.trial = None;
         self.timer.deadline = 0;
-        sys::skip(&self.app.socket, said)?;
+        self.app.side.skip(said)?;
         self.app.readable = true;
         self.up += said as u64;
         Ok(true)
@@ -218,7 +218,7 @@ fn shift(from: &mut End, to: &mut End, room: &mut [u8]) -> Result<(u64, bool)> {
             None => from.readable = false,
             Some(0) => {
                 from.ended = true;
-                let _ = SockRef::from(&to.socket).shutdown(Shutdown::Write);
+                to.side.end();
             }
             Some(count) => {
                 sum += count as u64;
@@ -236,17 +236,17 @@ impl Core {
     /// Connects a flow with the address that it wants, without a server.
     pub fn open_pipe(&mut self, mut flow: Box<Flow>, ip: IpAddr, has_other_way: bool) {
         self.flows.release(flow.token);
-        let Near::App(socket) = mem::replace(&mut flow.near, Near::Probe) else { return };
-        let mut app = End::new(socket, flow.readable, true);
+        let Near::App(side) = mem::replace(&mut flow.near, Near::Probe) else { return };
+        let mut app = End::new(side, flow.readable, true);
         app.hangup = flow.hangup;
         let (target, since) = (flow.target.clone(), flow.since);
         let trial = has_other_way.then_some(Trial { flow, said: 0 });
         let address = SocketAddr::new(ip, target.port);
         let token = self.pipes.reserve();
         let made = core::connect(address, &self.direct_options).and_then(|peer| {
-            self.epoll.change(&app.socket, sys::IN | sys::OUT, token.pack(APP))?;
+            app.side.watch(&self.epoll, sys::IN | sys::OUT, token.pack(APP))?;
             self.epoll.add(&peer, sys::IN | sys::OUT, token.pack(PEER))?;
-            Ok(OwnedFd::from(peer))
+            Ok(Side::Socket(peer.into()))
         });
         match (made, trial) {
             (Ok(peer), trial) => {
@@ -262,7 +262,7 @@ impl Core {
             (Err(error), None) => {
                 note!(Info, "{target} cannot be reached at {address}: {error:#}");
                 self.pipes.release(token);
-                let _ = SockRef::from(&app.socket).set_linger(Some(Duration::ZERO));
+                app.side.cut();
             }
         }
     }
@@ -287,7 +287,7 @@ impl Core {
         note!(Info, "{} cannot be reached directly, and goes through the server: {why:#}", trial.flow.target);
         self.pipes.release(token);
         self.detour = self.detour.max(self.now + time);
-        self.place_again(trial.flow, app.socket);
+        self.place_again(trial.flow, app.side);
     }
 
     pub fn pump(&mut self, token: Token) {
@@ -338,7 +338,7 @@ impl Core {
         note!(Info, "{} ends after {time:.1} s with {} bytes up, {} down{why}", pipe.target, pipe.up, pipe.down);
         if problem.is_some() {
             for end in [&pipe.app, &pipe.peer] {
-                let _ = SockRef::from(&end.socket).set_linger(Some(Duration::ZERO));
+                end.side.cut();
             }
         }
         self.pipes.release(token);
@@ -348,8 +348,10 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
-    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+    use std::os::fd::OwnedFd;
     use std::thread;
+    use std::time::Duration;
 
     use super::*;
 
@@ -358,7 +360,7 @@ mod tests {
         let far = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let near = listener.accept().unwrap().0;
         near.set_nonblocking(true).unwrap();
-        (far, End::new(near.into(), true, true))
+        (far, End::new(Side::Socket(OwnedFd::from(near)), true, true))
     }
 
     fn pipe() -> (TcpStream, TcpStream, Pipe) {
@@ -473,7 +475,7 @@ mod tests {
         app.write_all(b" again").unwrap();
         thread::sleep(Duration::from_millis(5));
         let mut room = [0; 100];
-        assert_eq!(sys::receive(&pipe.app.socket, &mut room).unwrap(), Some(11));
+        assert_eq!(pipe.app.side.receive(&mut room).unwrap(), Some(11));
     }
 
     #[test]

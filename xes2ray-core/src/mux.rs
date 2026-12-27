@@ -559,7 +559,7 @@ impl Core {
         // The server knows it already.
         flow.started = false;
         self.get_off(&flow);
-        (flow.bus, flow.rides) = (Token::default(), false);
+        (flow.bus, flow.rides, flow.waiting) = (Token::default(), false, false);
         let result = if is_failed {
             Err(anyhow::anyhow!("the server has lost the connection to there"))
         } else {

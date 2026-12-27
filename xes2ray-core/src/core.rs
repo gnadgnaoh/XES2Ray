@@ -25,8 +25,10 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use crate::api::Caller;
 use crate::config::{Config, Counter, Inbound, Kind, Options, Place, Server};
 use crate::conn::Conn;
+use crate::device::Device;
 use crate::flow::{Flow, Near, Stage};
 use crate::group::{Group, Watch};
+use crate::ip::Puzzles;
 use crate::kcp::Kcp;
 use crate::keep::Store;
 use crate::mux::Bus;
@@ -34,8 +36,10 @@ use crate::names::{Ask, Lookup, Names, Origin};
 use crate::pipe::Pipe;
 use crate::route::{Rules, Target, Way};
 use crate::session::{Back, Relay, Session, Voice};
+use crate::side::Side;
 use crate::slab::{Slab, Token};
 use crate::sys::{self, Batch, Epoll};
+use crate::tcp::Shared;
 use crate::upload::WIRE;
 use crate::{log, note};
 
@@ -61,6 +65,8 @@ pub const BUS: u64 = 12;
 pub const KCP: u64 = 13;
 pub const KCP_END: u64 = 14;
 pub const GROUP: u64 = 15;
+/// Epoll has no room for this one, but only timers need it.
+pub const STREAM: u64 = 16;
 
 /// Milliseconds between two looks at what nobody uses any more.
 const SWEEP_TIME: u64 = 60_000;
@@ -87,6 +93,15 @@ impl Timer {
     /// The same time, but nobody knows about it yet.
     pub fn begin(self) -> Self {
         Self { armed: 0, ..self }
+    }
+
+    /// Whether this is the time that it was [armed](Core::arm) for.
+    pub fn rings(&mut self, at: u64) -> bool {
+        let is_so = self.armed == at;
+        if is_so {
+            self.armed = 0;
+        }
+        is_so
     }
 
     pub fn until(deadline: u64) -> Self {
@@ -152,6 +167,16 @@ pub struct Core {
     pub clients: HashMap<(Token, SocketAddr), Token>,
     /// Sockets that speak for others.
     pub voices: HashMap<SocketAddr, Voice>,
+
+    /// A device from which packets come, the connections that are in them, and which one belongs to an app and
+    /// whoever it talks with.
+    pub device: Option<Rc<Device>>,
+    pub streams: Slab<Shared>,
+    pub places: HashMap<(SocketAddr, SocketAddr), Token>,
+    /// Packets of which something is missing.
+    pub puzzles: Puzzles,
+    /// It is time to end.
+    pub leaves: bool,
 
     /// What still has something to do after its turn.
     pub again: Vec<(u64, Token)>,
@@ -255,6 +280,9 @@ fn doors(config: &Config) -> Result<Vec<Door>> {
             });
         };
         match &inbound.place {
+            Place::Device(file, ..) => {
+                open(sys::inherit(*file).context("the device")?, false, None);
+            }
             Place::File(path, rights) => {
                 open(
                     listener_at(path, *rights).with_context(|| format!("listening at {}", path.display()))?.into(),
@@ -278,9 +306,35 @@ fn doors(config: &Config) -> Result<Vec<Door>> {
     Ok(doors)
 }
 
+/// The device behind one of the doors, if there is one. Its apps do not notice by themselves when we end, so there
+/// is a door more, for that.
+fn open_device(config: &Config, doors: &mut Vec<Door>) -> Result<Option<Rc<Device>>> {
+    let Some(at) = doors.iter().position(|door| door.kind == Kind::Device) else { return Ok(None) };
+    let places = config.inbounds.iter().map(|inbound| &inbound.place);
+    let mut sizes =
+        places.filter_map(|place| if let Place::Device(_, mtu, cuts) = place { Some((*mtu, *cuts)) } else { None });
+    let (mtu, cuts) = sizes.next().context("nobody knows its size")?;
+    anyhow::ensure!(sizes.next().is_none(), "there is more than one device");
+    let file = doors[at].socket.try_clone()?;
+    doors.push(Door {
+        tag: "end".into(),
+        kind: Kind::End,
+        sniffs: false,
+        by_address: false,
+        accounts: Vec::new(),
+        socket: sys::ends().context("waiting for the end")?,
+        datagrams: false,
+        is_api: false,
+        address: None,
+        options: Options::default(),
+    });
+    Ok(Some(Rc::new(Device::new(file, at, mtu, cuts))))
+}
+
 impl Core {
     pub fn new(config: Config) -> Result<Self> {
-        let doors = doors(&config)?;
+        let mut doors = doors(&config)?;
+        let device = open_device(&config, &mut doors)?;
         let epoll = Epoll::new()?;
         for (at, door) in doors.iter().enumerate() {
             epoll.add(door, sys::WHILE_IN, Token::fixed(at).pack(DOOR))?;
@@ -315,6 +369,11 @@ impl Core {
             callers: Slab::default(),
             clients: HashMap::new(),
             voices: HashMap::new(),
+            device,
+            streams: Slab::default(),
+            places: HashMap::new(),
+            puzzles: Puzzles::default(),
+            leaves: false,
             again: Vec::new(),
             dirty: Vec::new(),
             heard: Vec::new(),
@@ -358,19 +417,22 @@ impl Core {
     fn work(&mut self) -> Result<()> {
         let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
         let mut again = Vec::new();
-        loop {
+        while !self.leaves {
             log::flush();
-            let limit = match self.timers.peek() {
-                _ if !self.again.is_empty() => Some(Duration::ZERO),
+            let is_busy = self.device.as_ref().is_some_and(|device| device.is_busy());
+            let limit = if is_busy || !self.again.is_empty() {
+                Some(Duration::ZERO)
+            } else {
                 // `now` is always a little ahead.
-                Some(Reverse((at, ..))) => {
-                    Some((self.start + Duration::from_millis(at - 1)).saturating_duration_since(Instant::now()))
-                }
-                None => None,
+                let time = self.next_time().map(|at| self.start + Duration::from_millis(at - 1));
+                time.map(|time| time.saturating_duration_since(Instant::now()))
             };
             let count = self.epoll.wait(&mut events, limit)?;
             self.now = self.start.elapsed().as_millis() as u64 + 1;
             self.asleep = sys::asleep();
+            if let Some(device) = &self.device {
+                device.now.set(self.now);
+            }
             for event in &events[..count] {
                 self.event(event.u64, event.events);
             }
@@ -380,7 +442,11 @@ impl Core {
             }
             self.due();
             // Each of these may lead to more of the others.
-            while !(self.questions.is_empty() && self.heard.is_empty() && self.cut_off.is_empty()) {
+            loop {
+                self.hear_streams();
+                if self.questions.is_empty() && self.heard.is_empty() && self.cut_off.is_empty() {
+                    break;
+                }
                 for (origin, server, message) in mem::take(&mut self.questions) {
                     self.question(origin, server, message);
                 }
@@ -395,12 +461,15 @@ impl Core {
             while let Some(token) = self.dirty.pop() {
                 self.flush(token);
             }
+            self.settle_streams();
             #[cfg(feature = "mistakes")]
             self.audit();
         }
+        self.say_goodbye();
+        Ok(())
     }
 
-    fn event(&mut self, data: u64, events: u32) {
+    pub fn event(&mut self, data: u64, events: u32) {
         let (kind, token) = Token::unpack(data);
         let (readable, writable, hangup) =
             (events & (sys::IN | sys::HANGUP) != 0, events & sys::OUT != 0, events & sys::HANGUP != 0);
@@ -481,7 +550,8 @@ impl Core {
     /// Lets everyone in, also where there was no room for a while.
     pub fn open_doors(&mut self) -> Result<()> {
         for (at, door) in self.doors.iter().enumerate() {
-            self.epoll.change(door, sys::WHILE_IN, Token::fixed(at).pack(DOOR))?;
+            self.epoll.remove(door);
+            self.epoll.add(door, sys::WHILE_IN, Token::fixed(at).pack(DOOR))?;
         }
         Ok(())
     }
@@ -500,13 +570,56 @@ impl Core {
         self.timers.push(Reverse((at, kind, Token::default())));
     }
 
+    /// Finds the timer of something that has one of its own.
+    fn with_timer<T>(&mut self, kind: u64, token: Token, what: impl FnOnce(&mut Timer) -> T) -> Option<T> {
+        let timer = match kind {
+            FLOW => &mut self.flows.get(token)?.timer,
+            APP => &mut self.pipes.get(token)?.timer,
+            CONN => &mut self.conns.get(token)?.timer,
+            SESSION4 => &mut self.sessions.get(token)?.timer,
+            ASK => &mut self.asks.get(token)?.timer,
+            LOOKUP => &mut self.lookups.get(token)?.timer,
+            BUS => self.buses.get(token)?.timer(),
+            KCP => &mut self.kcps.get(token)?.timer,
+            STREAM => return Some(self.streams.get(token)?.change(|stream| what(&mut stream.timer))),
+            _ => return None,
+        };
+        Some(what(timer))
+    }
+
+    /// When something has to happen next. What has become less urgent by now does not wake us.
+    fn next_time(&mut self) -> Option<u64> {
+        loop {
+            let &Reverse((at, kind, token)) = self.timers.peek()?;
+            if matches!(kind, SWEEP | GROUP | DOOR) {
+                return Some(at);
+            }
+            let next = self.with_timer(kind, token, |timer| {
+                let next = timer.next().filter(|_| timer.armed == at);
+                if timer.armed == at {
+                    timer.armed = next.map_or(0, |next| next.max(at));
+                }
+                next
+            });
+            match next.flatten() {
+                Some(next) if next <= at => return Some(at),
+                next => {
+                    self.timers.pop();
+                    if let Some(next) = next {
+                        self.timers.push(Reverse((next, kind, token)));
+                    }
+                }
+            }
+        }
+    }
+
     fn due(&mut self) {
         while let Some(&Reverse((at, kind, token))) = self.timers.peek() {
             if at > self.now {
                 return;
             }
             self.timers.pop();
-            let timer = match kind {
+            match kind {
                 SWEEP => {
                     self.sweep();
                     continue;
@@ -516,30 +629,32 @@ impl Core {
                     continue;
                 }
                 DOOR => {
-                    let door = &self.doors[token.index as usize];
-                    let _ = self.epoll.change(door, sys::WHILE_IN, token.pack(DOOR));
+                    let _ = self.epoll.add(&self.doors[token.index as usize], sys::WHILE_IN, token.pack(DOOR));
                     continue;
                 }
-                FLOW => self.flows.get(token).map(|flow| &mut flow.timer),
-                APP => self.pipes.get(token).map(|pipe| &mut pipe.timer),
-                CONN => self.conns.get(token).map(|conn| &mut conn.timer),
-                SESSION4 => self.sessions.get(token).map(|session| &mut session.timer),
-                ASK => self.asks.get(token).map(|ask| &mut ask.timer),
-                LOOKUP => self.lookups.get(token).map(|lookup| &mut lookup.timer),
-                BUS => self.buses.get(token).map(Bus::timer),
-                KCP => self.kcps.get(token).map(|kcp| &mut kcp.timer),
-                _ => None,
-            };
-            // Something else may have become more urgent since.
-            let Some(timer) = timer.filter(|timer| timer.armed == at) else { continue };
-            timer.armed = 0;
-            let over = timer.deadline != 0 && timer.deadline <= self.now;
-            let wakes = timer.wake != 0 && timer.wake <= self.now;
-            if wakes {
-                timer.wake = 0;
+                STREAM => {
+                    self.tick_stream(token, at);
+                    continue;
+                }
+                _ => {}
             }
-            if let Some(next) = timer.next().filter(|_| !over) {
-                timer.armed = next;
+            let now = self.now;
+            let state = self.with_timer(kind, token, |timer| {
+                // Something else may have become more urgent since.
+                if !timer.rings(at) {
+                    return None;
+                }
+                let over = timer.deadline != 0 && timer.deadline <= now;
+                let wakes = timer.wake != 0 && timer.wake <= now;
+                if wakes {
+                    timer.wake = 0;
+                }
+                let next = timer.next().filter(|_| !over);
+                timer.armed = next.unwrap_or(0);
+                Some((over, wakes, next))
+            });
+            let Some((over, wakes, next)) = state.flatten() else { continue };
+            if let Some(next) = next {
                 self.timers.push(Reverse((next, kind, token)));
             }
             match (kind, over) {
@@ -593,6 +708,10 @@ impl Core {
         }
         // The kernel gets back what a busy time has needed.
         self.clients.shrink_to(64);
+        self.places.shrink_to(64);
+        if let Some(device) = &self.device {
+            device.tidy();
+        }
         self.batch = None;
         sys::give_back(&mut self.inbox);
         sys::give_back(&mut self.wire);
@@ -604,8 +723,11 @@ impl Core {
 
     fn knock(&mut self, at: usize) {
         let door = &self.doors[at];
-        if door.datagrams {
-            return self.collect(at);
+        match door.kind {
+            Kind::Device => return self.read_packets(),
+            Kind::End => return self.leaves = true,
+            _ if door.datagrams => return self.collect(at),
+            _ => {}
         }
         for _ in 0..64 {
             let door = &self.doors[at];
@@ -628,15 +750,18 @@ impl Core {
                     ) =>
                 {
                     note!(Error, "no room for more connections: {error}");
-                    let token = Token::fixed(at);
-                    let _ = self.epoll.change(door, 0, token.pack(DOOR));
-                    self.timers.push(Reverse((self.now + NO_ROOM, DOOR, token)));
-                    return;
+                    return self.close_door(at);
                 }
                 // It was closed before we got to it.
                 Err(_) => {}
             }
         }
+    }
+
+    /// Nobody comes in here for a moment.
+    pub fn close_door(&mut self, at: usize) {
+        self.epoll.remove(&self.doors[at]);
+        self.timers.push(Reverse((self.now + NO_ROOM, DOOR, Token::fixed(at))));
     }
 
     /// A connection of an app has come in.
@@ -665,7 +790,7 @@ impl Core {
             self.flows.release(token);
             return Err(anyhow!(error));
         }
-        let mut flow = Flow::new(token, Near::App(socket), at, client, target, self.now);
+        let mut flow = Flow::new(token, Near::App(Side::Socket(socket)), at, client, target, self.now);
         flow.stage = stage;
         self.flows.put(token, Box::new(flow));
         self.keep_clean();
