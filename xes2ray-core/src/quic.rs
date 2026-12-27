@@ -606,6 +606,13 @@ impl Quic {
         let _ = self.flush(now, &mut Vec::new());
     }
 
+    /// Whether the server confirms nothing, so that the library is about to ask it again. That question is so small that
+    /// somebody who does not know the connection any more says nothing.
+    pub fn is_late(&mut self, now: Instant) -> bool {
+        self.owed.is_some_and(|since| now >= since + self.connection.rtt())
+            && self.connection.poll_timeout().is_some_and(|at| at <= now)
+    }
+
     /// Asks the server for a sign of life.
     pub fn ping(&mut self) {
         self.connection.ping();

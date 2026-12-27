@@ -27,6 +27,15 @@ const PUSH: u64 = 1;
 /// Both sides may have one of these for their tables of fields.
 const TABLES: [u64; 2] = [2, 3];
 
+/// A frame that means nothing. The type is one of those that are for this.
+const FILLER: [u8; 42] = {
+    let mut frame = [0; 42];
+    (frame[0], frame[1]) = (0x21, 40);
+    frame
+};
+/// Some servers do not read them, and only have room for so many.
+const MOST_FILLERS: u16 = 1000;
+
 /// Tells a server that nobody reads a stream of an unknown type.
 const UNKNOWN_STREAM: u64 = 0x103;
 /// The most fields of an answer, as Chrome allows it.
@@ -175,6 +184,9 @@ pub struct H3 {
     /// life for the last time.
     pub beat: u64,
     beaten: u64,
+    /// How many [fillers](FILLER) the server has got, and what there was no room for of the last one.
+    fillers: u16,
+    filler: Bytes,
     /// How much the server may send on all streams and on one of them before somebody takes it.
     windows: (u64, u64),
     /// There are no requests any more. New streams carry only what somebody says.
@@ -201,6 +213,8 @@ impl H3 {
             hears: false,
             beat: carrier.beat,
             beaten: 0,
+            fillers: 0,
+            filler: Bytes::new(),
             windows: carrier.windows,
             is_plain: false,
         }
@@ -224,6 +238,18 @@ impl H3 {
         }
         self.quic = Some(quic);
         Ok(())
+    }
+
+    /// Makes the question larger that the library is [about to ask](Quic::is_late). A server that has begun again only
+    /// tells us that it does not know the connection if that takes less than it has got from us.
+    fn fill(&mut self) {
+        let Some(quic) = self.quic.as_mut().filter(|_| self.fillers < MOST_FILLERS) else { return };
+        if self.filler.is_empty() {
+            self.filler = Bytes::from_static(&FILLER);
+            self.fillers += 1;
+        }
+        // Our stream for settings, which is the first one.
+        quic.write(StreamId::new(Side::Client, Dir::Uni, 0), &mut self.filler);
     }
 
     pub fn quic(&mut self) -> Result<&mut Quic> {
@@ -390,6 +416,9 @@ impl Core {
         }
         let (mut lost, mut is_free, mut free) = (None, false, Vec::new());
         let h3 = conn.h3();
+        if h3.quic()?.is_late(now) {
+            h3.fill();
+        }
         let quic = h3.quic.as_mut().context(GONE)?;
         quic.tick(now);
         // It may have told us something that leads to an answer.

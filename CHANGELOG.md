@@ -1,5 +1,11 @@
 # Thay đổi
 
+## 0.6.0
+
+- **Chế độ TUN và VPN nhẹ hơn:** lõi tự đọc từng gói tin từ card mạng ảo. Chương trình đứng giữa (hev-socks5-tunnel) không còn trong gói cài.
+- **Máy chủ khởi động lại giữa lúc đang kết nối:** app không còn phải chờ khoảng 4 giây ở một kết nối kẹt trong khi kết nối khác đã sẵn sàng.
+- **Mạng hay rớt gói:** khi gói xin kết nối tới máy chủ bị mất, lõi thử lại sau 0,3 giây thay vì 1 giây.
+
 ## 0.5.0
 
 - **Trong app không còn Xray.** Mọi kết nối chạy bằng XES2Ray Core, và mục Cài đặt → Lõi không còn nữa. Gói cài cho `arm64-v8a` từ 17 MB còn 4 MB.
