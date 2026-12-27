@@ -746,7 +746,8 @@ def hotspot(link):
         print("this Android does not share its network in the emulator")
     elif step("Android shares its network", (laptop := Laptop()).connects(), lambda: laptop.state()):
         step("without the proxy the laptop does not reach the hidden host", GREETING not in laptop.fetch("tcp", ADDRESS))
-        for mode in ("TPROXY", *OTHERS[:2]):
+        # What needs a newer kernel takes the first one here.
+        for mode in ("TPROXY", *OTHERS[:2], *["BPF2SOCKS"][: KERNEL >= (5, 2)]):
             attempt(with_laptop, mode, laptop)
     attempt(with_server_nearby, link)
 
