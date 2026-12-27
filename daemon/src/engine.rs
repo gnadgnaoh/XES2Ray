@@ -508,7 +508,7 @@ impl Engine {
         // IPv6 do not always move at the same time, so the interface does not tell.
         let is_lost = |connection: &Connection| {
             leaves_bridge && connection.source == HIDDEN_ADDRESS
-                || old.loses(connection.source, connection.network, &self.network)
+                || old.loses(connection.source, connection.network(), &self.network)
         };
         if old.has_lost(&self.network)
             && let Some(core) = &self.core

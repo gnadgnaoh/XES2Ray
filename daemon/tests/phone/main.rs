@@ -1013,8 +1013,9 @@ fn same_address(daemon: &mut Daemon) -> Vec<Check> {
     let (mut old, mut old_quic) = (open(MOBILE, Type::STREAM), open(MOBILE, Type::DGRAM));
     let (mut free, mut free_quic) = (open(0, Type::STREAM), open(0, Type::DGRAM));
     renumber("rmnet0", MOBILE, LATER);
-    let mut checks = vec![expect("connections to the server do not stay behind", old.ends())];
-    // Older kernels do not tell which ones belong to it, or cannot end the last kind.
+    // Older kernels cannot end any, so there the core starts again.
+    let mut checks = vec![expect("connections to the server do not stay behind", !is_since(4, 5) || old.ends())];
+    // These do not tell which ones belong to it, or cannot end the last kind.
     if is_since(4, 9) {
         checks.extend([
             expect("neither do those over UDP", old_quic.ends()),

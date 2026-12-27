@@ -25,6 +25,7 @@ use crate::core::USER;
 use crate::diag::{self, Connection};
 use crate::firewall::PROTECTED;
 use crate::names::{Kind, Source, ask, found};
+use crate::route::EXPLICIT;
 use crate::{android, sys};
 
 const MODE: &str = "private_dns_mode";
@@ -89,7 +90,10 @@ const FIRST_BREAK: Duration = Duration::from_secs(10);
 const LONGEST: Duration = Duration::from_secs(600);
 
 /// The port of a provider.
-pub const DNS_OVER_TLS: u16 = 853;
+const DNS_OVER_TLS: u16 = 853;
+
+/// The users that own Android's sockets for that, depending on its version.
+const RESOLVER: [u32; 2] = [0, 1051];
 
 /// Something is different now.
 enum News {
@@ -154,7 +158,13 @@ pub fn is_try(connection: &Connection) -> bool {
 
 /// Ends all tries of Android. What this prints gets into the log.
 pub fn forget() -> Result<()> {
-    println!("{} tries end", diag::close(is_try)?);
+    const OWN: u32 = EXPLICIT | PROTECTED;
+    // With bpf2socks they lead to that, but they still have the mark of Android's own sockets.
+    let is_own = |connection: &Connection| {
+        RESOLVER.contains(&connection.uid) && connection.mark.is_some_and(|mark| mark & OWN == OWN)
+    };
+    let count = diag::close(|connection| is_try(connection) || is_own(connection))?;
+    println!("{count} tries end");
     Ok(())
 }
 

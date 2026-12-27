@@ -49,9 +49,9 @@ fn close_all(protocol: i32, states: u32, chosen: impl Fn(&Connection) -> bool) -
     for family in Family::BOTH {
         let list = netlink.list(|| Request::new(SOCK_DIAG_BY_FAMILY, 0, &request(protocol, family, states)))?;
         for connection in list.iter().filter_map(|one| Connection::of(&one.body)).filter(&chosen) {
-            let Connection { id, uid, source, port, answered, network } = connection;
+            let Connection { id, uid, source, port, answered, mark } = connection;
             debug!(
-                "a connection of user {uid} from {source} to port {port} ends, answered: {answered}, network {network:?}"
+                "a connection of user {uid} from {source} to port {port} ends, answered: {answered}, mark {mark:x?}"
             );
             let mut body = request(protocol, family, u32::MAX);
             body[REQUEST_ID..].copy_from_slice(&id);
@@ -87,8 +87,8 @@ pub struct Connection {
     pub port: u16,
     /// Otherwise it has only been tried so far.
     pub answered: bool,
-    /// Android's number for the network it belongs to, or zero. Kernels before 4.9 may not tell.
-    pub network: Option<u32>,
+    /// Kernels before 4.9 may not tell.
+    pub mark: Option<u32>,
 }
 
 impl Connection {
@@ -105,13 +105,20 @@ impl Connection {
         };
         let port = u16::from_be_bytes([id[2], id[3]]);
         let mark = attributes(body, ANSWER).find(|(kind, _)| *kind == MARK).map(|(_, mark)| number(mark));
-        let network = mark.map(|mark| mark & NET_ID);
-        Some(Self { id, uid: u32_at(body, 64), source, port, answered: body[1] != SYN_SENT, network })
+        let answered = body[1] != SYN_SENT;
+        Some(Self { id, uid: u32_at(body, 64), source: source.to_canonical(), port, answered, mark })
+    }
+
+    /// Android's number for the network it belongs to, or zero.
+    pub fn network(&self) -> Option<u32> {
+        self.mark.map(|mark| mark & NET_ID)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv6Addr;
+
     use super::*;
     use crate::netlink::put;
 
@@ -131,11 +138,19 @@ mod tests {
     fn connections_tell_whose_they_are() {
         let mut message = message(0);
         let connection = Connection::of(&message).unwrap();
-        let Connection { uid, source, port, answered, network, .. } = connection;
+        let Connection { uid, source, port, answered, .. } = connection;
         assert_eq!((uid, source.to_string().as_str(), port, answered), (8642, "10.0.2.15", 443, true));
-        assert_eq!(network, None);
+        assert_eq!(connection.network(), None);
         put(&mut message, MARK, &0x000c_0064u32.to_ne_bytes());
-        assert_eq!(Connection::of(&message).unwrap().network, Some(100));
+        assert_eq!(Connection::of(&message).unwrap().network(), Some(100));
+    }
+
+    #[test]
+    fn a_socket_for_ipv6_may_use_ipv4() {
+        let mut message = message(0);
+        message[0] = libc::AF_INET6 as u8;
+        message[8..24].copy_from_slice(&"::ffff:10.0.2.15".parse::<Ipv6Addr>().unwrap().octets());
+        assert_eq!(Connection::of(&message).unwrap().source.to_string(), "10.0.2.15");
     }
 
     #[test]
