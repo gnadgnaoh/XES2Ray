@@ -115,9 +115,10 @@ def find(name, limit=20):
         if named(seen, "isn't responding") and (wait := named(seen, "Wait")):
             # The emulator is slow, and Android itself does not stand that.
             shell("input tap %d %d" % wait.middle)
-        elif (window := named(seen, " stopp")) and (close := named(seen, "Close app")) and "XES2Ray" not in "".join(window.names):
-            # An app that came with Android has crashed.
-            shell("input tap %d %d" % close.middle)
+        elif (window := named(seen, " stopp")) and "XES2Ray" not in "".join(window.names) \
+                and (button := named(seen, "Close app") or named(seen, "Open app again")):
+            # An app that came with Android has crashed. The first time there is no button for closing it.
+            shell("input tap %d %d" % button.middle if "Close app" in button.names else "input keyevent BACK")
         elif time.monotonic() > end:
             return None
 
