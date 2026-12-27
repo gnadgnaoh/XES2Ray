@@ -87,8 +87,16 @@ static SERVERS: OnceLock<[u32; 2]> = OnceLock::new();
 
 /// Has server a stop answering, or go on.
 pub fn freeze_server(frozen: bool) {
-    let signal = if frozen { "STOP" } else { "CONT" };
-    run(&format!("kill -{signal} {}", SERVERS.get().unwrap()[0]));
+    let (signal, server) = (if frozen { "STOP" } else { "CONT" }, SERVERS.get().unwrap()[0]);
+    run(&format!("kill -{signal} {server}"));
+    // The others go on until the first of its threads has noticed that.
+    let is_frozen = || {
+        let mut threads = fs::read_dir(format!("/proc/{server}/task")).unwrap().flatten();
+        threads.all(|thread| fs::read_to_string(thread.path().join("stat")).is_ok_and(|stat| stat.contains(") T ")))
+    };
+    while frozen && !is_frozen() {
+        thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// Two control groups, for the phone and for everyone else.
