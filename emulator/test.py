@@ -636,6 +636,8 @@ def with_tproxy():
     step("all of that with the same core", cores() == before, programs)
     follows_networks()
 
+    # Android 8 crashes if it gives up a network that netd has forgotten.
+    until(lambda: "lingering{true}" not in shell("dumpsys connectivity"), 40)
     root("setprop ctl.restart netd")
     time.sleep(3)
     # Android has to find its networks again, for which old versions need longer.
@@ -944,9 +946,11 @@ def record_traffic():
 
 
 def is_from_debugger(crash, log):
-    """In the emulator with version 13 Android's own code for debuggers crashes when processes start."""
+    """In the emulator Android's own code for debuggers (version 13) and profilers (14) crashes every now and then
+    when a process starts."""
     process = re.search(r"Fatal signal .* pid (\d+)", crash)
-    return bool(process and re.search(rf"\bpid: {process[1]}, tid: .*(?:\n.*){{0,60}}libadbconnection", log))
+    tools = "libadbconnection|libperfetto_hprof"
+    return bool(process and re.search(rf"\bpid: {process[1]}, tid: .*(?:\n.*){{0,60}}(?:{tools})", log))
 
 
 def look_at_logs():
