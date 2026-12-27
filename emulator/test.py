@@ -97,6 +97,7 @@ KERNEL = tuple(map(int, re.match(r"(\d+)\.(\d+)", shell("uname -r")).groups()))
 class Node:
     def __init__(self, node):
         self.names = [node.get("text"), node.get("content-desc")]
+        self.package = node.get("package")
         left, top, right, bottom = map(int, re.findall(r"\d+", node.get("bounds")))
         self.middle = (left + right) // 2, (top + bottom) // 2
 
@@ -128,10 +129,11 @@ def find(name, limit=20):
         if named(seen, "isn't responding") and (wait := named(seen, "Wait")):
             # The emulator is slow, and Android itself does not stand that.
             shell("input tap %d %d" % wait.middle)
-        elif (window := named(seen, " stopp")) and "XES2Ray" not in "".join(window.names) \
-                and (button := named(seen, "Close app") or named(seen, "Open app again")):
+        elif (window := named(seen, " stopp")) and window.package == "android" \
+                and "XES2Ray" not in "".join(window.names):
             # An app that came with Android has crashed. The first time there is no button for closing it.
-            shell("input tap %d %d" % button.middle if "Close app" in button.names else "input keyevent BACK")
+            button = named(seen, "Close app")
+            shell("input tap %d %d" % button.middle if button else "input keyevent BACK")
         elif time.monotonic() > end:
             return None
 
@@ -210,7 +212,7 @@ def open_app():
         shell(f"am start -W {APP}/.MainActivity")
         time.sleep(3)
         front = shell("dumpsys window | grep mCurrentFocus")
-        if "Not Responding" in front:
+        if re.search("Not Responding|Application Error", front):
             # Whoever looks for something also gets rid of that.
             find(APP, 1)
         return APP in front
@@ -555,8 +557,21 @@ def reports(mode, *more):
     shell("input keyevent BACK")
 
 
+def telephony():
+    """What Android's telephony has to say about its network."""
+    telephony.count += 1
+    file = RESULTS / f"telephony-{telephony.count:02}.txt"
+    file.write_text(adb("logcat", "-b", "radio", "-d"))
+    return "\n".join([*file.read_text().splitlines()[-40:], f"There is more in {file.name}"])
+
+
+telephony.count = 0
+
+
 def follows_networks():
+    before = network()
     wifi("disable")
+    step("there is a mobile network", until(lambda: network() not in (None, before)), telephony)
     step("it follows to the mobile network", until(is_proxied), situation)
     # It comes back with the same address, but Android leads nothing there that belongs to the one before.
     before = network()
