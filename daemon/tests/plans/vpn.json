@@ -1,6 +1,6 @@
 {
   "a": {
-    "id": "8481faa5f69c1007",
+    "id": "ef1da4198d31727d",
     "name": "a",
     "config": {
       "log": {
@@ -120,14 +120,9 @@
       },
       "inbounds": [
         {
-          "tag": "socks",
-          "listen": "127.0.0.1",
-          "port": 1,
-          "protocol": "socks",
-          "settings": {
-            "auth": "noauth",
-            "udp": true
-          },
+          "tag": "tun",
+          "protocol": "tun",
+          "settings": {},
           "sniffing": {
             "enabled": true,
             "destOverride": [
@@ -305,7 +300,7 @@
     "autostart": false
   },
   "b": {
-    "id": "65c664c494cd32e4",
+    "id": "902b6d3b3f0e430b",
     "name": "b",
     "config": {
       "log": {
@@ -425,14 +420,9 @@
       },
       "inbounds": [
         {
-          "tag": "socks",
-          "listen": "127.0.0.1",
-          "port": 1,
-          "protocol": "socks",
-          "settings": {
-            "auth": "noauth",
-            "udp": true
-          },
+          "tag": "tun",
+          "protocol": "tun",
+          "settings": {},
           "sniffing": {
             "enabled": true,
             "destOverride": [
@@ -610,7 +600,7 @@
     "autostart": false
   },
   "named": {
-    "id": "b1cc898606689c68",
+    "id": "9c1f0e47fd91d91d",
     "name": "named",
     "config": {
       "log": {
@@ -731,14 +721,9 @@
       },
       "inbounds": [
         {
-          "tag": "socks",
-          "listen": "127.0.0.1",
-          "port": 1,
-          "protocol": "socks",
-          "settings": {
-            "auth": "noauth",
-            "udp": true
-          },
+          "tag": "tun",
+          "protocol": "tun",
+          "settings": {},
           "sniffing": {
             "enabled": true,
             "destOverride": [
@@ -921,7 +906,7 @@
     "autostart": false
   },
   "careful": {
-    "id": "1d256104d8de12c9",
+    "id": "25febe2e24335d8f",
     "name": "a",
     "config": {
       "log": {
@@ -1043,14 +1028,9 @@
       },
       "inbounds": [
         {
-          "tag": "socks",
-          "listen": "127.0.0.1",
-          "port": 1,
-          "protocol": "socks",
-          "settings": {
-            "auth": "noauth",
-            "udp": true
-          },
+          "tag": "tun",
+          "protocol": "tun",
+          "settings": {},
           "sniffing": {
             "enabled": true,
             "destOverride": [
@@ -1233,7 +1213,7 @@
     "autostart": false
   },
   "pair": {
-    "id": "04c80668998c154f",
+    "id": "e76b840b65bf6ef6",
     "name": "a",
     "config": {
       "log": {
@@ -1353,14 +1333,9 @@
       },
       "inbounds": [
         {
-          "tag": "socks",
-          "listen": "127.0.0.1",
-          "port": 1,
-          "protocol": "socks",
-          "settings": {
-            "auth": "noauth",
-            "udp": true
-          },
+          "tag": "tun",
+          "protocol": "tun",
+          "settings": {},
           "sniffing": {
             "enabled": true,
             "destOverride": [
