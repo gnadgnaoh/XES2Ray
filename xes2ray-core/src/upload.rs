@@ -159,6 +159,11 @@ impl Core {
                 }
                 return Ok(());
             }
+            if packets && !flow.posts.is_empty() && !flow.is_urgent() && self.said.is_full() {
+                // It goes on when the server has confirmed one of them.
+                conn.wait(flow);
+                return Ok(());
+            }
             if packets && self.now < flow.next && flow.available() < MUCH {
                 flow.timer.wake = flow.next;
                 self.arm(&mut flow.timer, FLOW, flow.token);
@@ -296,14 +301,13 @@ impl Core {
         // Only streams can tell that this was all.
         let is_something = count > 0 || !flow.head.is_empty() || flow.uploaded && is_stream;
         // What may have to be said again will be encrypted right where it lies.
-        let may_repeat = (packets || flow.sent.is_some()) && self.said.has_room(count);
+        let may_repeat = packets || flow.sent.is_some() && self.begun.has_room(count);
         let words = if may_repeat { self.gather(layout, count) } else { Vec::new() };
         self.has_sent(flow, &words, count);
         if is_something {
-            let is_part = packets && may_repeat;
-            let words = if is_part && !flow.head.is_empty() { [&flow.head[..], &words].concat() } else { words };
+            let words = if packets && !flow.head.is_empty() { [&flow.head[..], &words].concat() } else { words };
             self.send(conn, flow, http, count, layout)?;
-            if is_part {
+            if packets {
                 flow.remember(Words::keep(words.into(), &self.said));
             }
         }

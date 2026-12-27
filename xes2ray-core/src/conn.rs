@@ -74,6 +74,8 @@ pub const PLAIN_STREAMS: usize = 1024;
 const LONGEST_CHAIN: usize = 8;
 /// How often a flow may look for another connection, how long it waits before that, and how long it tries.
 pub const MOVES: u8 = 5;
+/// The same if servers say that they have not looked at what it has said.
+pub const PATIENT: u8 = 15;
 pub const PAUSE: u64 = 200;
 const PATIENCE: u64 = 5_000;
 

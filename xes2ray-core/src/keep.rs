@@ -9,8 +9,8 @@ use bytes::Bytes;
 
 use crate::slab::Token;
 
-/// How much is kept altogether.
-const MOST: usize = 4 << 20;
+/// How much is kept altogether. Uploads that have something on their way already wait when there is more.
+const MOST: usize = 8 << 20;
 /// Buffers of this size are used again, because the kernel takes its time for so much new memory.
 const LARGE: usize = 32 << 10;
 /// So many of them.
@@ -26,6 +26,11 @@ pub struct Store {
 }
 
 impl Store {
+    /// Whether nobody should add to it who can wait.
+    pub fn is_full(&self) -> bool {
+        self.used.get() >= MOST
+    }
+
     /// Whether so much more can be kept.
     pub fn has_room(&self, more: usize) -> bool {
         self.used.get() + more <= MOST
@@ -71,14 +76,9 @@ impl Share {
         Self { size: 0, store: store.clone() }
     }
 
-    /// Returns whether there is room for so much more.
-    fn grow(&mut self, more: usize) -> bool {
-        let has_room = self.store.has_room(more);
-        if has_room {
-            self.store.used.set(self.store.used.get() + more);
-            self.size += more;
-        }
-        has_room
+    fn grow(&mut self, more: usize) {
+        self.store.used.set(self.store.used.get() + more);
+        self.size += more;
     }
 }
 
@@ -95,11 +95,10 @@ pub struct Words {
 }
 
 impl Words {
-    /// None if there is no room for it.
-    pub fn keep(data: Bytes, store: &Rc<Store>) -> Option<Self> {
+    pub fn keep(data: Bytes, store: &Rc<Store>) -> Self {
         let mut share = Share::new(store);
-        let has_room = share.grow(data.len());
-        has_room.then_some(Self { data, share })
+        share.grow(data.len());
+        Self { data, share }
     }
 }
 
@@ -114,7 +113,7 @@ pub struct Post {
     pub number: u32,
     /// The connection and the stream that it went to. None if it is confirmed, or has to be said again.
     pub place: Option<(Token, u32)>,
-    /// Nothing if it is confirmed, or if nobody can say it again.
+    /// Nothing if it is confirmed.
     pub words: Option<Words>,
     /// How often it was lost.
     pub tries: u8,
@@ -151,8 +150,9 @@ impl Sent {
 
     /// Returns whether there is room for so much more.
     pub fn add(&mut self, words: &[u8]) -> bool {
-        let has_room = self.share.grow(words.len());
+        let has_room = self.share.store.has_room(words.len());
         if has_room {
+            self.share.grow(words.len());
             self.words.extend_from_slice(words);
         }
         has_room
@@ -174,10 +174,12 @@ mod tests {
         let mut sent = Sent::new(&store);
         assert!(sent.add(b"hello ") && sent.add(b"there") && store.used.get() == 11);
         let words = Words::keep(vec![0; MOST - 20].into(), &store);
-        assert!(words.is_some() && !store.has_room(10) && store.has_room(9));
-        assert!(Words::keep(vec![0; 10].into(), &store).is_none() && !sent.add(&[0; 10]));
-        assert_eq!((sent.take(), store.used.get()), (b"hello there".to_vec(), MOST - 20));
-        drop((words, sent));
+        assert!(!store.has_room(10) && store.has_room(9) && !store.is_full() && !sent.add(&[0; 10]));
+        // A part of an upload is kept in any case.
+        let more = Words::keep(vec![0; 10].into(), &store);
+        assert!(store.is_full() && !store.has_room(0));
+        assert_eq!((sent.take(), store.used.get(), store.is_full()), (b"hello there".to_vec(), MOST - 10, false));
+        drop((words, more, sent));
         assert_eq!(store.used.get(), 0);
     }
 
@@ -190,10 +192,10 @@ mod tests {
             buffer.resize(size, 7);
             let place = buffer.as_ptr();
             let data = Bytes::from(buffer);
-            let words = Words::keep(data.slice(5..), &store).unwrap();
+            let words = Words::keep(data.slice(5..), &store);
             drop(words);
             assert!(store.spare.borrow().is_empty(), "somebody else still needs it");
-            let words = Words::keep(data, &store).unwrap();
+            let words = Words::keep(data, &store);
             assert_eq!(words.data.len(), size);
             drop(words);
             let buffer = store.buffer(LARGE);

@@ -182,6 +182,8 @@ pub struct Core {
     pub held: usize,
     /// How much is kept of what servers have not confirmed.
     pub said: Rc<Store>,
+    /// The first words of flows that may begin again.
+    pub begun: Rc<Store>,
     pub random: SystemRandom,
     seed: u64,
     /// When we have made mistakes.
@@ -332,6 +334,7 @@ impl Core {
             found: Vec::new(),
             held: 0,
             said: Rc::default(),
+            begun: Rc::default(),
             random,
             seed: u64::from_ne_bytes(seed) | 1,
             mistakes: Vec::new(),

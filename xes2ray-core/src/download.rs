@@ -8,7 +8,7 @@ use std::mem;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use crate::config::Transport;
-use crate::conn::{Conn, Kind, MOVES, Role};
+use crate::conn::{Conn, Kind, PATIENT, Role};
 use crate::core::{CONN, Core, FLOW};
 use crate::crypt::Found;
 use crate::flow::{Answer, Flow, Near};
@@ -24,8 +24,6 @@ use crate::{note, tls, ws};
 const LONGEST_ANSWER: usize = 16 << 10;
 /// The most fields of an answer.
 const FIELDS: usize = 256 << 10;
-/// How often a part of an upload is said again that servers have not looked at.
-const PATIENT: u8 = 10;
 
 /// Leaves out the header in front of the answer. Returns the first part with something else.
 fn skip(answer: &mut Answer, parts: &mut [libc::iovec]) -> Result<usize> {
@@ -638,7 +636,7 @@ impl Core {
         let stays = !flow.may_move(conn, true)
             && match role {
                 Role::Upload => flow.lose(conn.token, stream, PATIENT),
-                Role::Answer if flow.moves < MOVES => {
+                Role::Answer if flow.moves < PATIENT => {
                     (flow.moves, flow.stream) = (flow.moves + 1, 0);
                     self.find_answer(&mut flow).is_ok()
                 }

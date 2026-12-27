@@ -3,6 +3,7 @@
 ## 0.4.3
 
 - **Hotspot ở chế độ TUN:** khi hotspot dùng một mạng khác với mạng của điện thoại, ví dụ nhà mạng bắt dùng APN riêng, tên miền mà máy bắt hotspot hỏi không còn đi thẳng ra ngoài.
+- **Tải lên qua CDN:** khi có nhiều dữ liệu đang tải lên cùng lúc mà CDN đóng đúng kết nối đó, một số lượt tải lên vẫn bị đứt giữa chừng. Lõi giờ luôn giữ lại phần chưa được xác nhận để gửi lại.
 
 ## 0.4.2
 

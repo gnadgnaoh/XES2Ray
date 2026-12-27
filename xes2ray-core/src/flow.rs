@@ -12,7 +12,7 @@ use bytes::Bytes;
 use socket2::SockRef;
 
 use crate::config::{Finds, Mode, Server};
-use crate::conn::{Conn, MOVES};
+use crate::conn::{Conn, MOVES, PATIENT};
 use crate::core::{CONN, Core, FLOW, Timer};
 use crate::crypt::Crypt;
 use crate::keep::{Post, Sent, Words};
@@ -304,10 +304,10 @@ impl Flow {
     }
 
     /// Keeps what the part has said that is on its way since just now.
-    pub fn remember(&mut self, words: Option<Words>) {
+    pub fn remember(&mut self, words: Words) {
         let last = self.number.wrapping_sub(1);
         if let Some(post) = self.posts.iter_mut().rev().find(|post| post.number == last) {
-            post.words = words;
+            post.words = Some(words);
         }
     }
 
@@ -336,7 +336,9 @@ impl Flow {
         let has_two = self.server.as_ref().is_some_and(|server| server.down.is_some() || server.old_web.get());
         let most = if has_two { 2 } else { 1 };
         let is_fine = |sent: &Sent| sent.is_harmless && self.moves < most && !conn.ended;
-        let is_good = |sent: &Sent| self.moves < MOVES && (is_unheard || sent.words.is_empty() || is_fine(sent));
+        let is_good = |sent: &Sent| {
+            is_unheard && self.moves < PATIENT || self.moves < MOVES && sent.words.is_empty() || is_fine(sent)
+        };
         // An app tells once more that this was all.
         let is_over = self.downloaded || self.uploaded && !self.is_question() && !is_unheard;
         !(conn.is_final || is_over) && self.sent.as_ref().is_some_and(is_good)
@@ -996,7 +998,7 @@ impl Core {
         flow.server = Some(server);
         (flow.stage, flow.command, flow.since) = (Stage::Open, command, self.now);
         if flow.server.as_ref().is_some_and(|server| mux::is_rider(flow, server)) {
-            (flow.rides, flow.readable, flow.sent) = (true, true, Some(Sent::new(&self.said)));
+            (flow.rides, flow.readable, flow.sent) = (true, true, Some(Sent::new(&self.begun)));
             return self.board(flow);
         }
         self.start_again(flow, Vec::new())?;
@@ -1009,7 +1011,7 @@ impl Core {
         let server = flow.server.clone().context("there is no server")?;
         flow.head = if flow.is_question() { Vec::new() } else { header(&server, flow.command, &flow.target) };
         flow.put_back(sent);
-        flow.sent = Some(Sent::new(&self.said));
+        flow.sent = Some(Sent::new(&self.begun));
         flow.session = handshake::random()?;
         // The same as in a random UUID.
         flow.session[6] = flow.session[6] & 15 | 64;
@@ -1249,10 +1251,7 @@ mod tests {
             let is_last = conn == one;
             assert_eq!((flow.posts[0].place, flow.lose(conn, stream, 2)), (Some((conn, stream)), !is_last));
         }
-
-        // What nobody has kept is lost.
-        flow.posted(one, 9);
-        flow.remember(None);
-        assert_eq!((flow.posts.back().unwrap().number, flow.lose(one, 9, 2)), (3, false));
+        // Nobody knows of that one.
+        assert!(!flow.lose(one, 9, 2));
     }
 }
