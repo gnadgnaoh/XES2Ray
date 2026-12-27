@@ -768,9 +768,11 @@ def with_laptop(mode, laptop):
 
 def with_server_nearby(link):
     """To the phone 10.0.2.2 is this machine."""
+    open_app()
     open_link(link.replace(f"@{SERVER}:", "@10.0.2.2:").replace("Test%20server", "Server%20nearby"))
     # A message has the same words for a moment.
     time.sleep(10)
+    open_app()
     tap("Servers")
     tap("Server nearby")
     tap("Home")
