@@ -256,7 +256,9 @@ class Laptop:
         print(root(f"ip link set laptop netns {self.home} && ip link set {self.device} up").strip())
 
     def do(self, command, **options):
-        return root(f"{self.TOOLS} nsenter -t {self.home} -n sh -c {shlex.quote(command)}", **options)
+        """A real laptop is not one of the phone's processes, which bpf2socks all looks at. It only leaves out those
+        of its own group."""
+        return root(f"{self.TOOLS} nsenter -t {self.home} -n /system/xbin/su 0,8642 sh -c {shlex.quote(command)}", **options)
 
     def connects(self):
         """Android has to share its network again whenever it has started again."""
