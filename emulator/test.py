@@ -849,6 +849,10 @@ def look_at_logs():
         and "DeadSystemException" not in crash and not is_from_debugger(crash, log)
     ]
     step("nothing crashed", not ours, lambda: "\n".join(ours[:3]))
+    # The core goes on after a mistake of its own, so only its log shows that.
+    report = (RESULTS / f"report-{situation.count:02}.txt").read_text()
+    mistakes = [line for line in report.splitlines() if "] mistake: " in line]
+    step("the core has made no mistake", not mistakes, lambda: "\n".join(mistakes[:5]))
     compiled = re.findall(rf".*dex2oat *: .*--dex-file=/data/app/{APP}.*", log)
     step("only Android compiles the app", not compiled, lambda: "\n".join(compiled))
     denied = sorted({re.sub(r".*(avc: +denied)", r"\1", line) for line in log.splitlines() if "avc: " in line and re.search(r"xes2ray|libxray|bpf2socks|libhev", line)})

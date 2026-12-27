@@ -20,7 +20,7 @@ mod netd;
 mod vpn;
 mod world;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -154,7 +154,7 @@ fn main() -> ExitCode {
     if in_vpn() {
         vpn::serve();
     }
-    let mut test = Test { daemon: Daemon::connect(), failed: Vec::new() };
+    let mut test = Test { daemon: Daemon::connect(), failed: Vec::new(), mistakes: HashSet::new() };
     everything(&mut test);
     println!("\n{} on Linux {}", if test.failed.is_empty() { "all good" } else { "FAILED" }, kernel());
     for name in &test.failed {
@@ -1286,6 +1286,8 @@ fn ask(app: App, questions: &[(&str, &str, u16)], way: &str) -> Check {
 struct Test {
     daemon: Daemon,
     failed: Vec<String>,
+    /// Lines in which the core tells about a mistake of its own.
+    mistakes: HashSet<String>,
 }
 
 impl Test {
@@ -1295,7 +1297,16 @@ impl Test {
         }
         println!("{name}");
         let before = self.failed.len();
-        for (text, holds) in steps(&mut self.daemon) {
+        let mut checks = steps(&mut self.daemon);
+        // It goes on after that, so nothing else shows it.
+        let core = self.daemon.call("core", Value::Null).unwrap_or_default();
+        let mistakes = core.as_str().unwrap_or_default().lines().filter(|line| line.contains("] mistake: "));
+        for line in mistakes {
+            if self.mistakes.insert(line.to_owned()) {
+                checks.push(expect(format!("the core works as it should: {line}"), false));
+            }
+        }
+        for (text, holds) in checks {
             println!("  {} {text}", if holds { "ok  " } else { "FAIL" });
             if !holds {
                 self.failed.push(format!("{name}: {text}"));
