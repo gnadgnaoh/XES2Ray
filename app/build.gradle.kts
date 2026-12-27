@@ -34,7 +34,7 @@ android {
     val ours = key?.let {
         signingConfigs.create("ours") {
             storeFile = file(it)
-            storePassword = providers.environmentVariable("SIGNING_PASSWORD").get()
+            storePassword = providers.environmentVariable("SIGNING_PASSWORD").get().trim()
             keyAlias = "xes2ray"
             keyPassword = storePassword
         }

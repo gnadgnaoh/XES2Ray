@@ -19,4 +19,6 @@ local.properties
 /module/out/
 /xes2ray-core/target/
 /xes2ray-core/out/
+/release/
+/release.md
 __pycache__/

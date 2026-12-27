@@ -224,7 +224,7 @@ jobs:
           KEY: ${{ secrets.SIGNING_KEY }}
         if: env.KEY != ''
         run: |
-          base64 -d <<< "$KEY" > "$RUNNER_TEMP/key.p12"
+          base64 -d -i <<< "$KEY" > "$RUNNER_TEMP/key.p12"
           echo "SIGNING_KEY=$RUNNER_TEMP/key.p12" >> "$GITHUB_ENV"
       - run: ./gradlew :app:lintRelease :app:assembleRelease
         env:
@@ -235,6 +235,15 @@ jobs:
           test "$(unzip -l app-universal-release.apk | grep -c 'lib/.*/lib\(xes2ray-core\|xes2rayd\|bpf2socks\)\.so')" = 12
           for apk in *.apk; do "$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)/zipalign" -c -P 16 4 "$apk"; done
       - run: module/build.sh
+      # For a release. Without the key only someone who has it can do something with them.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages-${{ env.VERSION }}
+          path: |
+            app/build/outputs/apk/release/*.apk
+            module/out
+            xes2ray-core/out/*/symbols
+          retention-days: 3
       - uses: actions/cache/save@v6
         with:
           path: |

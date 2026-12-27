@@ -104,7 +104,9 @@ Mỗi ngày một lần, GitHub Actions xem [Xray-core](https://github.com/XTLS/
 
 ## Phát hành
 
-Đẩy một tag trùng với `versionName`, ví dụ `v1.0.0`. Workflow `Release` build lại từ đầu, kiểm tra chữ ký, rồi đăng APK của từng kiến trúc cùng module kèm mã SHA-256. Workflow cần khóa ký trong hai secret `SIGNING_KEY` và `SIGNING_PASSWORD`.
+Đổi `versionName` và `versionCode` trong `app/build.gradle.kts`, viết mục cùng tên trong `CHANGELOG.md`, rồi vào trang Actions → `Release` → `Run workflow`. Workflow kiểm tra khóa ký, build và thử lại từ đầu, rồi đăng APK của từng kiến trúc cùng module kèm mã SHA-256. Nó cần hai secret: `SIGNING_KEY` là tệp `.p12` ở dạng base64, `SIGNING_PASSWORD` là mật khẩu của tệp đó.
+
+Muốn đăng bằng tay thì tải `packages-…` trong kết quả của `Build`, giải nén vào thư mục này, ký từng APK bằng `apksigner`, rồi chạy `./release.sh`. Các tệp cần đăng nằm trong `release/`.
 
 ## Giới hạn đã biết
 
