@@ -25,7 +25,7 @@ use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::LazyLock;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs, thread};
 
 use serde_json::{Value, json};
@@ -866,9 +866,10 @@ fn server_over_quic(daemon: &mut Daemon) -> Vec<Check> {
     let sockets = config["outbounds"][0]["streamSettings"]["sockopt"].take();
     config["outbounds"][0]["streamSettings"] = with(over_quic(), json!({ "sockopt": sockets }));
     let result = daemon.start(with(plan(A), json!({ "config": config })));
-    // Where nobody can close connections over UDP, the core has to find out by itself. All kernels of Android
-    // since version 8 can, also older ones than this.
-    let patience = if is_since(4, 9) { BROWSER.patience } else { Duration::from_secs(20) };
+    // Where nobody can close connections over UDP, the core only finds out when someone needs one of them. All
+    // kernels of Android 8 can do that, also older ones than this.
+    let can_close = is_since(4, 9);
+    let patience = if can_close { BROWSER.patience } else { Duration::from_secs(20) };
     let mut old = Line::open(App { patience, ..BROWSER }, 80, Type::STREAM);
     let mut checks = vec![
         expect(format!("it works: {result:?}"), result.is_ok()),
@@ -879,7 +880,8 @@ fn server_over_quic(daemon: &mut Daemon) -> Vec<Check> {
     ];
     move_to(daemon, "wlan0");
     daemon.wait_for(|daemon| daemon.status()["interface"] == "wlan0");
-    checks.extend([expect("connections do not stay behind", old.ends()), all_go(BROWSER, A)]);
+    let ends = if can_close { old.ends() } else { old.ask() != LOST };
+    checks.extend([expect("connections do not stay behind", ends), all_go(BROWSER, A)]);
     move_to(daemon, "rmnet0");
     daemon.wait_for(|daemon| daemon.status()["interface"] == "rmnet0");
     checks.extend([all_go(BROWSER, A), expect("back again", daemon.start(plan(A)).is_ok()), all_go(BROWSER, A)]);
@@ -1285,6 +1287,12 @@ fn all_go(app: App, way: &str) -> Check {
     (format!("user {}: {text}", app.uid), holds)
 }
 
+/// As in the logs.
+fn time_of_day() -> String {
+    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    format!("{:02}:{:02}:{:02}", seconds / 3600 % 24, seconds / 60 % 60, seconds % 60)
+}
+
 /// Asks everything at once, as it takes a while to find out that there is no answer.
 fn ask(app: App, questions: &[(&str, &str, u16)], way: &str) -> Check {
     let answers = thread::scope(|scope| {
@@ -1312,6 +1320,7 @@ impl Test {
             return;
         }
         println!("{name}");
+        let began = time_of_day();
         let before = self.failed.len();
         let mut checks = steps(&mut self.daemon);
         // It goes on after that, so nothing else shows it.
@@ -1331,13 +1340,14 @@ impl Test {
         if self.failed.len() > before
             && let (Ok(log), Ok(core)) = (self.daemon.call("log", Value::Null), self.daemon.call("core", Value::Null))
         {
-            // The time comes first in each line.
-            let mut lines: Vec<_> =
-                [&log, &core].iter().flat_map(|log| log.as_str().unwrap_or_default().lines()).collect();
+            // The date and the time come first in each line.
+            let mut lines: Vec<_> = [&log, &core]
+                .iter()
+                .flat_map(|log| log.as_str().unwrap_or_default().lines())
+                .filter(|line| line.get(11..19).is_some_and(|time| time >= &*began))
+                .collect();
             lines.sort_by_key(|line| line.get(..26));
-            // Who only runs some parts looks for the reason.
-            let most = if env::var_os(PARTS).is_some() { usize::MAX } else { 40 };
-            println!("  the daemon's log:\n    {}", lines[lines.len().saturating_sub(most)..].join("\n    "));
+            println!("  the daemon's log:\n    {}", lines.join("\n    "));
         }
     }
 }

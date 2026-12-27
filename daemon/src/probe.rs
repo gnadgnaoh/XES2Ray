@@ -35,7 +35,15 @@ pub type Test = fn(Family, u32, u16) -> Verdict;
 /// Opens a connection as `user`. The core answers it no matter whether the server can be reached.
 pub fn tcp(family: Family, user: u32, port: u16) -> Verdict {
     let address = SocketAddr::new(address(family), port);
-    verdict(as_user(user, || TcpStream::connect_timeout(&address, LIMIT)).map(drop))
+    is_taken(as_user(user, || TcpStream::connect_timeout(&address, LIMIT)).map(drop))
+}
+
+/// Whoever ends a connection has taken it before. On a busy phone that is over by the time this looks.
+fn is_taken(result: io::Result<()>) -> Verdict {
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::ConnectionReset => Verdict::Works,
+        result => verdict(result),
+    }
 }
 
 /// Asks for a kind of DNS record that the core answers by itself.
@@ -78,4 +86,19 @@ fn as_user<T>(user: u32, action: impl FnOnce() -> T) -> T {
     let result = action();
     unsafe { libc::setfsuid(before as u32) };
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whoever_ends_a_connection_has_taken_it() {
+        let error = |number| Err(io::Error::from_raw_os_error(number));
+        assert_eq!(is_taken(Ok(())), Verdict::Works);
+        assert_eq!(is_taken(error(libc::ECONNRESET)), Verdict::Works);
+        assert!(matches!(is_taken(error(libc::ECONNREFUSED)), Verdict::Broken(_)));
+        assert_eq!(is_taken(error(libc::ETIMEDOUT)), Verdict::Broken("no answer".into()));
+        assert_eq!(is_taken(error(libc::ENETUNREACH)), Verdict::Unknown);
+    }
 }

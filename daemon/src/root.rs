@@ -265,9 +265,16 @@ impl Root {
         // cannot answer itself to the server that was the first. That must not be the one of the test.
         let udp_port = if policy.uses_bridge() { probe::PORT } else { 53 };
         let test = |(name, test, port): (&str, probe::Test, u16), family| {
-            let verdict = test(family, user, port);
-            debug!("{name} over {family:?} as user {user}: {verdict:?}");
-            verdict
+            let ask = || {
+                let verdict = test(family, user, port);
+                debug!("{name} over {family:?} as user {user}: {verdict:?}");
+                verdict
+            };
+            // On a busy phone one of them may come to nothing.
+            match ask() {
+                Verdict::Broken(_) => ask(),
+                verdict => verdict,
+            }
         };
         for probe in [("TCP", probe::tcp as _, probe::PORT), ("UDP", probe::udp as _, udp_port)] {
             let (name, ..) = probe;
