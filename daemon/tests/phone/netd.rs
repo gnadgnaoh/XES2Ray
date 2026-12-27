@@ -291,9 +291,13 @@ pub fn answer_questions(mut client: TcpStream) -> io::Result<()> {
 
 /// The port at which the daemon answers the questions of Xray about names.
 pub fn hidden_port() -> Option<u16> {
-    let list = fs::read_to_string("/proc/net/udp").unwrap();
     // The bytes of 127.86.0.1 are in the order of the computer.
     let place = format!("{:08X}:", u32::from_ne_bytes([127, 86, 0, 1]));
-    let port = list.lines().find_map(|line| line.split_whitespace().nth(1)?.strip_prefix(&place))?;
-    u16::from_str_radix(port, 16).ok()
+    // A socket may be missing in this list if others close while it is written.
+    (0..20).find_map(|_| {
+        thread::sleep(Duration::from_millis(10));
+        let list = fs::read_to_string("/proc/net/udp").unwrap();
+        let port = list.lines().find_map(|line| line.split_whitespace().nth(1)?.strip_prefix(&place))?;
+        u16::from_str_radix(port, 16).ok()
+    })
 }

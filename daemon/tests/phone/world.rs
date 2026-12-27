@@ -487,13 +487,20 @@ pub fn current_network() -> (u32, IpAddr) {
 pub fn default_network(name: &str) {
     let current = NETWORKS.iter().position(|network| network.0 == name).unwrap();
     CURRENT.store(current, Ordering::Relaxed);
-    let table = NETWORKS[current].2;
+    share_network(name);
+    lead("pref 31000 fwmark 0x0/0xffff iif lo", name);
+}
+
+/// Which of them clients of the hotspot use. Mostly it is the same.
+pub fn share_network(name: &str) {
+    lead("pref 21000 iif wlan1", name);
+}
+
+fn lead(rule: &str, name: &str) {
+    let table = NETWORKS.iter().find(|network| network.0 == name).unwrap().2;
     for family in families() {
-        for rule in ["pref 21000 iif wlan1", "pref 31000 fwmark 0x0/0xffff iif lo"] {
-            let _ =
-                Command::new("ip").args([family, "rule", "del"]).args(rule.split(' ')).stderr(Stdio::null()).status();
-            run(&format!("ip {family} rule add {rule} lookup {table}"));
-        }
+        let _ = Command::new("ip").args([family, "rule", "del"]).args(rule.split(' ')).stderr(Stdio::null()).status();
+        run(&format!("ip {family} rule add {rule} lookup {table}"));
     }
 }
 

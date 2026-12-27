@@ -1,5 +1,9 @@
 # Thay đổi
 
+## 0.4.3
+
+- **Hotspot ở chế độ TUN:** khi hotspot dùng một mạng khác với mạng của điện thoại, ví dụ nhà mạng bắt dùng APN riêng, tên miền mà máy bắt hotspot hỏi không còn đi thẳng ra ngoài.
+
 ## 0.4.2
 
 - **Hotspot trên Android 17:** Android chặn lõi trả lời những máy ở gần, nên máy bắt hotspot không có mạng ở chế độ TPROXY và REDIRECT, và máy chủ đặt trong nhà cũng không nối tới được. Khi có root, app giờ tự cấp quyền đó cho lõi.

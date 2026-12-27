@@ -367,6 +367,15 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
     if family == Family::V6 {
         table.rule("XES_OUT", format_args!("-m owner --uid-owner {CLAT_USER} -g XES_DIRECT"));
     }
+    if policy.hotspot && policy.uses_device() {
+        // Android's DNS server for the hotspot asks where the clients would get their connection from.
+        for id in &network.shared {
+            let theirs = format!("-m mark --mark {:#x}/{:#x}", EXPLICIT | id, EXPLICIT | NET_ID);
+            for protocol in ["udp", "tcp"] {
+                table.rule("XES_OUT", format_args!("-p {protocol} --dport 53 {theirs} -g {use_proxy}"));
+            }
+        }
+    }
     if let Some(id) = network.id {
         // Sockets that were tied to another network on purpose: MMS, calls, devices without internet. Android
         // also tests a network that the phone has just joined before we know of it. If there is no answer

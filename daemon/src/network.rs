@@ -88,6 +88,9 @@ pub struct Network {
     /// Interfaces whose clients share the connection: hotspot, USB, Bluetooth.
     #[serde(skip)]
     pub tethered: Vec<String>,
+    /// The numbers of the networks that they share, if the phone itself uses another one. Some carriers want that.
+    #[serde(skip)]
+    pub shared: Vec<u32>,
     /// Directly connected ranges that do not count as private.
     #[serde(skip)]
     pub connected: Vec<Range>,
@@ -120,9 +123,15 @@ impl Network {
         });
         // On networks without IPv4 it is translated by an interface of its own, named after the real one.
         let interface = name.map(real_interface);
-        let mut tethered: Vec<_> = rules.iter().filter_map(Rule::tethered).map(String::from).collect();
+        let (mut tethered, mut shared) = (Vec::new(), Vec::new());
+        for (client, table) in rules.iter().filter_map(Rule::tethered) {
+            tethered.push(client.to_owned());
+            shared.extend(rules.iter().find_map(|rule| rule.network_id(table)).filter(|number| Some(*number) != id));
+        }
         tethered.sort();
         tethered.dedup();
+        shared.sort();
+        shared.dedup();
         let kind = interface.as_deref().map(kind_of);
 
         Ok(Self {
@@ -131,6 +140,7 @@ impl Network {
             interface,
             id,
             tethered,
+            shared,
             connected: connected(&addresses),
             addresses: Family::BOTH
                 .into_iter()

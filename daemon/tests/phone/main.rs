@@ -37,7 +37,7 @@ use app::{ADDRESS, App, Line, Sniffer, TEXT, closing, fresh_name, meanwhile};
 use daemon::{Daemon, processes};
 use world::{
     Groups, Permissions, Phone, QUESTION, QUIC_PORT, SERVER, default_network, families, freeze_server, has_ipv6,
-    inside, is_since, kernel, netd_starts, offers_bbr, output, over_quic, packages, run, traces,
+    inside, is_since, kernel, netd_starts, offers_bbr, output, over_quic, packages, run, share_network, traces,
 };
 
 /// Addresses the proxy server connects from, for the two servers a and b.
@@ -671,6 +671,18 @@ fn hotspot(daemon: &mut Daemon) -> Vec<Check> {
             no_port("and to apps", || BROWSER.finds_port("2001:db8:43::1")),
         ]);
     }
+
+    // Some carriers want the hotspot to use a network of its own. Android's DNS server uses that one, too.
+    move_to(daemon, "wlan0");
+    share_network("rmnet0");
+    daemon.wait_for(|daemon| daemon.status()["interface"] == "wlan0");
+    let name = || inside("laptop", || SYSTEM.resolves("192.168.43.1"));
+    checks.extend([
+        expect("with a network of its own the laptop asks the phone for a name", eventually(|| name() == PROXY_DNS)),
+        laptop(A),
+    ]);
+    move_to(daemon, "rmnet0");
+    daemon.wait_for(|daemon| daemon.status()["interface"] == "rmnet0");
 
     let result = daemon.start(shared(CAREFUL));
     checks.extend([
