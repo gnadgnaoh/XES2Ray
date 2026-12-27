@@ -10,6 +10,8 @@ import androidx.annotation.Keep
  * takes longer and longer breaks before it looks again, but it does so at once when somebody claims that
  * the network works. Only since Android 14 there is a command for that. Without a name the claim is about
  * the network that apps use. If Android looked at others, too, it would go back and forth between them.
+ *
+ * With any argument there is also the opposite claim, as Android ignores the one with which it agrees.
  */
 @Keep
 // Android keeps apps from what it has for itself, but not programs like this one.
@@ -21,5 +23,6 @@ object Recheck {
         val connectivity = Class.forName("android.net.IConnectivityManager\$Stub").getMethod("asInterface", IBinder::class.java).invoke(null, service)
         val claim = Class.forName("android.net.IConnectivityManager").getMethod("reportNetworkConnectivity", Network::class.java, Boolean::class.java)
         claim.invoke(connectivity, null, true)
+        if (arguments.isNotEmpty()) claim.invoke(connectivity, null, false)
     }
 }

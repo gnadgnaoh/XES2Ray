@@ -186,8 +186,8 @@ impl Root {
         }
         let leads = if now.plan.is_some() && now.core.is_some() { now.network.id } else { None };
         let led = std::mem::replace(&mut self.leads, leads);
-        if let Some(policy) = policy.filter(|_| leads.is_some() && leads != led) {
-            end_attempts(&policy);
+        if let (Some(policy), Some(network)) = (policy, leads.filter(|_| leads != led)) {
+            end_attempts(&policy, network);
         }
         self.renew_names(leads)
     }
@@ -337,12 +337,14 @@ impl Root {
 /// What has begun to connect without the proxy goes on without it. If nobody answers there, that takes up to
 /// two minutes. Only then Android finds that the provider for private DNS does not answer, does without it for a
 /// while, and does not know that it can be reached by now. So this ends at once, and the next try gets through.
-fn end_attempts(policy: &Policy) {
+fn end_attempts(policy: &Policy, network: u32) {
     let uses_proxy = |uid| policy.users.iter().any(|users| (users.0..=users.1).contains(&uid)) == policy.only_users;
     let result = diag::close(|connection| {
         let is_outside = connection.uid != USER && !connection.source.is_loopback();
-        // Android would ask past the proxy as long as it has a connection.
-        private_dns::is_try(connection) || is_outside && !connection.answered && uses_proxy(connection.uid)
+        // Android would ask past the proxy as long as it has a connection. For each network it has another one.
+        let is_elsewhere = connection.network().is_some_and(|number| number != 0 && number != network);
+        private_dns::is_try(connection) && !is_elsewhere
+            || is_outside && !connection.answered && uses_proxy(connection.uid)
     });
     if let Err(e) = result {
         debug!("what has begun without the proxy goes on: {e}");

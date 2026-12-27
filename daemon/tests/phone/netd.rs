@@ -43,10 +43,14 @@ const GETPROP: &str = "#!/bin/sh
 [ \"$*\" = ro.build.version.sdk ] && echo 28
 ";
 
-/// The program in our app claims that the network works. Then it crashes, about which the shell complains.
+/// The program in our app claims that the network works, and maybe also the opposite. Then it crashes, about
+/// which the shell complains.
 const APP_PROCESS: &str = "#!/bin/sh
-[ \"$CLASSPATH $*\" = '/data/app/base.apk -Xnodex2oat / io.github.gnadgnaoh.xes2ray.system.Recheck' ] &&
-    echo > /data/claim
+program='-Xnodex2oat / io.github.gnadgnaoh.xes2ray.system.Recheck'
+case \"$CLASSPATH $*\" in
+    \"/data/app/base.apk $program\" | \"/data/app/base.apk $program anyway\")
+        echo $4 > /data/claim.new && mv /data/claim.new /data/claim ;;
+esac
 sleep 0.2
 kill -ABRT $$
 ";
@@ -72,6 +76,9 @@ const PATIENCE: Duration = Duration::from_secs(1);
 /// Whether the provider has answered, if there is one.
 static VALIDATED: Mutex<Option<bool>> = Mutex::new(None);
 
+/// The one that did not answer, until the network gets another look.
+static GIVEN_UP: Mutex<Option<String>> = Mutex::new(None);
+
 /// How often it was asked whether it is there.
 static TRIES: AtomicUsize = AtomicUsize::new(0);
 
@@ -91,8 +98,10 @@ pub fn doubts() {
     WORKS.store(false, Ordering::Relaxed);
 }
 
-/// The provider was away for a while. Android has found that out, but not that it is back.
+/// The provider was away for a while. Android has found that out, but not that it is back. It still thinks that
+/// the network works.
 pub fn loses_provider() {
+    *GIVEN_UP.lock().unwrap() = setting(PROVIDER);
     *VALIDATED.lock().unwrap() = Some(false);
 }
 
@@ -148,24 +157,23 @@ pub fn serve() {
 }
 
 fn look_at_networks() {
-    // The provider that did not answer, until the network gets another look.
-    let mut given_up = None;
     loop {
-        // Android only looks again if it has thought otherwise.
-        if fs::remove_file(CLAIM).is_ok() && !works() {
-            given_up = None;
+        // Android only looks again if somebody claims something else than it thinks.
+        let claim = fs::read_to_string(CLAIM).inspect(|_| fs::remove_file(CLAIM).unwrap());
+        if claim.is_ok_and(|claim| !works() || !claim.trim().is_empty()) {
+            *GIVEN_UP.lock().unwrap() = None;
             WORKS.store(*VALIDATED.lock().unwrap() != Some(false), Ordering::Relaxed);
         }
         let provider = setting(PROVIDER).filter(|_| is_strict());
         let known = *VALIDATED.lock().unwrap();
         if provider.is_some() != known.is_some() {
             let answers = provider.map(|provider| {
-                if given_up.as_ref() == Some(&provider) {
+                if GIVEN_UP.lock().unwrap().as_ref() == Some(&provider) {
                     return false;
                 }
                 TRIES.fetch_add(1, Ordering::Relaxed);
                 let answers = call(&provider).is_ok();
-                given_up = (!answers).then_some(provider);
+                *GIVEN_UP.lock().unwrap() = (!answers).then_some(provider);
                 answers
             });
             *VALIDATED.lock().unwrap() = answers;

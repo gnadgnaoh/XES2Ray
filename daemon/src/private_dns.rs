@@ -44,7 +44,7 @@ mode() { cmd settings get global private_dns_mode; }
 recheck() {
     app=$(cmd package path io.github.gnadgnaoh.xes2ray)
     [ \"$(getprop ro.build.version.sdk)\" -lt 29 ] && option=-Xnodex2oat
-    CLASSPATH=${app#package:} app_process $option / io.github.gnadgnaoh.xes2ray.system.Recheck
+    CLASSPATH=${app#package:} app_process $option / io.github.gnadgnaoh.xes2ray.system.Recheck $1
 }
 ";
 
@@ -52,9 +52,10 @@ const RECHECK: &str = "recheck";
 
 /// Whatever happens to us, private DNS has to come back. So this does not depend on us, not even on
 /// somebody who reads what it prints. If the user has changed something in between, that stays. Android
-/// only finds out again where the provider is after it has looked at the network, and it takes the shortest
-/// time to do that while private DNS is off. That is also when it forgets about a try that fails. One that
-/// still hangs would do so later, and then it would count more than the answer to the next one.
+/// only finds out again where the provider is after it has looked at the network, also if it thinks that this
+/// works. It takes the shortest time to do that while private DNS is off. That is also when it forgets about
+/// a try that fails. One that still hangs would do so later, and then it would count more than the answer to
+/// the next one.
 const START_OVER: &str = "
 trap '' PIPE
 before=$(mode)
@@ -64,7 +65,7 @@ case $before in
     *) exit ;;
 esac
 cmd settings put global private_dns_mode off || exit
-recheck
+recheck anyway
 sleep 0.5
 \"$XES2RAYD\" forget
 until now=$(mode) && [ \"$now\" != off ]; do cmd settings $back || sleep 1; done
