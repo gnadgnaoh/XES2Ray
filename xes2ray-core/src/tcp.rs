@@ -29,8 +29,11 @@ pub const HEAD: usize = 60;
 const SUM: usize = 16;
 
 /// How much an app may say before somebody listens, and how much of that if there is a lot from others.
-const WINDOW: usize = 256 << 10;
-const NARROW: usize = 16 << 10;
+pub const WINDOW: usize = 256 << 10;
+pub const NARROW: usize = 16 << 10;
+/// An app that says more than this within so many milliseconds is a [talker](Device::window).
+const MUCH: usize = 32 << 10;
+pub const PERIOD: u64 = 100;
 /// That is told in units of so many bits.
 const SCALE: u8 = 3;
 /// The same for what is on its way to an app.
@@ -217,6 +220,8 @@ pub struct Stream {
     last: Option<u32>,
     has_ended: bool,
     must_confirm: bool,
+    /// How much there was in the last [`PERIOD`] in which it has said something, and which one that was.
+    lately: (u64, usize),
     /// The app understands what we say about gaps.
     tells_gaps: bool,
 
@@ -299,6 +304,7 @@ impl Stream {
             last: None,
             has_ended: false,
             must_confirm: false,
+            lately: (0, 0),
             tells_gaps: wishes.gaps,
             first: sent,
             sent,
@@ -412,7 +418,7 @@ impl Stream {
 
     /// How much the app may say if nothing of it waits.
     fn widest(&self) -> usize {
-        if self.device.is_full() { NARROW } else { WINDOW }.min(0xffff << self.own_scale)
+        self.device.window().min(0xffff << self.own_scale)
     }
 
     /// Until where the app could go on now.
@@ -745,6 +751,12 @@ impl Stream {
         self.incoming.extend(data);
         self.next = self.next.wrapping_add(data.len() as u32);
         self.tell(IN);
+        let period = self.now() / PERIOD;
+        let before = if self.lately.0 == period { self.lately.1 } else { 0 };
+        self.lately = (period, before + data.len());
+        if before < MUCH && self.lately.1 >= MUCH {
+            self.device.hear_talker();
+        }
     }
 
     /// Keeps what comes after a gap.
@@ -837,7 +849,8 @@ impl Stream {
         let is_wider = {
             let (grown, left) = (after(self.next_edge(), self.edge), after(self.edge, self.next));
             let is_much = grown >= (2 * self.mss).min(self.widest() / 2) as i32;
-            is_much && left < WINDOW as i32 / 5 && self.stage == Stage::Open && !self.has_ended
+            let is_little = left < (self.widest() / 5).max(2 * self.mss) as i32;
+            is_much && is_little && self.stage == Stage::Open && !self.has_ended
         };
         if !self.is_dead && (self.must_confirm || is_wider) {
             self.say(0, self.highest, 0..0);
@@ -1525,6 +1538,44 @@ mod tests {
         assert_eq!(app.read().unwrap().unwrap().len(), WINDOW - 1);
         assert_eq!(app.settle()[0].window, 32768);
         assert!(app.settle().is_empty());
+    }
+
+    #[test]
+    fn all_who_say_a_lot_share_the_queue() {
+        let app = App::new();
+        for part in 0..40 {
+            assert_eq!(app.device.window(), WINDOW);
+            app.say(1000 + part * 1000, 5000, &[1; 1000]);
+        }
+        app.read().unwrap();
+        app.settle();
+        // It was alone with that until now.
+        (0..7).for_each(|_| app.device.hear_talker());
+        assert_eq!(app.device.window(), 75_000);
+        let allowed = 41_000 + WINDOW as u32;
+        for part in 40..227 {
+            app.say(1000 + part * 1000, 5000, &[1; 1000]);
+            app.read().unwrap();
+            // What was allowed stays allowed.
+            app.settle()
+                .iter()
+                .for_each(|answer| assert_eq!(answer.confirms + (u32::from(answer.window) << SCALE), allowed));
+        }
+        app.say(228_000, 5000, &[1; 1000]);
+        app.read().unwrap();
+        let answer = app.settle().pop().unwrap();
+        assert_eq!((answer.confirms, usize::from(answer.window) << SCALE), (229_000, 75_000));
+        // The others are silent for a while.
+        app.wait(PERIOD);
+        assert_eq!(app.device.window(), 75_000);
+        app.wait(PERIOD);
+        assert_eq!(app.device.window(), WINDOW);
+        (0..100).for_each(|_| app.device.hear_talker());
+        assert_eq!(app.device.window(), NARROW);
+        // Someone else cuts what waits there.
+        let (device, _file) = device(true);
+        (0..100).for_each(|_| device.hear_talker());
+        assert_eq!(device.window(), WINDOW);
     }
 
     #[test]

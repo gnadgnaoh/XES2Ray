@@ -38,6 +38,9 @@ const SPARE: usize = 16;
 const SPARE_SIZE: usize = 2 << 20;
 /// What all streams together may hold until they have to be modest.
 const MUCH: usize = 32 << 20;
+/// So many packets may wait here at once if each piece of a stream is one of its own. The kernel throws away what is
+/// more than 500, and that may be the first packet of somebody else.
+const QUEUE: usize = 400;
 /// So often it may fail in a row.
 const FAILURES: u32 = 6;
 
@@ -55,6 +58,8 @@ pub struct Device {
     /// Buffers that nobody needs right now, and how much is in all others.
     spare: RefCell<Vec<VecDeque<u8>>>,
     pub held: Cell<usize>,
+    /// How many apps have said a lot in some [period](tcp::PERIOD), and in the one before.
+    talkers: Cell<(u64, usize, usize)>,
     /// The last packet had this one.
     number: Cell<u16>,
     failures: Cell<u32>,
@@ -82,6 +87,7 @@ impl Device {
             heard: RefCell::default(),
             spare: RefCell::default(),
             held: Cell::new(0),
+            talkers: Cell::new((0, 0, 0)),
             number: Cell::new(0),
             failures: Cell::new(0),
             warned: Cell::new(0),
@@ -108,6 +114,34 @@ impl Device {
     /// Whether there is so much to keep that everyone should ask for less.
     pub fn is_full(&self) -> bool {
         self.held.get() > MUCH
+    }
+
+    /// One more app says a lot in this period.
+    pub fn hear_talker(&self) {
+        let (now, before) = self.count_talkers();
+        self.talkers.set((self.now.get() / tcp::PERIOD, now + 1, before));
+    }
+
+    /// How many there are in this period, and how many there were in the one before.
+    fn count_talkers(&self) -> (usize, usize) {
+        let (period, now, before) = self.talkers.get();
+        match self.now.get() / tcp::PERIOD - period {
+            0 => (now, before),
+            1 => (0, now),
+            _ => (0, 0),
+        }
+    }
+
+    /// How much an app may say before somebody listens. All who say a lot at the same time share the queue.
+    pub fn window(&self) -> usize {
+        if self.is_full() {
+            return tcp::NARROW;
+        }
+        if self.cuts {
+            return tcp::WINDOW;
+        }
+        let (now, before) = self.count_talkers();
+        (QUEUE * self.mtu / now.max(before).max(1)).clamp(tcp::NARROW, tcp::WINDOW)
     }
 
     /// Whether there is something that cannot wait.

@@ -8,6 +8,7 @@ Bản chính thức đầu tiên.
 - Có năm chế độ: TPROXY, REDIRECT + TPROXY, TUN và BPF2SOCKS cho máy đã root, VPN cho máy không root.
 - **Máy chủ đặt trong nhà, từ Android 17:** nút Thử và chế độ VPN giờ xin quyền vào mạng nội bộ. Trước đây Android lặng lẽ chặn, còn app chỉ báo là máy chủ không trả lời.
 - **TUN và VPN:** sửa một lỗi hiếm khiến app phải chờ tới một phút mới biết kết nối đã kết thúc, nếu nó ngừng đọc đúng lúc bộ đệm vừa đầy.
+- **VPN:** khi nhiều kết nối cùng tải lên hết tốc lực, app khác không còn phải chờ 1–2 giây mới mở được kết nối, và tải lên cũng nhanh hơn.
 
 **Chọn tệp nào:** hầu hết điện thoại dùng `arm64-v8a`. Không rõ máy thuộc loại nào thì dùng `universal`. Module chỉ cần khi máy không cho app tự bật cùng máy.
 
