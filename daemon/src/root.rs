@@ -2,7 +2,6 @@
 //! device of our own, or by bpf2socks with the firewall's help.
 
 use std::net::SocketAddr;
-use std::os::fd::AsFd;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -25,7 +24,6 @@ use crate::route::Family;
 use crate::state::State;
 use crate::sys::Poll;
 use crate::tun::Device;
-use crate::tunnel::Tunnel;
 use crate::{android, diag, tether};
 
 /// Number of what there is to say about private DNS in [`Poll`].
@@ -45,8 +43,7 @@ pub struct Root {
     program: Program,
     kernel: Kernel,
     bridge: Option<Bridge>,
-    hev: Program,
-    tunnel: Option<Tunnel>,
+    /// It stays when there is another process of the core.
     device: Option<Device>,
     /// Answers the questions of the core.
     names: Option<Names>,
@@ -63,15 +60,13 @@ pub struct Root {
 }
 
 impl Root {
-    /// `programs` is the directory with bpf2socks and hev.
+    /// `programs` is the directory with bpf2socks.
     pub fn new(poll: Rc<Poll>, programs: &Path) -> Result<Self> {
         Ok(Self {
             poll,
             program: Program::open(programs, "bpf2socks", &journal::DAEMON)?,
             kernel: Kernel::open()?,
             bridge: None,
-            hev: Program::open(programs, "hev", &journal::DAEMON)?,
-            tunnel: None,
             device: None,
             names: None,
             users: Vec::new(),
@@ -103,10 +98,20 @@ impl Root {
     }
 
     /// How connections get into a new core.
-    pub fn inlet(&self) -> Inlet {
-        // Bpf2socks and hev only know one port.
-        let bridge = self.bridge.as_ref().map(|bridge| bridge.task.socks);
-        Inlet::Ports(bridge.or(self.tunnel.as_ref().map(|tunnel| tunnel.socks)))
+    pub fn inlet(&mut self, mode: Mode) -> Result<Inlet> {
+        if mode != Mode::Tun {
+            // Bpf2socks only knows one port.
+            return Ok(Inlet::Ports(self.bridge.as_ref().map(|bridge| bridge.task.socks)));
+        }
+        let device = match self.device.take().filter(Device::is_there) {
+            Some(device) => device,
+            None => {
+                // The routes of the last one have gone with it.
+                self.kernel.stale = true;
+                Device::open()?
+            }
+        };
+        Ok(Inlet::Device(self.device.insert(device).packets()?))
     }
 
     /// Who tells the core about names that it has to know before the proxy works.
@@ -167,24 +172,10 @@ impl Root {
         if let Some(bridge) = &mut self.bridge {
             bridge.follow(now.network)?;
         }
-        let socks = now.plan.filter(|plan| plan.mode == Mode::Tun).and(now.core).map(|core| core.port);
-        if let Some(port) = socks.filter(|&port| self.tunnel.as_ref().is_none_or(|tunnel| tunnel.socks != port)) {
-            self.tunnel = None;
-            let device = match self.device.take() {
-                Some(device) => device,
-                None => Device::open()?,
-            };
-            let tunnel = Tunnel::start(&self.hev, self.device.insert(device).as_fd(), port, None)?;
-            self.poll.add(&tunnel, BRIDGE)?;
-            self.tunnel = Some(tunnel);
-        }
         let policy = self.policy(now);
         self.kernel.follow(policy.as_ref().map(|policy| (policy, now.network)))?;
         if !needed {
             self.end_bridge();
-        }
-        if socks.is_none() {
-            self.tunnel = None;
         }
         if now.plan.is_some_and(|plan| plan.mode != Mode::Tun) {
             self.device = None;
@@ -227,7 +218,7 @@ impl Root {
         let plan = now.plan.filter(|plan| plan.mode == Mode::Bpf2socks)?;
         let core = now.core?;
         Some(Task {
-            socks: core.port,
+            socks: core.port?,
             users: self.users.clone(),
             only_users: plan.only_apps,
             hotspot: plan.hotspot,
@@ -239,11 +230,11 @@ impl Root {
     fn policy(&self, now: &Situation) -> Option<Policy> {
         let plan = now.plan?;
         let ipv6 = now.core.is_some_and(|core| core.ipv6) && self.kernel.without_ipv6.is_none();
-        let entrance = match (plan.mode, now.core) {
-            (Mode::Tproxy, Some(core)) => Entrance::Tproxy { port: core.port, ipv6 },
-            (Mode::Redirect, Some(core)) => Entrance::Redirect { port: core.port, ipv6 },
-            (Mode::Tun, Some(_)) if self.tunnel.is_some() => Entrance::Device { ipv6 },
-            (Mode::Bpf2socks, Some(_)) => {
+        let entrance = match (plan.mode, now.core.map(|core| core.port)) {
+            (Mode::Tproxy, Some(Some(port))) => Entrance::Tproxy { port, ipv6 },
+            (Mode::Redirect, Some(Some(port))) => Entrance::Redirect { port, ipv6 },
+            (Mode::Tun, Some(None)) => Entrance::Device { ipv6 },
+            (Mode::Bpf2socks, Some(Some(_))) => {
                 self.bridge.as_ref().map_or(Entrance::Closed, |bridge| Entrance::Bridge { port: bridge.port })
             }
             _ => Entrance::Closed,
@@ -299,15 +290,10 @@ impl Root {
         self.follow(now)
     }
 
-    /// Bpf2socks or hev has printed something, or it is gone. Then this returns how it ended.
+    /// Bpf2socks has printed something, or it is gone. Then this returns how it ended.
     pub fn hear(&mut self) -> Option<String> {
-        if let Some(bridge) = &mut self.bridge {
-            let end = hear(&mut bridge.process)?;
-            self.bridge = None;
-            return Some(end);
-        }
-        let end = hear(&mut self.tunnel.as_mut()?.process)?;
-        self.tunnel = None;
+        let end = hear(&mut self.bridge.as_mut()?.process)?;
+        self.bridge = None;
         Some(end)
     }
 
@@ -321,7 +307,6 @@ impl Root {
             }
         }
         self.end_bridge();
-        self.tunnel = None;
         self.device = None;
         self.names = None;
         self.leads = None;

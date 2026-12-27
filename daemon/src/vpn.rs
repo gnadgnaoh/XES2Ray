@@ -1,10 +1,9 @@
-//! Leads the traffic of apps into the core without root. The app opens a VPN, and hev passes on to the core
-//! what comes out of its device.
+//! Leads the traffic of apps into the core without root. The app opens a VPN, and the core reads what comes out of its
+//! device.
 
 use std::io::Write;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -12,13 +11,11 @@ use log::info;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::core::{Core, Inlet};
-use crate::journal;
+use crate::core::Inlet;
 use crate::plan::Plan;
-use crate::process::{Program, hear};
 use crate::server::{frame, take_message};
-use crate::sys::{self, Poll};
-use crate::tunnel::Tunnel;
+use crate::sys;
+use crate::tun::Packets;
 
 /// Where the app waits for someone to ask for a VPN.
 const DOOR: &str = "vpn.sock";
@@ -41,17 +38,17 @@ impl Wish {
     }
 }
 
+#[derive(Default)]
 pub struct Vpn {
     state: State,
-    hev: Program,
-    /// It stays when there is another process of the core.
-    tunnel: Option<Tunnel>,
 }
 
 /// The app opens the VPN, and has its device open just as we do. So there is a VPN also while a daemon that
 /// has crashed gets replaced: apps have to wait then, but nothing gets past it.
+#[derive(Default)]
 enum State {
     /// There may be one of an earlier daemon.
+    #[default]
     Unknown,
     Open {
         device: OwnedFd,
@@ -61,11 +58,6 @@ enum State {
 }
 
 impl Vpn {
-    /// `programs` is the directory with hev.
-    pub fn new(programs: &Path) -> Result<Self> {
-        Ok(Self { state: State::Unknown, hev: Program::open(programs, "hev", &journal::DAEMON)?, tunnel: None })
-    }
-
     /// Whether the VPN is there and as `plan` wants it.
     pub fn fits(&self, plan: &Plan) -> bool {
         matches!(&self.state, State::Open { wish, .. } if *wish == Wish::of(plan))
@@ -76,32 +68,10 @@ impl Vpn {
         matches!(self.state, State::Unknown)
     }
 
-    fn device(&self) -> Result<BorrowedFd<'_>> {
-        if let State::Open { device, .. } = &self.state { Ok(device.as_fd()) } else { bail!("there is no VPN") }
-    }
-
     /// How connections get into a new core.
-    pub fn inlet(&self) -> Inlet {
-        Inlet::Login(self.tunnel.as_ref().and_then(|tunnel| Some((tunnel.socks, tunnel.login.clone()?))))
-    }
-
-    /// Makes sure that what apps send gets to `core`.
-    pub fn follow(&mut self, core: &Core, poll: &Poll, number: u64) -> Result<()> {
-        let is_there = |tunnel: &Tunnel| tunnel.socks == core.port && tunnel.login == core.login;
-        if !self.tunnel.as_ref().is_some_and(is_there) {
-            self.tunnel = None;
-            let tunnel = Tunnel::start(&self.hev, self.device()?, core.port, core.login.clone())?;
-            poll.add(&tunnel, number)?;
-            self.tunnel = Some(tunnel);
-        }
-        Ok(())
-    }
-
-    /// Hev has printed something, or it is gone. Then this returns how it ended.
-    pub fn hear(&mut self) -> Option<String> {
-        let end = hear(&mut self.tunnel.as_mut()?.process)?;
-        self.tunnel = None;
-        Some(end)
+    pub fn inlet(&self) -> Result<Inlet> {
+        let State::Open { device, .. } = &self.state else { bail!("there is no VPN") };
+        Ok(Inlet::Device(Packets::of(device)?))
     }
 
     /// Has the app open a VPN. If we have one, this is another one, and Android ends the first. Otherwise
@@ -114,14 +84,12 @@ impl Vpn {
         let device = ask(&message).and_then(|device| device.context("the app did not pass it on"));
         let device = device.context("there is no VPN")?;
         info!("the VPN is {:?}", sys::device_name(&device));
-        self.tunnel = None;
         self.state = State::Open { device, wish };
         Ok(())
     }
 
     /// Once also the core has closed the device, apps have the network that they had before.
     pub fn close(&mut self) {
-        self.tunnel = None;
         if !matches!(self.state, State::Closed) {
             let answer = ask(&Value::Null);
             info!("the app has to close the VPN: {answer:?}");

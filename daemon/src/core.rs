@@ -1,7 +1,7 @@
 //! The process that carries the connections, and its control sockets.
 
-use std::fs::{self, File, Permissions};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::fs::{self, Permissions};
+use std::io::{self, BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::AddAssign;
 use std::os::fd::AsRawFd;
@@ -24,6 +24,7 @@ use crate::journal;
 use crate::plan::Plan;
 use crate::process::{self, GROUP, Process, Program, Rights, free_port, listeners};
 use crate::route::Family;
+use crate::tun::Packets;
 use crate::{probe, sys};
 
 /// User of the process. Android keeps no firewall rules for it because it is below 10000, and
@@ -73,11 +74,9 @@ pub fn open(programs: &Path) -> Result<Rc<Program>> {
 
 /// Whether `program` can work with `plan`, before anything changes.
 pub fn check(program: &Program, plan: &Plan) -> Result<()> {
-    let mut config = plan.config.clone();
-    replace_device(&mut config);
     let mut command = program.command();
     command.args(["run", "-test", "-c", "stdin:"]);
-    if let Err(e) = sys::run(&mut command, &serde_json::to_vec(&config)?, Duration::from_secs(10)) {
+    if let Err(e) = sys::run(&mut command, &serde_json::to_vec(&plan.config)?, Duration::from_secs(10)) {
         let text = format!("{e:#}");
         let reason = text.rsplit_once("Failed to start: ").map_or(text.as_str(), |(_, reason)| reason);
         bail!("{NAME}: {reason}");
@@ -85,19 +84,21 @@ pub fn check(program: &Program, plan: &Plan) -> Result<()> {
     Ok(())
 }
 
-/// How connections get into the core, which is always at loopback.
-pub enum Inlet {
-    /// At this port, next to a process that is there already, or at any that is free.
-    Ports(Option<u16>),
-    /// The same for those who know the password. There is no root then, and nothing else keeps others out.
-    Login(Option<(u16, Login)>),
+/// In plans of older versions another program reads the packets of a device, and passes them on as SOCKS. Long before
+/// that the core did, but that was another one.
+pub fn renew(plan: &mut Plan) {
+    let mut inbounds = plan.config["inbounds"].as_array_mut().into_iter().flatten();
+    if let Some(inbound) = inbounds.find(|inbound| plan.mode.has_device() && [SOCKS, TUN].contains(&tag(inbound))) {
+        *inbound = json!({ "tag": TUN, "protocol": "tun", "settings": {}, "sniffing": inbound["sniffing"] });
+    }
 }
 
-/// What someone who wants to use the core has to say.
-#[derive(Clone, PartialEq)]
-pub struct Login {
-    pub user: String,
-    pub password: String,
+/// How connections get into the core.
+pub enum Inlet {
+    /// It takes them at loopback: at this port next to a process that is there already, or at any that is free.
+    Ports(Option<u16>),
+    /// It reads their packets. Two of them cannot do that for the same device.
+    Device(Packets),
 }
 
 pub struct Core {
@@ -107,9 +108,8 @@ pub struct Core {
     pub user: Option<u32>,
     /// Working directory, the only place it can write to.
     directory: PathBuf,
-    /// Where it takes connections.
-    pub port: u16,
-    pub login: Option<Login>,
+    /// Where it takes connections. None if it reads packets.
+    pub port: Option<u16>,
     /// Without IPv6 support in the kernel it only listens on IPv4.
     pub ipv6: bool,
     config: Value,
@@ -143,38 +143,36 @@ impl Core {
         resolvers: Vec<SocketAddr>,
         used: Option<&str>,
     ) -> Result<Self> {
-        let user = match inlet {
-            // Without ambient capabilities only root can use transparent sockets.
-            Inlet::Ports(_) => Some(if process::ambient_capabilities() { USER } else { 0 }),
-            Inlet::Login(_) => None,
-        };
+        // Without root there is nobody else, and without ambient capabilities only root can use transparent sockets.
+        let user = sys::is_root().then(|| if process::ambient_capabilities() { USER } else { 0 });
         make_private(&directory, user)?;
 
         let mut command = program.command();
         command.args(["run", "-c", "stdin:"]).current_dir(&directory);
         let mut complete = config.clone();
-        replace_device(&mut complete);
         prepare_outbounds(&mut complete, user.is_some(), congestion_control());
         let servers = servers(&complete);
         begin_with(&mut complete, used);
         prepare_names(&mut complete, &resolvers);
         let ipv6 = process::has_ipv6();
-        let (port, login) = match inlet {
-            Inlet::Ports(taken) => (taken.map_or_else(|| free_port(ipv6), Ok)?, None),
-            Inlet::Login(Some((taken, login))) => (taken, Some(login)),
-            Inlet::Login(None) => (free_port(ipv6)?, Some(Login::new()?)),
-        };
-        prepare_ports(&mut complete, port, ipv6);
-        if let Some(login) = &login {
-            protect(&mut complete, login)?;
-        } else {
-            prepare_test(&mut complete);
-            share_ports(&mut complete);
-            // Those that come later join the group of the first one.
-            if listeners("tcp", port) == 0 {
-                lead_to_newest(&mut complete, &mut command);
+        let port = match inlet {
+            Inlet::Ports(taken) => {
+                let port = taken.map_or_else(|| free_port(ipv6), Ok)?;
+                prepare_ports(&mut complete, port, ipv6);
+                prepare_test(&mut complete);
+                share_ports(&mut complete);
+                // Those that come later join the group of the first one.
+                if listeners("tcp", port) == 0 {
+                    lead_to_newest(&mut complete, &mut command);
+                }
+                Some(port)
             }
-        }
+            Inlet::Device(packets) => {
+                prepare_device(&mut complete, &packets)?;
+                sys::pass_on(&mut command, packets.file);
+                None
+            }
+        };
 
         let rights = Rights { user, capabilities: &CAPABILITIES, last_signal: libc::SIGKILL };
         let mut process = Process::start(&program, command, &serde_json::to_vec(&complete)?, rights)?;
@@ -183,7 +181,7 @@ impl Core {
 
         let tags = tags(&servers);
         info!(
-            "{NAME} takes connections at port {port}, with IPv6: {ipv6}. It asks {resolvers:?} for names, and uses {tags:?}, \
+            "{NAME} takes connections at {port:?}, with IPv6: {ipv6}. It asks {resolvers:?} for names, and uses {tags:?}, \
              first of all {used:?}"
         );
         Ok(Self {
@@ -192,13 +190,17 @@ impl Core {
             user,
             directory,
             port,
-            login,
             ipv6,
             config: config.clone(),
             resolvers,
             servers,
             changes: 0,
         })
+    }
+
+    /// Whether it reads the packets of a device.
+    pub fn has_device(&self) -> bool {
+        self.port.is_none()
     }
 
     /// Whether all DNS servers that it asks are gone when there are only `resolvers`.
@@ -376,37 +378,11 @@ fn prepare_ports(config: &mut Value, port: u16, ipv6: bool) {
     }
 }
 
-/// Plans of older versions have the core read packets. Now another program does that, and passes them on as SOCKS.
-fn replace_device(config: &mut Value) {
+/// Has the core read `packets`.
+fn prepare_device(config: &mut Value, packets: &Packets) -> Result<()> {
     let mut inbounds = config["inbounds"].as_array_mut().into_iter().flatten();
-    if let Some(tunnel) = inbounds.find(|inbound| tag(inbound) == TUN) {
-        *tunnel = json!({
-            "tag": SOCKS,
-            "listen": HIDDEN_ADDRESS.to_string(),
-            "port": 1,
-            "protocol": "socks",
-            "settings": { "auth": "noauth", "udp": true },
-            "sniffing": tunnel["sniffing"],
-        });
-    }
-}
-
-impl Login {
-    /// One that nobody knows yet.
-    fn new() -> Result<Self> {
-        let mut secret = [0; 16];
-        File::open("/dev/urandom")?.read_exact(&mut secret)?;
-        let password = secret.iter().map(|byte| format!("{byte:02x}")).collect();
-        Ok(Self { user: "xes2ray".to_owned(), password })
-    }
-}
-
-/// Lets only those talk SOCKS with the core who know `login`.
-fn protect(config: &mut Value, login: &Login) -> Result<()> {
-    let mut inbounds = config["inbounds"].as_array_mut().into_iter().flatten();
-    let socks = inbounds.find(|inbound| tag(inbound) == SOCKS).context("the config has no way in")?;
-    let account = json!({ "user": login.user, "pass": login.password });
-    socks["settings"] = json!({ "auth": "password", "accounts": [account], "udp": true });
+    let device = inbounds.find(|inbound| tag(inbound) == TUN).context("the config has no way in")?;
+    device["settings"] = json!({ "file": packets.file.as_raw_fd(), "mtu": packets.mtu, "offload": packets.offload });
     Ok(())
 }
 
@@ -775,21 +751,31 @@ mod tests {
     #[test]
     fn plans_of_older_versions_still_work() {
         let sniffing = json!({ "enabled": true });
-        let mut config = json!({ "inbounds": [
-            { "tag": "tun", "protocol": "tun", "settings": { "name": "tun0" }, "sniffing": sniffing }, { "tag": "metrics" },
-        ] });
-        replace_device(&mut config);
-        prepare_ports(&mut config, 12345, true);
-        let login = Login::new().unwrap();
-        assert_eq!(login.password.len(), 32);
-        protect(&mut config, &login).unwrap();
-        let account = json!({ "user": "xes2ray", "pass": login.password });
-        let settings = json!({ "auth": "password", "accounts": [account], "udp": true });
-        let socks = json!({
-            "tag": "socks", "listen": "127.86.0.1", "port": 12345, "protocol": "socks", "settings": settings, "sniffing": sniffing,
-        });
-        assert_eq!(config["inbounds"], json!([socks, { "tag": "metrics" }]));
-        assert_ne!(Login::new().unwrap().password, login.password);
+        let socks = json!({ "tag": "socks", "protocol": "socks", "settings": { "udp": true }, "sniffing": sniffing });
+        let first = json!({ "tag": "tun", "protocol": "tun", "settings": { "name": "tun0" }, "sniffing": sniffing });
+        let plan = |mode: &str, inbound: &Value| {
+            let config = json!({ "inbounds": [inbound, { "tag": "metrics" }] });
+            let mut plan: Plan = serde_json::from_value(
+                json!({ "name": "a", "config": config, "mode": mode, "ipv6": true, "quic": true }),
+            )
+            .unwrap();
+            renew(&mut plan);
+            plan.config
+        };
+        let now = json!({ "tag": "tun", "protocol": "tun", "settings": {}, "sniffing": sniffing });
+        let good = json!({ "inbounds": [now, { "tag": "metrics" }] });
+        for (mode, inbound) in [("tun2socks", &socks), ("vpn", &socks), ("vpn", &first), ("tun", &first), ("tun", &now)]
+        {
+            assert_eq!(plan(mode, inbound), good, "{mode}");
+        }
+        assert_eq!(plan("bpf2socks", &socks)["inbounds"][0], socks);
+
+        let packets = Packets { file: std::fs::File::open("/dev/null").unwrap().into(), mtu: 9000, offload: false };
+        let mut config = good;
+        prepare_device(&mut config, &packets).unwrap();
+        let settings = json!({ "file": packets.file.as_raw_fd(), "mtu": 9000, "offload": false });
+        assert_eq!(config["inbounds"][0]["settings"], settings);
+        assert!(prepare_device(&mut json!({ "inbounds": [socks] }), &packets).is_err());
     }
 
     #[test]

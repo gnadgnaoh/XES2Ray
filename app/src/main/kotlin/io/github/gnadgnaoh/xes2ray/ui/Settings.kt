@@ -240,8 +240,8 @@ private fun modes() = listOf(
     Choice(
         Mode.Tun, nameOf(Mode.Tun),
         t(
-            "Packets go through a virtual network card, where hev-socks5-tunnel (TUN2SOCKS) reads them. For kernels without TPROXY. Needs more power.",
-            "Gói tin đi qua một card mạng ảo, hev-socks5-tunnel (TUN2SOCKS) đọc rồi chuyển cho lõi. Dành cho nhân không có TPROXY. Tốn pin hơn.",
+            "Packets go through a virtual network card, where the core reads them. For kernels without TPROXY. Needs a little more power.",
+            "Gói tin đi qua một card mạng ảo, lõi tự đọc từng gói ở đó. Dành cho nhân không có TPROXY. Tốn pin hơn một chút.",
         ),
     ),
     Choice(

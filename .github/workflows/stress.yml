@@ -38,10 +38,8 @@ jobs:
           key: simulator-${{ hashFiles('daemon/Cargo.lock', 'daemon/rust-toolchain.toml') }}
       - uses: actions/cache/restore@v6
         with:
-          path: |
-            bpf2socks/out
-            hev/out
-          key: helpers-${{ hashFiles('versions.env', 'native.sh', 'bpf2socks/*.sh', 'hev/*.*') }}
+          path: bpf2socks/out
+          key: helpers-${{ hashFiles('versions.env', 'native.sh', 'bpf2socks/*.sh') }}
           fail-on-cache-miss: true
       - uses: actions/cache/restore@v6
         with:

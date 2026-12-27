@@ -156,7 +156,9 @@ class CoreConfig(
             // Clients of the hotspot are sent to the address that the phone has there.
             Mode.Redirect -> listOf(handedOver("redirect4", if (settings.hotspot) "0.0.0.0" else "127.0.0.1", "tcp", "redirect")) +
                 transparent("4", "127.0.0.1", "udp") + transparent("6", "::1")
-            Mode.Tun, Mode.Bpf2socks, Mode.Vpn -> listOf(
+            // The daemon tells the core where the packets are.
+            Mode.Tun, Mode.Vpn -> listOf(json("tag" to "tun", "protocol" to "tun", "settings" to json(), "sniffing" to sniffing))
+            Mode.Bpf2socks -> listOf(
                 json(
                     "tag" to "socks", "listen" to "127.0.0.1", "port" to 1, "protocol" to "socks",
                     "settings" to json("auth" to "noauth", "udp" to true), "sniffing" to sniffing,

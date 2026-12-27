@@ -84,7 +84,7 @@ pub enum Place {
     Port(SocketAddr),
     File(PathBuf, u32),
     /// A file of whoever has started us, the size of packets, and whether the kernel cuts them for us.
-    Device(i32, usize, bool),
+    Device(Option<i32>, usize, bool),
 }
 
 pub struct Inbound {
@@ -434,6 +434,8 @@ pub struct Server {
     pub good: Cell<u64>,
     /// How many requests it takes at once on one connection, as it has said before.
     pub most: Cell<usize>,
+    /// How many milliseconds it took to reach it for the last time.
+    pub time: Cell<u64>,
 }
 
 /// Where a DNS server is.
@@ -792,7 +794,11 @@ fn inbound(value: &Value) -> Result<Inbound> {
     only(sniffing, tag, &["enabled", "destOverride", "routeOnly"])?;
     let (sniffs, by_address) = (sniffing["enabled"] == true, sniffing["routeOnly"] == true);
     let place = if kind == Kind::Device {
-        let file = settings["file"].as_i64().and_then(|file| file.try_into().ok()).context("there is no device")?;
+        // Only whoever starts us knows the number of its file.
+        let file = match &settings["file"] {
+            Value::Null => None,
+            file => Some(file.as_i64().and_then(|file| file.try_into().ok()).context("the device is not a file")?),
+        };
         let mtu = number(&settings["mtu"], 1500)?;
         ensure!((1280..=65_000).contains(&mtu), "{tag} cannot have packets of {mtu} bytes");
         Place::Device(file, mtu as usize, settings["offload"] == true)
@@ -1051,6 +1057,7 @@ fn server(outbound: &Value) -> Result<Server> {
         last: Cell::default(),
         good: Cell::default(),
         most: Cell::new(most),
+        time: Cell::default(),
     })
 }
 
@@ -1835,10 +1842,9 @@ mod tests {
                 (file, mtu, cuts)
             })
         };
-        assert_eq!(read(json!({ "file": 7 })).unwrap(), (7, 1500, false));
-        assert_eq!(read(json!({ "file": 7, "mtu": 9000, "offload": true })).unwrap(), (7, 9000, true));
-        for wrong in [json!({}), json!({ "file": "7" }), json!({ "file": 7, "mtu": 1000 }), json!({ "name": "xray0" })]
-        {
+        assert_eq!(read(json!({})).unwrap(), (None, 1500, false));
+        assert_eq!(read(json!({ "file": 7, "mtu": 9000, "offload": true })).unwrap(), (Some(7), 9000, true));
+        for wrong in [json!({ "file": "7" }), json!({ "file": 7, "mtu": 1000 }), json!({ "name": "xray0" })] {
             assert!(read(wrong).is_err());
         }
     }

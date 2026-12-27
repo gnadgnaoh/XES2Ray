@@ -176,6 +176,10 @@ pub fn receive(socket: &impl AsRawFd, into: &mut Vec<u8>, end: Instant) -> io::R
     Ok((count as usize, passed))
 }
 
+pub fn is_root() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
 /// The numbers at the start of the kernel's version.
 pub fn kernel_version() -> Vec<u32> {
     let mut names: libc::utsname = unsafe { std::mem::zeroed() };

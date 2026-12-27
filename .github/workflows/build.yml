@@ -47,7 +47,7 @@ jobs:
         run: xray/build.sh
 
   helpers:
-    name: bpf2socks and hev
+    name: bpf2socks
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -56,14 +56,12 @@ jobs:
       - id: cache
         uses: actions/cache@v6
         with:
-          path: |
-            bpf2socks/out
-            hev/out
-          key: helpers-${{ hashFiles('versions.env', 'native.sh', 'bpf2socks/*.sh', 'hev/*.*') }}
+          path: bpf2socks/out
+          key: helpers-${{ hashFiles('versions.env', 'native.sh', 'bpf2socks/*.sh') }}
       - if: steps.cache.outputs.cache-hit != 'true'
         run: . ./versions.env && yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null
       - if: steps.cache.outputs.cache-hit != 'true'
-        run: for abi in host arm64-v8a armeabi-v7a x86_64 x86; do bpf2socks/build.sh $abi; hev/build.sh $abi; done
+        run: for abi in host arm64-v8a armeabi-v7a x86_64 x86; do bpf2socks/build.sh $abi; done
 
   core:
     name: XES2Ray Core
@@ -134,10 +132,8 @@ jobs:
           fail-on-cache-miss: true
       - uses: actions/cache/restore@v6
         with:
-          path: |
-            bpf2socks/out
-            hev/out
-          key: helpers-${{ hashFiles('versions.env', 'native.sh', 'bpf2socks/*.sh', 'hev/*.*') }}
+          path: bpf2socks/out
+          key: helpers-${{ hashFiles('versions.env', 'native.sh', 'bpf2socks/*.sh') }}
           fail-on-cache-miss: true
       - uses: actions/cache/restore@v6
         with:
@@ -210,10 +206,8 @@ jobs:
           retention-days: 3
       - uses: actions/cache/restore@v6
         with:
-          path: |
-            bpf2socks/out
-            hev/out
-          key: helpers-${{ hashFiles('versions.env', 'native.sh', 'bpf2socks/*.sh', 'hev/*.*') }}
+          path: bpf2socks/out
+          key: helpers-${{ hashFiles('versions.env', 'native.sh', 'bpf2socks/*.sh') }}
           fail-on-cache-miss: true
       - uses: actions/cache/restore@v6
         with:
@@ -238,7 +232,7 @@ jobs:
       - name: Everything is in it
         run: |
           cd app/build/outputs/apk/release
-          test "$(unzip -l app-universal-release.apk | grep -c 'lib/.*/lib\(xes2ray-core\|xes2rayd\|bpf2socks\|hev\)\.so')" = 16
+          test "$(unzip -l app-universal-release.apk | grep -c 'lib/.*/lib\(xes2ray-core\|xes2rayd\|bpf2socks\)\.so')" = 12
           for apk in *.apk; do "$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)/zipalign" -c -P 16 4 "$apk"; done
       - run: module/build.sh
       - uses: actions/cache/save@v6

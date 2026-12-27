@@ -24,7 +24,7 @@ use crate::vpn::Vpn;
 pub const CORE: u64 = 1;
 /// The same for the one that has been replaced.
 pub const OLD_CORE: u64 = 7;
-/// The same for bpf2socks or hev.
+/// The same for bpf2socks.
 pub const BRIDGE: u64 = 5;
 
 /// Many things change when the phone moves to another network. They are looked at once nothing has
@@ -77,17 +77,24 @@ enum Old {
 }
 
 impl Old {
-    /// Until when its connections may finish. Questions about names stay with a server as long as it is
-    /// there, and it may have been replaced because it does not answer.
+    /// Until when its connections may finish.
     fn end(&self) -> Instant {
-        Instant::now() + Duration::from_secs(if matches!(self, Self::Server(_)) { 1 } else { 5 })
+        Instant::now()
+            + Duration::from_secs(match self {
+                // Nothing comes from its device any more, and apps notice when it ends.
+                Self::Process(core) if core.has_device() => 0,
+                Self::Process(_) => 5,
+                // Questions about names stay with it as long as it is there, and it may have been replaced because it
+                // does not answer.
+                Self::Server(_) => 1,
+            })
     }
 }
 
 /// How traffic gets into the core.
 pub enum Way {
     Root(Box<Root>),
-    Vpn(Box<Vpn>),
+    Vpn(Vpn),
 }
 
 impl Way {
@@ -134,9 +141,10 @@ pub struct Numbers {
 
 impl Engine {
     /// `programs` is the directory with the core.
-    pub fn new(poll: Rc<Poll>, programs: &Path, way: Way, state: State) -> Result<Self> {
-        if let Some(plan) = &state.plan {
+    pub fn new(poll: Rc<Poll>, programs: &Path, way: Way, mut state: State) -> Result<Self> {
+        if let Some(plan) = &mut state.plan {
             journal::limit(plan.log_level());
+            core::renew(plan);
         }
         Ok(Self {
             poll,
@@ -178,7 +186,8 @@ impl Engine {
     }
 
     /// Switches the proxy on or changes how it works. If that fails, it goes on with the last plan.
-    pub fn start(&mut self, plan: Plan) -> Result<()> {
+    pub fn start(&mut self, mut plan: Plan) -> Result<()> {
+        core::renew(&mut plan);
         let old = self.state.plan.clone().filter(|_| self.state.on);
         self.enter(plan).inspect_err(|e| {
             error!("this plan does not work: {e:#}");
@@ -303,15 +312,14 @@ impl Engine {
                 Err(e) => warn!("cannot change the server in place: {e:#}"),
             }
         }
+        if plan.mode.has_device() && self.core.as_ref().is_some_and(Core::has_device) {
+            // Each of them would only get some of the packets. What apps send until the next one is there waits for it.
+            self.end_core();
+        }
         let new = self.launch(plan)?;
         if let Some(old) = self.core.replace(new) {
             self.poll.renumber(&old.process, OLD_CORE)?;
-            // In a VPN the kernel would lead some of the new connections to the old one.
-            if matches!(self.way, Way::Vpn(_)) {
-                self.end(old);
-            } else {
-                self.replaced(Old::Process(Box::new(old)));
-            }
+            self.replaced(Old::Process(Box::new(old)));
         }
         Ok(())
     }
@@ -324,8 +332,8 @@ impl Engine {
     fn launch(&mut self, plan: &Plan) -> Result<Core> {
         self.end_old();
         let (resolvers, inlet) = match &mut self.way {
-            Way::Root(root) => (vec![root.resolver()?], root.inlet()),
-            Way::Vpn(vpn) => (self.network.dns.clone(), vpn.inlet()),
+            Way::Root(root) => (vec![root.resolver()?], root.inlet(plan.mode)?),
+            Way::Vpn(vpn) => (self.network.dns.clone(), vpn.inlet()?),
         };
         let directory = PathBuf::from(if self.turn { "run-1" } else { "run-0" });
         let used = habit(&self.habits, &self.network.place());
@@ -382,11 +390,9 @@ impl Engine {
 
     /// The same for the program between the kernel and the core.
     pub fn hear_bridge(&mut self) {
-        let end = match &mut self.way {
-            Way::Root(root) => root.hear(),
-            Way::Vpn(vpn) => vpn.hear(),
-        };
-        if let Some(end) = end {
+        if let Way::Root(root) = &mut self.way
+            && let Some(end) = root.hear()
+        {
             self.fail(end);
         }
     }
@@ -460,12 +466,7 @@ impl Engine {
         let wanted = now.plan.is_some_and(|plan| now.core.is_some() || plan.strict);
         match &mut self.way {
             Way::Root(root) => root.follow(&now)?,
-            Way::Vpn(vpn) if wanted => {
-                if let Some(core) = now.core {
-                    vpn.follow(core, &self.poll, BRIDGE)?;
-                }
-            }
-            Way::Vpn(vpn) if vpn.is_unknown() && self.network.kind.is_none() => {}
+            Way::Vpn(vpn) if wanted || vpn.is_unknown() && self.network.kind.is_none() => {}
             // A VPN that leads nowhere would leave apps without a network.
             Way::Vpn(vpn) => {
                 info!("there is no VPN, as the proxy is not wanted here or does not work");
@@ -526,17 +527,11 @@ impl Engine {
         // Connections may never leave the old network, and without root nobody can close them one by one.
         // When the core ends, apps notice at once.
         let moved = old.id.is_some_and(|id| self.network.id != Some(id));
-        let resolvers = self.network.dns.clone();
-        let old = self.core.take_if(|core| moved || core.is_cut_off(&resolvers));
-        if old.is_some() {
+        if self.core.as_ref().is_some_and(|core| moved || core.is_cut_off(&self.network.dns)) {
             info!("the core starts again for this network");
+            self.end_core();
         }
-        // It has to be there until the next one is.
-        let result = self.restart();
-        if let Some(core) = old {
-            self.end(core);
-        }
-        if let Err(e) = result {
+        if let Err(e) = self.restart() {
             self.fail(format!("{e:#}"));
         }
     }

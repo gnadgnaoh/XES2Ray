@@ -18,7 +18,7 @@ const QUESTIONS: [&str; 4] = [
     "date -u; uname -a; uptime; id; cat /proc/self/attr/current; echo; getenforce",
     r"getprop | grep -E '\[(ro\.product\.(brand|model|device)|ro\.build\.(fingerprint|display\.id|version\..*)|ro\.board\.platform|init\.svc\.netd|sys\.boot\.reason|persist\.device_config\..*(dns|connectivity|tether).*)\]'",
     "ip -s address; ip rule; ip -6 rule; ip route show table all; ip -6 route show table all",
-    "ps -A -o USER,PID,PPID,S,RSS,ETIME,TIME,ARGS | grep -E '^USER|^root|^8642|x(es2)?ray|bpf2socks|hev'",
+    "ps -A -o USER,PID,PPID,S,RSS,ETIME,TIME,ARGS | grep -E '^USER|^root|^8642|xes2ray|bpf2socks'",
 ];
 
 /// Only root gets answers to these.

@@ -15,10 +15,7 @@ enum class Mode {
     /** Root: the same, but TCP gets another destination on its way. */
     @SerialName("redirect") Redirect,
 
-    /**
-     * Root: connections leave through a network device. Hev-socks5-tunnel reads the packets there and passes
-     * on to the core what is in them. Once there was also a mode where the core did that.
-     */
+    /** Root: connections leave through a network device, and the core reads the packets there. Once there were two such modes. */
     @SerialName("tun") @JsonNames("tun2socks") Tun,
 
     /** Root: BPF programs lead connections to bpf2socks, which passes them on to the core. */

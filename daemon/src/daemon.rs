@@ -104,7 +104,7 @@ pub fn vpn() -> Result<()> {
     lock.lock()?;
 
     let app = (io::stdin().as_fd().try_clone_to_owned()?, io::stdout().as_fd().try_clone_to_owned()?);
-    let way = Way::Vpn(Box::new(Vpn::new(&programs()?)?));
+    let way = Way::Vpn(Vpn::default());
     serve(Rc::new(Poll::new()?), way, State::default(), Some(app), |_, _| Ok(true))
 }
 

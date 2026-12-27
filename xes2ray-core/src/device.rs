@@ -38,7 +38,7 @@ const SPARE_SIZE: usize = 2 << 20;
 /// What all streams together may hold until they have to be modest.
 const MUCH: usize = 32 << 20;
 /// So often it may fail in a row.
-const FAILURES: u32 = 20;
+const FAILURES: u32 = 6;
 
 pub struct Device {
     file: OwnedFd,

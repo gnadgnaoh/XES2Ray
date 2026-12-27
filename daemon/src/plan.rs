@@ -16,13 +16,20 @@ pub enum Mode {
     Tproxy,
     /// The same, but TCP over IPv4 gets another destination on its way.
     Redirect,
-    /// They leave through a device from which another program reads their packets. That one also was a mode of its own.
+    /// They leave through a device of the daemon, and the core reads their packets. When another program did that, there
+    /// were two modes with a device.
     #[serde(alias = "tun2socks")]
     Tun,
     /// BPF programs give them another destination.
     Bpf2socks,
-    /// The app opens a VPN that ends in the core.
+    /// The same, but the device is that of a VPN, which the app opens.
     Vpn,
+}
+
+impl Mode {
+    pub fn has_device(self) -> bool {
+        matches!(self, Self::Tun | Self::Vpn)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]

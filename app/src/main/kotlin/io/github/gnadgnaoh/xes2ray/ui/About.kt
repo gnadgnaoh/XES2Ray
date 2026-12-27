@@ -40,7 +40,6 @@ private class Part(val name: String, val licence: String, val address: String)
 
 private val parts = listOf(
     Part("bpf2socks ${BuildConfig.BPF2SOCKS}", "GPL-3.0", "https://github.com/Asterisk4Magisk/bpf2socks"),
-    Part("hev-socks5-tunnel ${BuildConfig.HEV}", "MIT", "https://github.com/heiher/hev-socks5-tunnel"),
     Part("Jetpack Compose, AndroidX", "Apache-2.0", "https://developer.android.com/jetpack/androidx"),
     Part("Kotlin", "Apache-2.0", "https://kotlinlang.org"),
     Part("ZXing", "Apache-2.0", "https://github.com/zxing/zxing"),

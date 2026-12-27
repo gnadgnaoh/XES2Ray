@@ -79,11 +79,21 @@ pub const MOVES: u8 = 5;
 pub const PATIENT: u8 = 15;
 pub const PAUSE: u64 = 200;
 const PATIENCE: u64 = 5_000;
+/// If nobody answers, an address is tried again so long after the last try, or after three times what it took to reach
+/// the server lately. What asks for a connection may be lost, or there was no network. The kernel only asks again after
+/// one second, and then waits for two, four and eight. QUIC does the same.
+const AGAIN: [u64; 3] = [300, 5_000, 4_000];
 
 /// An address of the server that is tried.
-pub enum Try {
+pub struct Try {
+    address: SocketAddr,
+    began: u64,
+    way: Way,
+}
+
+enum Way {
     /// Some of these are connected at once.
-    Tcp(Socket, SocketAddr, bool),
+    Tcp(Socket, bool),
     Quic(Box<Quic>),
 }
 
@@ -217,6 +227,8 @@ pub struct Conn {
     /// has answered first.
     addresses: VecDeque<IpAddr>,
     questions: u8,
+    /// How often an address was tried again.
+    repeats: usize,
     /// It cannot begin without the key that hides the name of the server.
     needs_key: bool,
     /// Nobody has answered one of them.
@@ -295,6 +307,7 @@ impl Conn {
             phase: Phase::Naming,
             addresses: VecDeque::new(),
             questions: 0,
+            repeats: 0,
             needs_key: false,
             unknown: false,
             address: None,
@@ -482,9 +495,9 @@ impl Conn {
     pub fn watch_again(&mut self, epoll: &Epoll) -> Result<()> {
         let data = self.token.pack(CONN);
         for one in if let Phase::Connecting(tries) = &mut self.phase { &mut tries[..] } else { &mut [] } {
-            match one {
-                Try::Tcp(socket, ..) => epoll.change(socket, sys::IN | sys::OUT, data)?,
-                Try::Quic(quic) => quic.watch(epoll, data, true)?,
+            match &mut one.way {
+                Way::Tcp(socket, _) => epoll.change(socket, sys::IN | sys::OUT, data)?,
+                Way::Quic(quic) => quic.watch(epoll, data, true)?,
             }
         }
         if let Some(socket) = &self.socket {
@@ -939,9 +952,11 @@ impl Core {
     /// A flow has a connection of its own. If flows follow each other, one is opened in advance.
     fn own_conn(&mut self, server: &Rc<Server>, flow: Token, pool: &mut Vec<Token>) -> Result<Token> {
         let mut found = None;
-        while found.is_none()
-            && let Some(token) = pool.pop()
-        {
+        while found.is_none() && !pool.is_empty() {
+            // If none of them is ready, the first one that is so gets the flow.
+            let is_ready =
+                |token: &Token| self.conns.get(*token).is_some_and(|conn| matches!(conn.phase, Phase::Ready));
+            let token = pool.remove(pool.iter().position(is_ready).unwrap_or(0));
             if let Some(conn) = self.conns.get(token) {
                 conn.flow = flow;
                 conn.timer.deadline = self.now + SETUP;
@@ -1146,6 +1161,39 @@ impl Core {
         }
     }
 
+    /// A connection that was opened in advance is ready. If a flow still waits for one that is not, they swap.
+    fn swap(&mut self, conn: &mut Conn) {
+        let is_behind = |other: &Conn| {
+            let is_same = Rc::ptr_eq(&other.server, &conn.server) && other.flow != Token::default();
+            is_same && !matches!(other.phase, Phase::Ready | Phase::Open)
+        };
+        let mut others: Vec<_> = self.conns.tokens();
+        others.retain(|token| self.conns.get(*token).is_some_and(|other| is_behind(other)));
+        // Those that began first have waited for the longest time.
+        others.sort_by_key(|token| self.conns.get(*token).map_or(0, |other| other.since));
+        for token in others {
+            self.on(token, |core, other| {
+                // Who wants to know whether the server works has to see how this one ends.
+                let Some(flow) = core.flows.get(other.flow).filter(|flow| !flow.is_probe()) else { return Ok(()) };
+                if conn.flow != Token::default() || (flow.conn, flow.lane) != (token, token) {
+                    return Ok(());
+                }
+                (flow.conn, flow.lane) = (conn.token, conn.token);
+                conn.flow = mem::take(&mut other.flow);
+                conn.timer.deadline = core.now + SETUP;
+                for (own, others) in conn.waiting.iter_mut().zip(&mut other.waiting) {
+                    own.append(others);
+                }
+                other.timer.deadline = core.now + ADVANCE;
+                core.arm(&mut other.timer, CONN, token);
+                let mut pool = conn.server.pool.borrow_mut();
+                pool.retain(|one| *one != conn.token);
+                pool.push(token);
+                Ok(())
+            });
+        }
+    }
+
     /// Finds out whether the server is there, but does not know this connection over QUIC any more.
     fn compare(&mut self, conn: &mut Conn, others: &[Token]) -> Result<()> {
         let (now, asked) = (Instant::now(), conn.asked + self.asleep);
@@ -1292,8 +1340,8 @@ impl Core {
             let address = SocketAddr::new(ip, conn.server.place().1);
             let is_only = tries.is_empty() && conn.addresses.is_empty() && conn.questions == 0;
             match self.try_address(&conn.server, address, conn.token, is_only) {
-                Ok(new) => {
-                    tries.push(new);
+                Ok(way) => {
+                    tries.push(Try { address, began: self.now, way });
                     conn.then = self.now + conn.server.delay;
                 }
                 Err(error) => problem = Some(error.context(connecting(&conn.server, address))),
@@ -1304,10 +1352,21 @@ impl Core {
             let has_failed = if conn.unknown { "no DNS server knows the server" } else { "the server has no address" };
             return Err(problem.unwrap_or_else(|| anyhow!(has_failed)));
         }
+        if let Phase::Connecting(tries) = &conn.phase
+            && let (Some(last), Some(&pause)) = (tries.last(), AGAIN.get(conn.repeats))
+            && conn.addresses.is_empty()
+            && conn.questions == 0
+            && conn.server.via == Via::Net
+            && conn.server.kcp.is_none()
+        {
+            conn.then = last.began + pause.max(3 * conn.server.time.get());
+            conn.addresses.push_back(tries[conn.repeats % tries.len()].address.ip());
+            conn.repeats += 1;
+        }
         let mut next = if is_trying && !conn.addresses.is_empty() { conn.then } else { 0 };
         if let Phase::Connecting(tries) = &mut conn.phase {
             for one in tries {
-                if let Try::Quic(quic) = one
+                if let Way::Quic(quic) = &mut one.way
                     && let Some(at) = quic.deadline()
                 {
                     let at = self.time_of(at);
@@ -1322,26 +1381,26 @@ impl Core {
         Ok(())
     }
 
-    fn try_address(&mut self, server: &Server, address: SocketAddr, token: Token, is_only: bool) -> Result<Try> {
+    fn try_address(&mut self, server: &Server, address: SocketAddr, token: Token, is_only: bool) -> Result<Way> {
         let data = token.pack(CONN);
         if let Some(carrier) = server.transport.http().and_then(|http| http.carrier.as_ref()) {
             let config = server.tls.as_ref().context("there is no HTTP/3 without TLS")?;
             let line = self.open_line(server, address, true)?;
             let mut quic = Quic::open(line, config, carrier, Instant::now())?;
             quic.watch(&self.epoll, data, false)?;
-            return Ok(Try::Quic(Box::new(quic)));
+            return Ok(Way::Quic(Box::new(quic)));
         }
         if let Some(plan) = &server.kcp {
             let socket = self.open_kcp(server, plan, address, token)?;
             self.epoll.add(&socket, sys::IN | sys::OUT, data)?;
-            return Ok(Try::Tcp(socket, address, true));
+            return Ok(Way::Tcp(socket, true));
         }
         if server.via != Via::Net {
             return self.go_through(server, address, token);
         }
         let (socket, is_there) = core::connect_fast(address, &server.options, is_only)?;
         self.epoll.add(&socket, sys::IN | sys::OUT, data)?;
-        Ok(Try::Tcp(socket, address, is_there))
+        Ok(Way::Tcp(socket, is_there))
     }
 
     /// The server that carries the connections of another one.
@@ -1389,7 +1448,7 @@ impl Core {
 
     /// Has another server carry a connection. It has one end of a pair of sockets, and a flow the other one, for
     /// which that looks like an app.
-    fn go_through(&mut self, server: &Server, address: SocketAddr, owner: Token) -> Result<Try> {
+    fn go_through(&mut self, server: &Server, address: SocketAddr, owner: Token) -> Result<Way> {
         let (next, target) = self.way_through(server, address)?;
         let (own, other) = Socket::pair(Domain::UNIX, Type::STREAM.nonblocking().cloexec(), None)?;
         let token = self.flows.reserve();
@@ -1407,7 +1466,7 @@ impl Core {
         }
         self.flows.put(token, Box::new(flow));
         self.keep_clean();
-        Ok(Try::Tcp(own, address, true))
+        Ok(Way::Tcp(own, true))
     }
 
     /// Goes on with the handshake of QUIC. Returns whether it is done.
@@ -1437,12 +1496,14 @@ impl Core {
         let mut problem = None;
         let mut at = 0;
         while at < tries.len() {
-            let (address, is_there) = match &mut tries[at] {
-                Try::Tcp(socket, address, is_there) => match socket.take_error()? {
-                    Some(error) => (*address, Err(error.into())),
-                    None => (*address, Ok(*is_there || socket.peer_addr().is_ok())),
+            let Try { address, way, .. } = &mut tries[at];
+            let address = *address;
+            let is_there = match way {
+                Way::Tcp(socket, is_there) => match socket.take_error()? {
+                    Some(error) => Err(error.into()),
+                    None => Ok(*is_there || socket.peer_addr().is_ok()),
                 },
-                Try::Quic(quic) => (quic.line.address, self.meet(quic, conn.token)),
+                Way::Quic(quic) => self.meet(quic, conn.token),
             };
             match is_there {
                 Ok(false) => at += 1,
@@ -1452,16 +1513,22 @@ impl Core {
                         note!(Debug, "connected to {address} for {} after {time} ms", conn.server.tag);
                     }
                     let won = tries.swap_remove(at);
+                    if !matches!(won.way, Way::Tcp(_, true)) {
+                        conn.server.time.set(self.now - won.began);
+                    }
                     conn.address = Some(address.ip());
+                    // That was enough.
+                    conn.addresses.retain(|ip| *ip != address.ip());
+                    conn.repeats = 0;
                     (conn.readable, conn.writable) = (true, true);
                     (conn.then, conn.timer.wake) = (0, 0);
-                    match won {
-                        Try::Tcp(socket, ..) => {
+                    match won.way {
+                        Way::Tcp(socket, _) => {
                             sys::limit_unsent(&socket, UNSENT);
                             conn.socket = Some(socket);
                             return self.connected(conn);
                         }
-                        Try::Quic(quic) => {
+                        Way::Quic(quic) => {
                             let server = conn.server.clone();
                             let carrier = server.transport.http().and_then(|http| http.carrier.as_ref());
                             conn.streams.most = quic.streams().clamp(1, carrier.map_or(STREAMS, Carrier::most));
@@ -1479,7 +1546,11 @@ impl Core {
                     let is_ours = error.is::<std::io::Error>();
                     problem = Some(if is_ours { error.context(connecting(&conn.server, address)) } else { error });
                     tries.remove(at);
-                    conn.then = self.now;
+                    // Who says no does not have to be asked again.
+                    conn.addresses.retain(|ip| *ip != address.ip());
+                    if conn.repeats == 0 {
+                        conn.then = self.now;
+                    }
                 }
             }
         }
@@ -1611,12 +1682,12 @@ impl Core {
                 _ => self.take_over(conn),
             }
             self.resume(conn);
-            self.flush_control(conn)
-        } else if conn.flow != Token::default() {
-            self.begin(conn)
-        } else {
-            Ok(())
+            return self.flush_control(conn);
         }
+        if conn.flow == Token::default() {
+            self.swap(conn);
+        }
+        if conn.flow != Token::default() { self.begin(conn) } else { Ok(()) }
     }
 
     /// A connection without streams has got its flow.

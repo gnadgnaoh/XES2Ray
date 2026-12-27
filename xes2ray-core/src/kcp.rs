@@ -53,6 +53,9 @@ const LATEST: u64 = 2_000;
 /// Servers of Xray may take five seconds until they say that a stream is over, but not if somebody sends them
 /// something. So when nothing more comes for this long, there is a question about that, unless TLS has told it.
 const PAUSE: u64 = 200;
+/// A server that has begun again does not know what the one before has got. If there is no answer to our first words for
+/// this long, it is asked as well.
+const DOUBT: u64 = 1_000;
 /// When a server is told that a stream is over. After the last time it is forgotten.
 const GOODBYES: [u64; 4] = [0, 300, 900, 1200];
 /// Pieces of data that go to the connection at once.
@@ -257,6 +260,7 @@ struct Talk {
     /// When it is asked about that, if it is to be asked at all.
     question: Option<u64>,
     asks: bool,
+    has_doubted: bool,
 
     /// How long an answer takes, how different that is, when it was measured, and how long to wait for one.
     time: u64,
@@ -297,6 +301,7 @@ impl Talk {
             end: None,
             question: None,
             asks: false,
+            has_doubted: false,
             time: 0,
             spread: 0,
             measured: None,
@@ -394,6 +399,13 @@ impl Talk {
         }
     }
 
+    /// Has the other side show at this time whether it still knows the stream, unless something else tells it before.
+    fn ask(&mut self, at: u64) {
+        if self.plan.mtu >= DATA_HEAD + SIGN {
+            self.question = Some(self.question.map_or(at, |other| other.min(at)));
+        }
+    }
+
     /// The other side knows that everything before `first` has come.
     fn forget_news(&mut self, first: u32) {
         if self.news.first().is_some_and(|news| is_after(first, news.number)) {
@@ -423,8 +435,9 @@ impl Talk {
                 self.parts.resize_with(at + 1, || None);
             }
             self.parts[at] = Some(data);
+            self.question = None;
             if self.asks {
-                self.question = Some(now + PAUSE);
+                self.ask(now + PAUSE);
             }
         }
     }
@@ -440,7 +453,7 @@ impl Talk {
             let at = number.iter().fold(0, |sum, byte| sum << 8 | u32::from(*byte)).wrapping_sub(self.first) as usize;
             is_new |= at < self.sent && self.has_arrived(at);
         }
-        self.leave_out();
+        self.leave_out(now);
         if numbers.is_empty() {
             return;
         }
@@ -469,7 +482,7 @@ impl Talk {
             for at in 0..count {
                 is_new |= self.has_arrived(at);
             }
-            self.leave_out();
+            self.leave_out(now);
         }
         is_new
     }
@@ -490,7 +503,11 @@ impl Talk {
     }
 
     /// Forgets what is there, if nothing before it is missing.
-    fn leave_out(&mut self) {
+    fn leave_out(&mut self, now: u64) {
+        let is_all = !self.out.is_empty() && self.out.iter().all(|segment| segment.is_there);
+        if is_all && self.wanted == 0 && self.parts.is_empty() && !mem::replace(&mut self.has_doubted, true) {
+            self.ask(now + DOUBT);
+        }
         while self.out.front().is_some_and(|segment| segment.is_there) {
             self.out.pop_front();
             (self.first, self.sent, self.is_unknown) = (self.first.wrapping_add(1), self.sent - 1, true);
@@ -595,6 +612,10 @@ impl Talk {
                 if self.question.is_some_and(|at| at <= now) {
                     self.question = None;
                     if self.state == State::Open && self.out.is_empty() {
+                        if is_after(self.first, 0) {
+                            // By now somebody must have read what is there.
+                            self.known.get_or_insert(now.saturating_sub(1));
+                        }
                         // This takes a number like anything else, but there is nothing in it.
                         self.out.push_back(Segment::new(Bytes::new()));
                     }
@@ -884,7 +905,7 @@ impl Core {
         // Salamander takes datagrams that begin with a larger number for QUIC and cuts them. Servers mix the parts
         // up if some get lost, and nobody would notice that here.
         let mut talk = Talk::new(plan, self.dice() as u16 & 0x7fff);
-        talk.asks = server.tls.is_none() && plan.mtu >= DATA_HEAD + SIGN;
+        talk.asks = server.tls.is_none();
         let mut kcp = Kcp {
             talk,
             line,
@@ -923,7 +944,17 @@ impl Core {
         let Some(why) = result.err().filter(|_| !kcp.is_alone) else { return };
         let server = self.conns.get(kcp.owner).map(|conn| conn.server.clone());
         self.on(kcp.owner, |_, _| Err(why));
-        // Those that nobody uses yet have lost their server as well, but they do not hear about it.
+        if !kcp.talk.is_forgotten {
+            return;
+        }
+        // The others may have lost their server as well, but do not hear about it as long as they say nothing.
+        for token in self.kcps.tokens() {
+            if let Some(other) = self.kcps.get(token).filter(|other| other.line.address == kcp.line.address) {
+                other.talk.ask(self.now - other.start);
+                self.again.push((KCP, token));
+            }
+        }
+        // Nobody has to wait for that if nobody uses them yet.
         let spares = server.map_or(Vec::new(), |server| server.pool.borrow().clone());
         for spare in spares {
             self.on(spare, |_, conn| {
@@ -1162,6 +1193,42 @@ mod tests {
     }
 
     #[test]
+    fn a_server_that_begins_again_before_its_first_word_is_noticed() {
+        // Only with the second one it is known that somebody reads.
+        for times in [1, 2] {
+            let mut pair = Pair::new(json!({}), 0, (30, 40));
+            for _ in 0..times {
+                pair.sides[0].push(Bytes::from(some(500)));
+                while !pair.sides[0].out.is_empty() {
+                    pair.step();
+                    pair.read(1);
+                }
+            }
+            assert_eq!(pair.sides[0].known.is_some(), times == 2);
+            let plan = pair.sides[1].plan.clone();
+            pair.sides[1] = Talk::new(&plan, 7);
+            pair.sides[1].since = pair.now;
+            let began = pair.now;
+            while !pair.sides[0].is_forgotten {
+                pair.step();
+                assert!(pair.now < began + DOUBT + 200);
+            }
+        }
+        // Whoever gets an answer in time does not ask.
+        let mut pair = Pair::new(json!({}), 0, (30, 40));
+        pair.sides[0].push(Bytes::from(some(500)));
+        while pair.sides[1].parts.is_empty() {
+            pair.step();
+        }
+        pair.sides[1].push(Bytes::from(some(500)));
+        while pair.now < 3000 {
+            pair.step();
+            pair.read(0);
+        }
+        assert_eq!((pair.sides[0].first, pair.sides[0].question), (1, None));
+    }
+
+    #[test]
     fn a_quiet_stream_costs_little() {
         let mut pair = Pair::new(json!({}), 0, (30, 40));
         pair.sides[0].push(Bytes::from_static(b"hello"));
@@ -1170,7 +1237,8 @@ mod tests {
             pair.read(1);
         }
         let count = pair.count;
-        assert!(count < 6, "{count}");
+        // Two of them are a question and what it is answered with, as there was no other answer.
+        assert!(count < 8, "{count}");
         while pair.now < 63_000 {
             pair.step();
         }

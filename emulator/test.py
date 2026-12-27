@@ -364,7 +364,7 @@ def traces():
 
 def programs():
     """Those of the app that run right now, with their numbers."""
-    return re.findall(r"/proc/(\d+)/exe -> .*lib(xes2rayd|xes2ray-core|bpf2socks|hev)\.so", root("ls -l /proc/*/exe 2> /dev/null"))
+    return re.findall(r"/proc/(\d+)/exe -> .*lib(xes2rayd|xes2ray-core|bpf2socks)\.so", root("ls -l /proc/*/exe 2> /dev/null"))
 
 
 def running(name):
@@ -959,7 +959,7 @@ def look_at_logs():
     # Up to there it is about the process. If all of Android goes, that is not about us.
     ours = [
         crash for crash in crashes
-        if re.search(r"(Process: |ANR in |Fatal signal).*(xes2ray|bpf2socks|libhev)", crash)
+        if re.search(r"(Process: |ANR in |Fatal signal).*(xes2ray|bpf2socks)", crash)
         and "DeadSystemException" not in crash and not is_from_debugger(crash, log)
     ]
     step("nothing crashed", not ours, lambda: "\n".join(ours[:3]))
@@ -969,7 +969,7 @@ def look_at_logs():
     step("the core has made no mistake", not mistakes, lambda: "\n".join(mistakes[:5]))
     compiled = re.findall(rf".*dex2oat *: .*--dex-file=/data/app/{APP}.*", log)
     step("only Android compiles the app", not compiled, lambda: "\n".join(compiled))
-    denied = sorted({re.sub(r".*(avc: +denied)", r"\1", line) for line in log.splitlines() if "avc: " in line and re.search(r"xes2ray|bpf2socks|libhev", line)})
+    denied = sorted({re.sub(r".*(avc: +denied)", r"\1", line) for line in log.splitlines() if "avc: " in line and re.search(r"xes2ray|bpf2socks", line)})
     print(f"{len(denied)} refusals by SELinux about us\n  " + "\n  ".join(denied[:20]))
 
 

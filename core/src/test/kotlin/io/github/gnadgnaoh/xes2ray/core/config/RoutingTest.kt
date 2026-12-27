@@ -38,7 +38,7 @@ class RoutingTest {
         try {
             for ((address, way) in listOf("127.0.0.0/8" to "direct", "10.0.0.0/8" to "proxy")) {
                 val rules = listOf(Rule(ips = listOf(address), to = Route.Direct))
-                withCore(Settings(Mode.Tun, rules = rules, dns = Dns(hosts = mapOf("localhost" to "127.0.0.1")))) { proxy ->
+                withCore(Settings(Mode.Bpf2socks, rules = rules, dns = Dns(hosts = mapOf("localhost" to "127.0.0.1")))) { proxy ->
                     val connection = url.openConnection(proxy) as HttpURLConnection
                     val found = try {
                         if (connection.responseCode == 204) "direct" else "something else"

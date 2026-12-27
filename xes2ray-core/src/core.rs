@@ -281,7 +281,8 @@ fn doors(config: &Config) -> Result<Vec<Door>> {
         };
         match &inbound.place {
             Place::Device(file, ..) => {
-                open(sys::inherit(*file).context("the device")?, false, None);
+                let file = file.context("there is no device")?;
+                open(sys::inherit(file).context("the device")?, false, None);
             }
             Place::File(path, rights) => {
                 open(

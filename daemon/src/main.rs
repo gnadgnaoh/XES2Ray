@@ -27,7 +27,6 @@ mod state;
 mod sys;
 mod tether;
 mod tun;
-mod tunnel;
 mod vpn;
 mod wifi;
 

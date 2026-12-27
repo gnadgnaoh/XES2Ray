@@ -1,7 +1,7 @@
 //! Runs the daemon, its core and bpf2socks for real, on a phone made of network namespaces with the
 //! routing rules that Android's netd sets up. Needs root, `iptables` and programs for this machine:
 //!
-//!     for part in xray xes2ray-core bpf2socks hev; do ../$part/build.sh host; done && cargo test --test phone
+//!     for part in xray xes2ray-core bpf2socks; do ../$part/build.sh host; done && cargo test --test phone
 //!
 //! Behind the phone's mobile network and Wi-Fi there is an "internet" where Xray plays the proxy
 //! server. A host there tells everyone from which address they came, so each connection shows
@@ -100,25 +100,17 @@ fn in_vpn() -> bool {
     mode() == "vpn"
 }
 
-/// Whether packets go through a device of the daemon.
+/// Whether the core reads the packets of a device.
 fn has_device() -> bool {
-    mode() == "tun"
+    mode() == "tun" || in_vpn()
 }
 
-/// Programs between the kernel and the core, and the one that this phone needs.
-const HELPERS: [&str; 2] = ["bpf2socks", "hev"];
+/// The program between the kernel and the core, if this phone needs it.
+const HELPER: &str = "bpf2socks";
 
-fn helper() -> Option<&'static str> {
-    match mode() {
-        "bpf2socks" => Some(HELPERS[0]),
-        "tun" | "vpn" => Some(HELPERS[1]),
-        _ => None,
-    }
-}
-
-/// Whether there is as much of them as there has to be, if `wanted` is the one that is needed.
-fn helpers_are(wanted: Option<&str>) -> bool {
-    HELPERS.iter().all(|&name| processes(name).len() == usize::from(wanted == Some(name)))
+/// Whether there is as much of it as there has to be.
+fn helper_is_right() -> bool {
+    processes(HELPER).len() == usize::from(bridge())
 }
 
 fn main() -> ExitCode {
@@ -218,8 +210,8 @@ fn everything(test: &mut Test) {
     test.section("another network", another_network);
     test.section("only on Wi-Fi", only_on_wifi);
     test.section("the core crashes", core_crashes);
-    if let Some(name) = helper() {
-        test.section(&format!("{name} crashes"), |daemon| helper_crashes(daemon, name));
+    if bridge() {
+        test.section(&format!("{HELPER} crashes"), helper_crashes);
     }
     if !in_vpn() {
         test.section("other modes", other_modes);
@@ -259,17 +251,9 @@ fn on(daemon: &mut Daemon) -> Vec<Check> {
         arrives("packets without a connection", BROWSER.sends(HOST, 4000), A),
         no_port("the port of the core looks closed", || BROWSER.finds_port("127.0.0.1")),
         no_port("also from outside", || inside("internet", || SYSTEM.finds_port("10.0.0.2"))),
+        no_port("its port for SOCKS as well", || BROWSER.finds_port(HIDDEN)),
         counts(daemon, 50),
     ];
-    let socks = BROWSER.finds_port(HIDDEN);
-    checks.push(match socks {
-        // Without root nothing keeps others away from it.
-        Some(port) if in_vpn() => {
-            let answers = [&[0][..], &[2]].map(|methods| BROWSER.greets(HIDDEN, port, methods));
-            expect(format!("its port for SOCKS wants a password: {answers:?}"), answers == [[5, 255], [1, 1]])
-        }
-        _ => expect(format!("its port for SOCKS as well: {socks:?}"), socks.is_none()),
-    });
     if !in_vpn() {
         // Android does not let apps leave a VPN.
         checks.extend([
@@ -790,7 +774,8 @@ fn another_config(daemon: &mut Daemon) -> Vec<Check> {
         result.unwrap();
     });
     let mut checks = vec![expect(format!("it changes in {took:?} with a new process"), processes(CORE) != before)];
-    if !in_vpn() {
+    // Only one process can read the packets of a device, so the old one ends first.
+    if !has_device() {
         checks.extend([
             expect(
                 format!("connections opened during the change: {ways:?}"),
@@ -840,24 +825,38 @@ fn only_the_server(daemon: &mut Daemon) -> Vec<Check> {
 
 /// The daemon goes on with one of these after an update, until somebody opens the app.
 fn old_plan(daemon: &mut Daemon) -> Vec<Check> {
-    let mut old = with(plan(B), json!({ "core": "xray" }));
-    if has_device() || in_vpn() {
-        // Then the core got packets.
-        let entrance = &mut old["config"]["inbounds"][0];
-        let settings = json!({ "name": "tun0", "MTU": 1500 });
-        *entrance = json!({ "tag": "tun", "protocol": "tun", "settings": settings, "sniffing": entrance["sniffing"] });
-    }
+    let old = with(plan(B), json!({ "core": "xray" }));
+    let mut plans = vec![old.clone()];
     if has_device() {
-        // That was a mode of its own.
-        old["mode"] = "tun2socks".into();
+        // Another program read the packets, or another core did.
+        let ways =
+            [("socks", json!({ "auth": "noauth", "udp": true })), ("tun", json!({ "name": "tun0", "MTU": 1500 }))];
+        plans = ways
+            .into_iter()
+            .map(|(way, settings)| {
+                let mut old = old.clone();
+                let entrance = &mut old["config"]["inbounds"][0];
+                let sniffing = entrance["sniffing"].take();
+                *entrance = json!({ "tag": way, "protocol": way, "settings": settings, "sniffing": sniffing });
+                old
+            })
+            .collect();
+        if !in_vpn() {
+            // That was a mode of its own.
+            plans[0]["mode"] = "tun2socks".into();
+        }
     }
-    let result = daemon.start(old);
-    vec![
-        expect(format!("it works: {result:?}"), result.is_ok()),
-        all_go(BROWSER, B),
-        expect("back again", daemon.start(plan(A)).is_ok()),
-        all_go(BROWSER, A),
-    ]
+    let mut checks = Vec::new();
+    for old in plans {
+        let result = daemon.start(old);
+        checks.extend([
+            expect(format!("it works: {result:?}"), result.is_ok()),
+            all_go(BROWSER, B),
+            expect("back again", daemon.start(plan(A)).is_ok()),
+            all_go(BROWSER, A),
+        ]);
+    }
+    checks
 }
 
 /// It speaks HTTP/3 at the port where the phone keeps apps from using QUIC.
@@ -1041,7 +1040,7 @@ fn core_crashes(daemon: &mut Daemon) -> Vec<Check> {
     }
     checks.extend([
         if in_vpn() {
-            // Hev is still there, but finds nobody.
+            // The VPN is still there, but nobody reads its packets.
             let answer = BROWSER.asks(HOST, 80, Type::STREAM);
             expect(format!("nobody answers: {answer}"), ![A, B, DIRECT].contains(&&*answer))
         } else {
@@ -1055,15 +1054,15 @@ fn core_crashes(daemon: &mut Daemon) -> Vec<Check> {
     checks
 }
 
-fn helper_crashes(daemon: &mut Daemon, name: &str) -> Vec<Check> {
+fn helper_crashes(daemon: &mut Daemon) -> Vec<Check> {
     daemon.start(plan(A)).unwrap();
-    let before = processes(name);
-    // Without a chance to clean up, the programs of bpf2socks go on leading everyone to a port that is closed.
+    let before = processes(HELPER);
+    // Without a chance to clean up, its programs go on leading everyone to a port that is closed.
     run(&format!("kill -9 {}", before[0]));
-    let status = daemon.wait_for(|_| !processes(name).is_empty() && processes(name) != before);
+    let status = daemon.wait_for(|_| !processes(HELPER).is_empty() && processes(HELPER) != before);
     vec![
         expect(format!("a new one takes over: {status}"), status["state"] == "on"),
-        expect("there is only one", processes(name).len() == 1),
+        expect("there is only one", processes(HELPER).len() == 1),
         all_go(BROWSER, A),
         all_go(BANK, DIRECT),
     ]
@@ -1084,7 +1083,7 @@ fn other_modes(daemon: &mut Daemon) -> Vec<Check> {
             arrives("the system asks", BROWSER.looks_up(&fresh_name(), ADDRESS, "10.0.0.1"), A),
         ]);
     }
-    checks.push(expect("only what is needed goes on", eventually(|| helpers_are(helper()))));
+    checks.push(expect("only what is needed goes on", eventually(helper_is_right)));
     checks
 }
 
@@ -1105,7 +1104,7 @@ fn daemon_crashes(daemon: &mut Daemon) -> Vec<Check> {
         expect("there is a new one", processes(worker())[0] != old),
         expect(format!("it goes on: {}", daemon.status()), daemon.status()["state"] == "on"),
         expect("the old core is gone", processes(CORE).len() == 1),
-        expect("so are its helpers", helpers_are(helper())),
+        expect("so is its helper", helper_is_right()),
         all_go(BROWSER, A),
     ]
 }
@@ -1207,7 +1206,7 @@ fn off_again(daemon: &mut Daemon, untouched: &BTreeSet<String>) -> Vec<Check> {
         expect("connections through the proxy end", line.ask() != A),
         expect(format!("nothing is left behind: {left:?}"), left.is_empty()),
         expect("the core is gone", processes(CORE).is_empty()),
-        expect("its helpers as well", helpers_are(None)),
+        expect("its helper as well", processes(HELPER).is_empty()),
         expect("the daemon stays while the app is open", !processes(worker()).is_empty()),
     ];
     daemon.close_screens();

@@ -31,14 +31,3 @@ jobs:
     uses: ./.github/workflows/update.yml
     with:
       project: bpf2socks
-
-  hev:
-    name: hev-socks5-tunnel
-    needs: [xray, bpf2socks]
-    if: ${{ !cancelled() }}
-    permissions:
-      contents: write
-      issues: write
-    uses: ./.github/workflows/update.yml
-    with:
-      project: hev

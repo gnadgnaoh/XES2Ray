@@ -152,22 +152,6 @@ impl App {
         self.acts(ask).unwrap_or_else(describe)
     }
 
-    /// Talks SOCKS with someone, and logs in with a wrong password if that is wanted. Returns the last answer.
-    pub fn greets(self, host: &str, port: u16, methods: &[u8]) -> [u8; 2] {
-        let ask = || -> io::Result<[u8; 2]> {
-            let mut socket = self.socket(SocketAddr::new(host.parse().unwrap(), port), Type::STREAM)?;
-            let mut answer = [0; 2];
-            socket.write_all(&[&[5, methods.len() as u8], methods].concat())?;
-            socket.read_exact(&mut answer)?;
-            if answer == [5, 2] {
-                socket.write_all(b"\x01\x07xes2ray\x04nope")?;
-                socket.read_exact(&mut answer)?;
-            }
-            Ok(answer)
-        };
-        ask().unwrap_or_default()
-    }
-
     /// Looks where the daemon opens its ports for one that takes connections.
     pub fn finds_port(self, host: &str) -> Option<u16> {
         let host = host.parse().unwrap();

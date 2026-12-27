@@ -1,6 +1,6 @@
 #!/bin/sh
 # Pins the latest version of a project in versions.env, and prints its name if that is a new one:
-#   ./upstream.sh xray|bpf2socks|hev
+#   ./upstream.sh xray|bpf2socks
 set -eu
 cd "$(dirname "$0")"
 . ./versions.env
@@ -13,10 +13,6 @@ case $1 in
     xray)
         name=XRAY repository=XTLS/Xray-core pinned=$XRAY_TAG
         # Not all of its tags are meant for everyone.
-        latest=$(gh api "repos/$repository/releases/latest" --jq .tag_name | versions)
-        ;;
-    hev)
-        name=HEV repository=heiher/hev-socks5-tunnel pinned=$HEV_TAG
         latest=$(gh api "repos/$repository/releases/latest" --jq .tag_name | versions)
         ;;
     bpf2socks)

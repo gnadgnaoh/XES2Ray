@@ -23,11 +23,10 @@ android {
         applicationId = "io.github.gnadgnaoh.xes2ray"
         minSdk = 26
         targetSdk = 37
-        versionCode = 13
-        versionName = "0.5.0"
+        versionCode = 14
+        versionName = "0.6.0"
         buildConfigField("String", "CORE", "\"$core\"")
         buildConfigField("String", "BPF2SOCKS", "\"${upstream["BPF2SOCKS_TAG"]}\"")
-        buildConfigField("String", "HEV", "\"${upstream["HEV_TAG"]}\"")
     }
 
     // The key is not in the repository. Without it, a release can only be tried out.
@@ -121,7 +120,7 @@ abstract class CollectPrograms @Inject constructor(private val files: FileSystem
 }
 
 val collectPrograms = tasks.register<CollectPrograms>("collectPrograms") {
-    val names = listOf("xes2ray-core/out/*/xes2ray-core", "bpf2socks/out/*/bpf2socks", "hev/out/*/hev", "daemon/out/*/xes2rayd")
+    val names = listOf("xes2ray-core/out/*/xes2ray-core", "bpf2socks/out/*/bpf2socks", "daemon/out/*/xes2rayd")
     programs.from(fileTree(rootDir) { include(names) }.matching { exclude("*/out/host/*") })
 }
 

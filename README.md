@@ -10,7 +10,7 @@ App proxy VLESS cho Android, viết mới hoàn toàn bằng Kotlin và Rust. Ap
 | --- | --- | --- |
 | **TPROXY** (mặc định) | Nhân Linux giao thẳng kết nối của app cho lõi, không qua card ảo và không đổi địa chỉ | Hầu hết máy đã root, nhân 3.18 trở lên |
 | **REDIRECT + TPROXY** | TCP được đổi đích đến bằng luật `REDIRECT`, phần còn lại dùng TPROXY | TPROXY làm rớt kết nối TCP |
-| **TUN** | Gói tin đi qua một card mạng ảo, [hev-socks5-tunnel](https://github.com/heiher/hev-socks5-tunnel) đọc card này rồi chuyển cho lõi qua SOCKS5 (còn gọi là TUN2SOCKS) | Nhân không có TPROXY |
+| **TUN** | Gói tin đi qua một card mạng ảo, lõi tự đọc từng gói ở đó | Nhân không có TPROXY |
 | **BPF2SOCKS** | Chương trình eBPF của [bpf2socks](https://github.com/Asterisk4Magisk/bpf2socks) đổi hướng ngay lúc app mở kết nối | Nhân 5.2 trở lên, hoặc nhân cũ đã được thêm các hook cgroup này |
 | **VPN** | `VpnService` của Android, rồi như chế độ TUN | Máy không root |
 
@@ -63,7 +63,6 @@ sh /data/adb/modules/xes2ray/action.sh start    # hoặc stop
 | `daemon/` | `xes2rayd`, chương trình Rust dẫn kết nối của máy vào lõi. Chạy bằng quyền root, hoặc bằng quyền của app trong chế độ VPN |
 | `xray/` | Script build Xray từ mã nguồn gốc, làm máy chủ cho các bài thử |
 | `bpf2socks/` | Script build [bpf2socks](https://github.com/Asterisk4Magisk/bpf2socks) từ mã nguồn gốc |
-| `hev/` | Script build [hev-socks5-tunnel](https://github.com/heiher/hev-socks5-tunnel) từ mã nguồn gốc |
 | `module/` | Module bật proxy cùng máy |
 | `emulator/` | Dùng thử bản phát hành trên máy ảo Android có root, như một người dùng |
 
@@ -75,19 +74,17 @@ Cần JDK 21, Android SDK 37, Rust theo `rust-toolchain.toml` và NDK ghi trong 
 xray/build.sh               # máy chủ và lõi cho máy tính, dùng khi chạy test
 xes2ray-core/build.sh host
 ./gradlew :core:test -PxrayBin="$PWD/xray/out/host/xray" -PcoreBin="$PWD/xes2ray-core/out/host/xes2ray-core"
-xes2ray-core/build.sh arm64-v8a     # bốn chương trình chạy trên điện thoại
+xes2ray-core/build.sh arm64-v8a     # ba chương trình chạy trên điện thoại
 bpf2socks/build.sh arm64-v8a
-hev/build.sh arm64-v8a
 daemon/build.sh arm64-v8a
 ./gradlew :app:assembleRelease
 module/build.sh             # đóng gói module
 ```
 
-Test của daemon dựng một điện thoại giả bằng network namespace: có mạng di động, Wi-Fi, điểm phát sóng, luật định tuyến như của Android và một "Internet" riêng. Daemon, lõi, bpf2socks và hev-socks5-tunnel chạy thật trong đó, mỗi chế độ một điện thoại. Test này cần quyền root và `iptables`, và cần Xray để làm máy chủ:
+Test của daemon dựng một điện thoại giả bằng network namespace: có mạng di động, Wi-Fi, điểm phát sóng, luật định tuyến như của Android và một "Internet" riêng. Daemon, lõi và bpf2socks chạy thật trong đó, mỗi chế độ một điện thoại. Test này cần quyền root và `iptables`, và cần Xray để làm máy chủ:
 
 ```sh
 bpf2socks/build.sh host
-hev/build.sh host
 cd daemon
 cargo test --bins
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E" cargo test --test phone
@@ -101,7 +98,7 @@ Workflow `Profile` ghi lại những lớp và hàm mà app dùng tới, trên m
 
 ## Tự cập nhật
 
-Mỗi ngày một lần, GitHub Actions xem [Xray-core](https://github.com/XTLS/Xray-core), [bpf2socks](https://github.com/Asterisk4Magisk/bpf2socks) và [hev-socks5-tunnel](https://github.com/heiher/hev-socks5-tunnel) có bản mới không. Nếu có, nó build bản đó, chạy mọi bài thử của `Build` và chỉ đưa vào nhánh `main` khi đạt hết. Không có ai đọc các thay đổi trước đó. Xray không nằm trong app; theo bản mới của nó để biết lõi vẫn nói chuyện được với máy chủ mới nhất.
+Mỗi ngày một lần, GitHub Actions xem [Xray-core](https://github.com/XTLS/Xray-core) và [bpf2socks](https://github.com/Asterisk4Magisk/bpf2socks) có bản mới không. Nếu có, nó build bản đó, chạy mọi bài thử của `Build` và chỉ đưa vào nhánh `main` khi đạt hết. Không có ai đọc các thay đổi trước đó. Xray không nằm trong app; theo bản mới của nó để biết lõi vẫn nói chuyện được với máy chủ mới nhất.
 
 ## Phát hành
 
@@ -117,4 +114,4 @@ Mỗi ngày một lần, GitHub Actions xem [Xray-core](https://github.com/XTLS/
 
 ## Giấy phép
 
-[GPL-3.0](LICENSE). bpf2socks dùng [GPL-3.0](https://github.com/Asterisk4Magisk/bpf2socks/blob/main/LICENSE), hev-socks5-tunnel dùng [MIT](https://github.com/heiher/hev-socks5-tunnel/blob/main/License). Toàn văn giấy phép của mọi thành phần có trong app: **Cài đặt → Giới thiệu → Toàn văn giấy phép**.
+[GPL-3.0](LICENSE). bpf2socks cũng dùng [GPL-3.0](https://github.com/Asterisk4Magisk/bpf2socks/blob/main/LICENSE). Toàn văn giấy phép của mọi thành phần có trong app: **Cài đặt → Giới thiệu → Toàn văn giấy phép**.

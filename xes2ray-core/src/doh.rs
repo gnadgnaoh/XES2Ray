@@ -80,6 +80,7 @@ pub fn server(place: &Site, path: &str, is_secret: bool, via: Via, options: &Opt
         last: Cell::default(),
         good: Cell::default(),
         most: Cell::new(STREAMS),
+        time: Cell::default(),
     })
 }
 
