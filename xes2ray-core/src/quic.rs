@@ -609,7 +609,7 @@ impl Quic {
     /// Whether the server confirms nothing, so that the library is about to ask it again. That question is so small that
     /// somebody who does not know the connection any more says nothing.
     pub fn is_late(&mut self, now: Instant) -> bool {
-        self.owed.is_some_and(|since| now >= since + self.connection.rtt())
+        self.owed.is_some_and(|since| now >= since + self.usual())
             && self.connection.poll_timeout().is_some_and(|at| at <= now)
     }
 
@@ -623,7 +623,12 @@ impl Quic {
     /// networks something may take a while now and then.
     pub fn doubt(&self) -> Option<Instant> {
         let patience = Duration::from_millis(if self.news.is_strange.get() { 50 } else { 1000 });
-        Some(self.owed? + patience + 2 * self.connection.rtt())
+        Some(self.owed? + patience + 2 * self.usual())
+    }
+
+    /// How long it usually takes until something is confirmed. An outage may have made that much too long.
+    fn usual(&self) -> Duration {
+        self.connection.rtt().min(Duration::from_secs(1))
     }
 
     /// How many milliseconds a server that can be reached needs at most to say that it still knows the connection.

@@ -564,6 +564,12 @@ impl Conn {
         fate.map_or(result, Err)
     }
 
+    /// Whether nothing is in the way of a flow that has something to say, if there are no streams.
+    #[cfg(any(test, feature = "mistakes"))]
+    pub fn takes_more(&self) -> bool {
+        self.is_open() && !self.held && self.out.is_empty() && !self.is_deaf()
+    }
+
     /// Whether nobody hears us any more.
     pub fn is_deaf(&self) -> bool {
         self.fate.is_some()
@@ -586,8 +592,13 @@ impl Conn {
         }
         if let Some(masks) = &mut self.masks {
             ahead.extend_from_slice(data);
+            let is_first = self.out.is_empty();
             masks.write(ahead, &mut self.out);
-            return self.flush();
+            // Flows may wait behind what is there already. They are told when it is gone, but not from here.
+            if is_first {
+                self.flush();
+            }
+            return;
         }
         let all = ahead.len() + data.len();
         let mut done = 0;
@@ -1098,7 +1109,7 @@ impl Core {
         }
         self.arm(&mut conn.timer, CONN, conn.token);
         match &mut conn.kind {
-            Kind::H3(h3) => drop(h3.quic().map(Quic::ping)),
+            Kind::H3(h3) => h3.ask(),
             _ => h2::put(&mut conn.control, h2::PING, 0, 0, &[0; 8]),
         }
     }
@@ -1196,19 +1207,21 @@ impl Core {
 
     /// Finds out whether the server is there, but does not know this connection over QUIC any more.
     fn compare(&mut self, conn: &mut Conn, others: &[Token]) -> Result<()> {
-        let (now, asked) = (Instant::now(), conn.asked + self.asleep);
+        let (now, asked, is_first) = (Instant::now(), conn.asked + self.asleep, self.now < conn.asked + HURRY);
         let (mut is_there, mut time) = (false, LOOK_AGAIN);
         for token in others {
-            self.on(*token, |_, other| {
-                if other.is_open() && !other.held {
-                    let quic = other.h3().quic()?;
-                    let answer = quic.answer().max(HURRY);
-                    if other.heard > asked {
-                        is_there = true;
-                    } else {
-                        other.h3().quic()?.ping();
-                        time = time.min(answer);
-                    }
+            self.on(*token, |core, other| {
+                if !other.is_open() || other.held {
+                    return Ok(());
+                }
+                if other.heard > asked {
+                    is_there = true;
+                } else if is_first {
+                    time = time.min(other.h3().quic()?.answer().clamp(HURRY, 1000));
+                    other.h3().ask();
+                } else {
+                    // Perhaps the server has forgotten this one, too. Then it takes a new one to find out.
+                    core.ask_for_sign(other, true, 0);
                 }
                 Ok(())
             });
@@ -2051,6 +2064,13 @@ pub fn base64(data: &[u8], is_plain: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -2059,6 +2079,34 @@ mod tests {
         assert_eq!(base64(b"abc", false), "YWJj");
         assert_eq!(base64(&[251, 255, 191, 0], false), "+/+/AA==");
         assert_eq!(base64(&[251, 255, 191, 0], true), "-_-_AA");
+    }
+
+    #[test]
+    fn who_waits_behind_a_pause_is_not_forgotten() {
+        let settings = json!({ "packets": "1-1", "length": 2, "delay": 5 });
+        let masks = json!({ "tcp": [{ "type": "fragment", "settings": settings }] });
+        let server = Rc::new(crate::config::test_server(json!({ "network": "raw", "finalmask": masks })));
+        let (own, mut peer) = UnixStream::pair().unwrap();
+        own.set_nonblocking(true).unwrap();
+        let place = "192.0.2.1:80".parse().unwrap();
+        let streams = Streams::of(&server, 2, (9, 9, 9));
+        let mut conn = Conn::new(Token::default(), server.clone(), Kind::Raw, streams, Token::default(), 1);
+        conn.masks = Some(Box::new(Masks::new(&server.masks, place, place, 1)));
+        conn.socket = Some(Socket::from(OwnedFd::from(own)));
+        (conn.phase, conn.writable) = (Phase::Open, true);
+
+        conn.push(b"one");
+        assert!(!conn.takes_more());
+        std::thread::sleep(Duration::from_millis(9));
+        // The pause is over, but only `advance` tells the others about it.
+        conn.push(b"");
+        assert!(!conn.takes_more());
+        conn.flush();
+        std::thread::sleep(Duration::from_millis(9));
+        conn.flush();
+        assert!(conn.takes_more());
+        let mut said = [0; 9];
+        assert_eq!((peer.read(&mut said).unwrap(), &said[..3]), (3, &b"one"[..]));
     }
 
     #[test]

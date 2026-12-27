@@ -5,6 +5,8 @@
 - **Chế độ TUN và VPN nhẹ hơn:** lõi tự đọc từng gói tin từ card mạng ảo. Chương trình đứng giữa (hev-socks5-tunnel) không còn trong gói cài.
 - **Máy chủ khởi động lại giữa lúc đang kết nối:** app không còn phải chờ khoảng 4 giây ở một kết nối kẹt trong khi kết nối khác đã sẵn sàng.
 - **Mạng hay rớt gói:** khi gói xin kết nối tới máy chủ bị mất, lõi thử lại sau 0,3 giây thay vì 1 giây.
+- **Hotspot ở chế độ TUN:** khi Wi-Fi rớt nhiều gói cùng lúc, lõi gửi bù tất cả ngay, không phải lần lượt từng gói.
+- Máy chủ dùng `fragment`: sửa một lỗi rất hiếm làm kết nối đứng im khi máy chủ trả lời quá nhanh.
 
 ## 0.5.0
 

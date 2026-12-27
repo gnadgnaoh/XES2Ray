@@ -240,8 +240,8 @@ impl H3 {
         Ok(())
     }
 
-    /// Makes the question larger that the library is [about to ask](Quic::is_late). A server that has begun again only
-    /// tells us that it does not know the connection if that takes less than it has got from us.
+    /// Makes a question larger. A server that has begun again only tells us that it does not know the connection if that
+    /// takes less than what it has got from us.
     fn fill(&mut self) {
         let Some(quic) = self.quic.as_mut().filter(|_| self.fillers < MOST_FILLERS) else { return };
         if self.filler.is_empty() {
@@ -250,6 +250,14 @@ impl H3 {
         }
         // Our stream for settings, which is the first one.
         quic.write(StreamId::new(Side::Client, Dir::Uni, 0), &mut self.filler);
+    }
+
+    /// Asks the server for a sign of life, or for one that it does not know the connection.
+    pub fn ask(&mut self) {
+        self.fill();
+        if let Some(quic) = &mut self.quic {
+            quic.ping();
+        }
     }
 
     pub fn quic(&mut self) -> Result<&mut Quic> {
@@ -417,6 +425,7 @@ impl Core {
         let (mut lost, mut is_free, mut free) = (None, false, Vec::new());
         let h3 = conn.h3();
         if h3.quic()?.is_late(now) {
+            // The library is about to ask.
             h3.fill();
         }
         let quic = h3.quic.as_mut().context(GONE)?;

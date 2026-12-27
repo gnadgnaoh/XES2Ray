@@ -118,6 +118,8 @@ impl Cutter {
             all.extend_from_slice(now);
             rest = later;
             if !is_one {
+                // After the last one it is up to the server to say something.
+                let pause = if rest.is_empty() && data.len() == size { 0 } else { pause };
                 out.push((std::mem::take(&mut all), pause));
             }
         }
@@ -167,6 +169,10 @@ mod tests {
             let mut out = Vec::new();
             cutter.cut((data.clone(), 0), &mut dice, &mut out);
             assert_eq!(out, [(data.clone(), 0)]);
+            // If nothing follows, nobody waits after the last one.
+            let mut out = Vec::new();
+            Cutter::new(&cutter.plan).cut((data[..305].to_vec(), 0), &mut dice, &mut out);
+            assert_eq!((out.len(), out.last().unwrap().1), (count - 1, 0));
         }
     }
 

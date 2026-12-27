@@ -224,6 +224,8 @@ impl Core {
             let is_shared = flow.server.as_ref().is_some_and(|server| server.transport.http().is_some());
             let what = if flow.waiting && !waiting.contains(&(lane, token)) {
                 "waits for a connection that does not know it"
+            } else if flow.waiting && !is_shared && self.conns.get(lane).is_some_and(|conn| conn.takes_more()) {
+                "waits though nothing is in its way"
             } else if speaks && lane == nobody {
                 "has something to say, but no connection"
             } else if is_shared && !flow.downloaded && conn != lane && stream == 0 && !waiting.contains(&(conn, token))
