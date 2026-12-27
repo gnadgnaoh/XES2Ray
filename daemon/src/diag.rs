@@ -20,6 +20,9 @@ const ESTABLISHED: u32 = 1 << 1;
 
 const SYN_SENT: u8 = 2;
 
+/// The kind of timer of what the kernel only remembers for a minute, after the program has closed it.
+const REMEMBERED: u8 = 3;
+
 /// Where `struct inet_diag_sockid` starts and how long it is.
 const REQUEST_ID: usize = 8;
 const ANSWER_ID: usize = 4;
@@ -37,6 +40,7 @@ pub fn close_udp(chosen: impl Fn(&Connection) -> bool) -> io::Result<()> {
 
 fn close_all(protocol: i32, states: u32, chosen: impl Fn(&Connection) -> bool) -> io::Result<()> {
     let mut netlink = Netlink::open(libc::NETLINK_SOCK_DIAG)?;
+    let (mut works, mut refusal) = (false, None);
     for family in Family::BOTH {
         let list = netlink.list(|| Request::new(SOCK_DIAG_BY_FAMILY, 0, &request(protocol, family, states)))?;
         for connection in list.iter().filter_map(Connection::of).filter(&chosen) {
@@ -45,12 +49,18 @@ fn close_all(protocol: i32, states: u32, chosen: impl Fn(&Connection) -> bool) -
             let mut body = request(protocol, family, u32::MAX);
             body[REQUEST_ID..].copy_from_slice(&id);
             match netlink.change(Request::new(SOCK_DESTROY, 0, &body)) {
-                Err(e) if e.raw_os_error() != Some(libc::ENOENT) => return Err(e),
-                _ => {}
+                Ok(()) => works = true,
+                // It has ended by itself.
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
+                // The others must not stay because of this one.
+                Err(e) => refusal = Some(e),
             }
         }
     }
-    Ok(())
+    match refusal {
+        Some(e) if !works => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// `struct inet_diag_req_v2`
@@ -73,10 +83,10 @@ pub struct Connection {
 }
 
 impl Connection {
-    /// Reads `struct inet_diag_msg`.
+    /// Reads `struct inet_diag_msg`. Nobody has what is only remembered, and older kernels refuse to end it.
     fn of(message: &Message) -> Option<Self> {
         let body = &message.body;
-        if body.len() < 72 {
+        if body.len() < 72 || body[2] == REMEMBERED {
             return None;
         }
         let id: [u8; ID] = body[ANSWER_ID..ANSWER_ID + ID].try_into().ok()?;

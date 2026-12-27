@@ -6,6 +6,7 @@ Bản chính thức đầu tiên.
 
 - App chạy bằng **XES2Ray Core**, lõi riêng viết mới bằng Rust, và nói chuyện được với máy chủ Xray nguyên bản. Trong gói cài không có Xray.
 - Có năm chế độ: TPROXY, REDIRECT + TPROXY, TUN và BPF2SOCKS cho máy đã root, VPN cho máy không root.
+- **DNS riêng tư của Android, trên máy dùng nhân 4.9 đến 5.15:** sau khi bật proxy hoặc đổi mạng, có lúc tên miền tìm được rồi lại mất tới một phút. Đó là do app bỏ sót những lần Android đã thử từ khi chưa có proxy. Giờ app chấm dứt hết những lần thử đó.
 - **Máy chủ đặt trong nhà, từ Android 17:** nút Thử và chế độ VPN giờ xin quyền vào mạng nội bộ. Trước đây Android lặng lẽ chặn, còn app chỉ báo là máy chủ không trả lời.
 - **TUN và VPN:** sửa một lỗi hiếm khiến app phải chờ tới một phút mới biết kết nối đã kết thúc, nếu nó ngừng đọc đúng lúc bộ đệm vừa đầy.
 - **VPN:** khi nhiều kết nối cùng tải lên hết tốc lực, app khác không còn phải chờ 1–2 giây mới mở được kết nối, và tải lên cũng nhanh hơn.

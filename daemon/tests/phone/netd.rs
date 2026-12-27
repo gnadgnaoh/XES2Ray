@@ -265,7 +265,11 @@ fn hello(name: &str) -> Vec<u8> {
 pub fn answer_for_provider(mut client: TcpStream) -> io::Result<()> {
     let from = client.peer_addr()?.ip();
     let mut head = [0; 5];
-    client.read_exact(&mut head)?;
+    if client.read_exact(&mut head).is_err() {
+        // It takes its time to say goodbye.
+        thread::sleep(Duration::from_secs(10));
+        return Ok(());
+    }
     let mut hello = vec![0; u16::from_be_bytes([head[3], head[4]]).into()];
     client.read_exact(&mut hello)?;
     if name_of(from).trim() == DIRECT || hello.windows(SILENT.len()).any(|part| part == SILENT.as_bytes()) {

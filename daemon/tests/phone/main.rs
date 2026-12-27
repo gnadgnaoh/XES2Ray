@@ -355,6 +355,8 @@ fn private_dns(daemon: &mut Daemon) -> Vec<Check> {
     let began = Instant::now();
     let early = thread::spawn(move || (netd.waits_for(SHIELDED, netd::DNS_OVER_TLS), began.elapsed()));
     let mut open = Line::silent(netd, netd::DNS_OVER_TLS);
+    // The kernel only remembers these, and before Linux 6.1 it lets nobody end them.
+    (0..20).for_each(|_| drop(Line::silent(netd, netd::DNS_OVER_TLS)));
     let result = daemon.start(plan("named"));
     let (end, took) = early.join().unwrap();
     let ends = end == ENDED || end == REFUSED;
