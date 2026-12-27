@@ -595,6 +595,9 @@ def follows_networks():
 def restart_android():
     for _ in range(3):
         root("killall system_server")
+        if API == 31:
+            # Its modem has room for three data connections, and those of an Android that has ended stay.
+            root("setprop ctl.restart vendor.ril-daemon")
         until(lambda: "not found" in shell("service check package"), 10)
         until(lambda: "not found" not in shell("service check package"), 120)
         # In the emulator with version 13 processes crash at their start every now and then. If it is the one
