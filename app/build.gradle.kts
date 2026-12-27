@@ -23,8 +23,8 @@ android {
         applicationId = "io.github.gnadgnaoh.xes2ray"
         minSdk = 26
         targetSdk = 37
-        versionCode = 14
-        versionName = "0.6.0"
+        versionCode = 15
+        versionName = "1.0.0"
         buildConfigField("String", "CORE", "\"$core\"")
         buildConfigField("String", "BPF2SOCKS", "\"${upstream["BPF2SOCKS_TAG"]}\"")
     }

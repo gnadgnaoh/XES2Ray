@@ -2,7 +2,9 @@
 
 App proxy VLESS cho Android, viết mới hoàn toàn bằng Kotlin và Rust. App chạy bằng **XES2Ray Core**, lõi riêng viết bằng Rust, nói chuyện được với máy chủ [Xray-core](https://github.com/XTLS/Xray-core) nguyên bản.
 
-> Dự án chưa phát hành bản chính thức. Cả năm chế độ dưới đây đã chạy được trên máy ảo Android và đang được thử trên máy thật.
+**[Tải bản mới nhất](https://github.com/gnadgnaoh/XES2Ray/releases/latest)** · [Có gì thay đổi](CHANGELOG.md)
+
+Hầu hết điện thoại dùng tệp `arm64-v8a`. Không rõ máy thuộc loại nào thì dùng `universal`.
 
 ## Năm chế độ
 

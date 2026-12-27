@@ -1,5 +1,15 @@
 # Thay đổi
 
+## 1.0.0
+
+Bản chính thức đầu tiên.
+
+- App chạy bằng **XES2Ray Core**, lõi riêng viết mới bằng Rust, và nói chuyện được với máy chủ Xray nguyên bản. Trong gói cài không có Xray.
+- Có năm chế độ: TPROXY, REDIRECT + TPROXY, TUN và BPF2SOCKS cho máy đã root, VPN cho máy không root.
+- **Máy chủ đặt trong nhà, từ Android 17:** nút Thử và chế độ VPN giờ xin quyền vào mạng nội bộ. Trước đây Android lặng lẽ chặn, còn app chỉ báo là máy chủ không trả lời.
+
+**Chọn tệp nào:** hầu hết điện thoại dùng `arm64-v8a`. Không rõ máy thuộc loại nào thì dùng `universal`. Module chỉ cần khi máy không cho app tự bật cùng máy.
+
 ## 0.6.0
 
 - **Chế độ TUN và VPN nhẹ hơn:** lõi tự đọc từng gói tin từ card mạng ảo. Chương trình đứng giữa (hev-socks5-tunnel) không còn trong gói cài.
@@ -7,7 +17,6 @@
 - **Mạng hay rớt gói:** khi gói xin kết nối tới máy chủ bị mất, lõi thử lại sau 0,3 giây thay vì 1 giây.
 - **Hotspot ở chế độ TUN:** khi Wi-Fi rớt nhiều gói cùng lúc, lõi gửi bù tất cả ngay, không phải lần lượt từng gói.
 - Máy chủ dùng `fragment`: sửa một lỗi rất hiếm làm kết nối đứng im khi máy chủ trả lời quá nhanh.
-- **Máy chủ đặt trong nhà, từ Android 17:** nút Thử và chế độ VPN giờ xin quyền vào mạng nội bộ. Trước đây Android lặng lẽ chặn, còn app chỉ báo là máy chủ không trả lời.
 
 ## 0.5.0
 
