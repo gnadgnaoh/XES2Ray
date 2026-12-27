@@ -499,8 +499,13 @@ fn apps_close_connections(daemon: &mut Daemon) -> Vec<Check> {
     let all_end = |name| {
         // Behind a device nobody says goodbye to a connection that was closing when the core was replaced,
         // and with an older kernel neither after a crash. The kernel forgets it after a minute or two.
-        let is_forgotten =
-            |line: &String| has_device() && line.ends_with(" 05 0") || !is_since(4, 5) && line.ends_with(" 09 0");
+        // The daemon closes the connection of its own test at once, and the core resets it at the same time. One of
+        // some thousand times the kernel does not notice that, also without any rules.
+        let is_forgotten = |line: &String| {
+            has_device() && line.ends_with(" 05 0")
+                || !is_since(4, 5) && line.ends_with(" 09 0")
+                || line.ends_with(":0009 05 0")
+        };
         let left = || closing().into_iter().filter(|line| !is_forgotten(line)).collect::<Vec<_>>();
         let end = eventually(|| left().is_empty());
         expect(format!("{name}: {:?}", left()), end)
