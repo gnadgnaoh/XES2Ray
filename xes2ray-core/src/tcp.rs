@@ -453,7 +453,8 @@ impl Stream {
             let left = self.kept.len().saturating_sub(done);
             let count = left.min(self.window.min(self.pace).saturating_sub(done)).min(self.largest);
             let is_enough = if everything { count == left || count >= self.mss || done == 0 } else { false };
-            let is_last = self.ends && !self.is_known && done + count == self.kept.len();
+            // Kernels before 6.16 throw away an end for which they have no room.
+            let is_last = self.ends && !self.is_known && done + count == self.kept.len() && self.window > done;
             if !is_last && (count == 0 || !is_enough && count < self.largest) {
                 return;
             }
@@ -564,14 +565,15 @@ impl Stream {
             self.slow_down(arrived);
         }
         if count >= 0 && after(segment.number, self.told) >= 0 {
+            if self.window == 0 && window > 0 && self.flight() == 0 {
+                // Until now we have only asked for room, and less and less often.
+                (self.tries, self.timer.wake) = (0, 0);
+            }
             (self.window, self.told) = (window, segment.number);
         }
         if self.wants_room && self.room() > 0 {
             self.wants_room = false;
             self.tell(OUT);
-            if self.flight() == 0 {
-                (self.tries, self.timer.wake) = (0, 0);
-            }
         }
     }
 
@@ -847,7 +849,8 @@ impl Stream {
         let held = self.incoming.len() + self.kept.len() + pieces;
         self.device.held.set(self.device.held.get() + held - self.counted);
         self.counted = held;
-        if self.timer.wake == 0 && (self.flight() > 0 || !self.kept.is_empty() || self.wants_room) {
+        let has_more = !self.kept.is_empty() || self.wants_room || self.ends && !self.is_known;
+        if self.timer.wake == 0 && !self.is_dead && (self.flight() > 0 || has_more) {
             self.timer.wake = self.now() + (self.patience << self.tries.min(8)).min(LONGEST);
         }
         self.stage != Stage::Over
@@ -1208,6 +1211,29 @@ mod tests {
 
     fn short(heard: &[Heard]) -> Vec<(u8, u32, u32, usize)> {
         heard.iter().map(|heard| (heard.flags, heard.number, heard.confirms, heard.data.len())).collect()
+    }
+
+    #[test]
+    fn the_end_waits_for_room() {
+        let app = App::with(&USUAL, 1);
+        assert_eq!(app.write(&[7; 128]), Some(128));
+        assert_eq!(short(&app.settle()), [(ACK, 5000, 1000, 128)]);
+        // The app does not read that now, and nothing more comes for it.
+        app.say_with(ACK, 1000, 5128, 0, &[]);
+        let app = app.leave();
+        assert_eq!(app.settle(), []);
+        for _ in 0..6 {
+            app.wait(10_000);
+            assert_eq!(short(&app.settle()), [(ACK, 5127, 1000, 0)]);
+            app.say_with(ACK, 1000, 5128, 0, &[]);
+        }
+        // When it does, it hears at once that this was all, and soon once more if that gets lost.
+        app.say_with(ACK, 1000, 5128, 500, &[]);
+        assert_eq!(short(&app.settle()), [(FIN | ACK, 5128, 1000, 0)]);
+        app.wait(SHORTEST);
+        assert_eq!(short(&app.settle()), [(FIN | ACK, 5128, 1000, 0)]);
+        app.say_with(FIN | ACK, 1000, 5129, 500, &[]);
+        assert_eq!(short(&app.ends()), [(ACK, 5129, 1001, 0)]);
     }
 
     #[test]
