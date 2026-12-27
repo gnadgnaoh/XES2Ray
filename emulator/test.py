@@ -458,13 +458,17 @@ def serve(certificate):
 # The test
 
 def step(name, good, details=lambda: ""):
-    """`details` can tell more if it is not good."""
-    print(f"{'ok    ' if good else 'FAILED'} {name}", flush=True)
+    """`details` can tell more if it is not good. The time is that since the last step."""
+    print(f"{'ok    ' if good else 'FAILED'} {name}, {time.monotonic() - step.last:.0f} s", flush=True)
     if not good:
         failed.append(name)
         picture("failed")
         print("       " + str(details()).replace("\n", "\n       "), flush=True)
+    step.last = time.monotonic()
     return good
+
+
+step.last = time.monotonic()
 
 
 def everything(link):
