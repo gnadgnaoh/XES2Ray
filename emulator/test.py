@@ -160,7 +160,16 @@ def turn_to(page, *entries):
     that is busy does not notice every touch."""
     if page not in places:
         tap(page)
-    until(lambda: tap_again(page) or until(lambda: any(named(nodes(), entry) for entry in entries), 5))
+
+    def is_open():
+        tap_again(page)
+        if until(lambda: any(named(nodes(), entry) for entry in entries), 5):
+            return True
+        # It may have been seen while everything was still moving.
+        if button := find(page, 1):
+            places[page] = button.middle
+        return False
+    until(is_open)
 
 
 def choose(setting, value):
@@ -235,17 +244,25 @@ class Laptop:
     TOOLS = "/data/local/tmp/busybox"
 
     def __init__(self):
-        self.device = "avf_tap_fixed" if API >= 36 else "usb0"
+        # Android 16 only takes devices of virtual machines this way, and versions before that only those of others.
+        self.device = "avf_tap_fixed" if API >= 36 else "wlan9"
         root(f"ip link add {self.device} type veth peer name laptop")
         # There is a namespace as long as someone is in it.
-        self.home = root(f"setsid {self.TOOLS} unshare -n sleep 3000 < /dev/null > /dev/null 2>&1 & echo $!").strip()
-        time.sleep(1)
+        note = "/data/local/tmp/laptop"
+        waits = f"{self.TOOLS} unshare -n sh -c 'echo $$ > {note}; exec sleep 3000'"
+        root(f"rm -f {note}; {waits} < /dev/null > /dev/null 2>&1 &")
+        until(lambda: root(f"cat {note}").strip().isdigit())
+        self.home = root(f"cat {note}").strip()
         print(root(f"ip link set laptop netns {self.home} && ip link set {self.device} up").strip())
 
     def do(self, command, **options):
         return root(f"{self.TOOLS} nsenter -t {self.home} -n sh -c {shlex.quote(command)}", **options)
 
     def connects(self):
+        """Android has to share its network again whenever it has started again."""
+        shared = lambda: f"iif {self.device} " in root("ip rule")
+        if shared():
+            return True
         time.sleep(2)
         print(shell("/system/xbin/su 1000 sh -c " + shlex.quote(f"{JAVA} Share {self.device}")).strip())
         address = lambda: re.search(r"inet ((\d+\.\d+\.\d+)\.(\d+))/(\d+)", root(f"ip -4 address show dev {self.device}"))
@@ -253,9 +270,10 @@ class Laptop:
             return False
         self.gateway, net, last, length = address().groups()
         own = 77 if last != "77" else 78
-        self.do(f"ip address add {net}.{own}/{length} dev laptop; ip link set lo up; ip link set laptop up; ip route add default via {self.gateway}")
+        self.do(f"ip address flush dev laptop; ip address add {net}.{own}/{length} dev laptop; ip link set lo up; ip link set laptop up")
+        self.do(f"ip route add default via {self.gateway}")
         # Then Android has also found a network for it.
-        return until(lambda: f"iif {self.device} " in root("ip rule"))
+        return until(shared)
 
     def fetch(self, protocol, host, port=80):
         return self.do(f"{FETCH} {protocol} {host} {port}").strip()
@@ -724,8 +742,9 @@ def hotspot(link):
     tap("Settings")
     tap("Shared connection")
     tap("Home")
-    laptop = Laptop()
-    if step("Android shares its network", laptop.connects(), laptop.state):
+    if API < 30:
+        print("this Android does not share its network in the emulator")
+    elif step("Android shares its network", (laptop := Laptop()).connects(), lambda: laptop.state()):
         step("without the proxy the laptop does not reach the hidden host", GREETING not in laptop.fetch("tcp", ADDRESS))
         for mode in ("TPROXY", *OTHERS[:2]):
             attempt(with_laptop, mode, laptop)
@@ -736,7 +755,7 @@ def with_laptop(mode, laptop):
     open_app()
     choose("Mode", mode)
     tap("Proxy")
-    if not step(f"{mode} works", until(is_proxied), situation):
+    if not step(f"{mode} works", until(is_proxied), situation) or not step("the laptop is there", laptop.connects(), laptop.state):
         return
     step("the laptop is behind the proxy, too", until(lambda: GREETING in laptop.fetch("tcp", ADDRESS)), laptop.state)
     step("so is its UDP", GREETING in laptop.fetch("udp", ADDRESS, 9), laptop.state)
@@ -750,7 +769,12 @@ def with_laptop(mode, laptop):
 def with_server_nearby(link):
     """To the phone 10.0.2.2 is this machine."""
     open_link(link.replace(f"@{SERVER}:", "@10.0.2.2:").replace("Test%20server", "Server%20nearby"))
+    # A message has the same words for a moment.
+    time.sleep(10)
+    tap("Servers")
     tap("Server nearby")
+    tap("Home")
+    step("it is chosen", find("Server nearby") is not None)
     picture("nearby")
     choose("Mode", "TPROXY")
     tap("Proxy")
