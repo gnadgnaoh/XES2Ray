@@ -30,8 +30,9 @@ const MOST_CUT: usize = 65_000;
 const MOST_WHOLE: usize = 32_000;
 /// So often packets are read before others have their turn.
 const PACKETS: usize = 128;
-/// More connections at once are too many.
+/// More connections at once are too many. That is said once in so many milliseconds.
 const STREAMS: usize = 16_384;
+const REMINDER: u64 = 10_000;
 /// So many buffers wait for the next one who needs one, and all of them are not larger than this.
 const SPARE: usize = 16;
 const SPARE_SIZE: usize = 2 << 20;
@@ -57,6 +58,8 @@ pub struct Device {
     /// The last packet had this one.
     number: Cell<u16>,
     failures: Cell<u32>,
+    /// When there were too many connections, and somebody has said that.
+    warned: Cell<u64>,
     #[cfg(feature = "mistakes")]
     luck: luck::Luck,
 }
@@ -81,6 +84,7 @@ impl Device {
             held: Cell::new(0),
             number: Cell::new(0),
             failures: Cell::new(0),
+            warned: Cell::new(0),
             #[cfg(feature = "mistakes")]
             luck: luck::Luck::default(),
         }
@@ -330,7 +334,11 @@ impl Core {
         }
         if self.streams.len() >= STREAMS {
             // The app tries again.
-            return note!(Warning, "too many connections, one of {app} has to wait");
+            if device.warned.get() == 0 || self.now - device.warned.get() > REMINDER {
+                device.warned.set(self.now);
+                note!(Warning, "there are {STREAMS} connections, and one of {app} has to wait");
+            }
+            return;
         }
         let (token, first) = (self.streams.reserve(), self.dice() as u32);
         let stream = Stream::new(device.clone(), token, app, other, &segment, first);

@@ -721,6 +721,14 @@ mod tests {
     }
 
     #[test]
+    fn a_filler_means_nothing() {
+        let (mut frames, all) = (Frames::default(), [&FILLER[..], &FILLER, &[0, 1, 7]].concat());
+        let mut rest = &all[..];
+        assert_eq!(frames.next(&mut rest).unwrap(), Some(Frame::Data(&[7])));
+        assert!(frames.is_between() && rest.is_empty());
+    }
+
+    #[test]
     fn frames_that_do_not_belong_there_are_refused() {
         for wrong in [&b"\x05\x01\x00"[..], b"\x08\x04\x00\x00\x00\x01", b"\x01\x80\x04\x00\x00"] {
             assert!(Frames::default().next(&mut &wrong[..]).is_err());
