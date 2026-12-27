@@ -856,7 +856,8 @@ def with_private_dns(mode, directory, wait):
         agree()
     if not finds_names_soon(f"names are found with {mode}"):
         return
-    step("connections go through the proxy", GREETING in fetch("tcp", ADDRESS), situation)
+    # As soon as the provider answers, Android may think better of another network and change to that.
+    step("connections go through the proxy", until(lambda: GREETING in fetch("tcp", ADDRESS), 10), situation)
     step("Android knows that there is internet", until(has_internet), lambda: shell("dumpsys connectivity")[:3000])
     # In a VPN, Android 9 does without private DNS.
     is_used = mode != "VPN" or API > 28
@@ -890,7 +891,7 @@ def with_private_dns(mode, directory, wait):
     step("without the proxy there are names", until(finds_names, 90))
     tap_again("Proxy")
     finds_names_soon("names are found with the proxy, too")
-    step("connections go through the proxy", GREETING in fetch("tcp", ADDRESS), situation)
+    step("connections go through the proxy", until(lambda: GREETING in fetch("tcp", ADDRESS), 10), situation)
     tap_again("Proxy")
     until(lambda: not cores())
     step("private DNS is what the user wants", until(is_strict))
