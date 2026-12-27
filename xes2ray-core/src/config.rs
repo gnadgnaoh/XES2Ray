@@ -2028,6 +2028,19 @@ mod tests {
     }
 
     #[test]
+    fn only_direct_connections_have_another_way() {
+        let ways = [("direct".to_owned(), Way::Direct), ("block".to_owned(), Way::Block)];
+        let made = |target: &str, network: &str| {
+            let rule = json!({ "outboundTag": target, "network": network, "port": "5228-5230", "otherwise": "proxy" });
+            super::rule(&rule, &ways).map(|(_, way)| way)
+        };
+        assert_eq!(made("direct", "tcp").unwrap(), Way::Either);
+        assert!(made("direct", "tcp,udp").is_err() && made("direct", "udp").is_err() && made("block", "tcp").is_err());
+        let rule = json!({ "outboundTag": "direct", "network": "tcp" });
+        assert_eq!(super::rule(&rule, &ways).unwrap().1, Way::Direct);
+    }
+
+    #[test]
     fn wrong_settings_are_refused_politely() {
         let tls = json!({"serverName": "a.test", "alpn": ["h2"], "fingerprint": "chrome", "pinnedPeerCertSha256": "ab".repeat(32),
             "verifyPeerCertByName": "b.test", "minVersion": "1.2", "echConfigList": "udp://1.1.1.1"});
