@@ -74,7 +74,10 @@ impl Kernel {
             tethered.map(|name| (name.clone(), policy.uses_bridge())).collect()
         });
         for (name, bridge) in self.held.extract_if(.., |interface| !held.contains(interface)) {
-            tether::release(&mut self.netlink, &name, bridge).with_context(|| format!("cannot release {name}"))?;
+            // It may be going away itself.
+            if let Err(e) = tether::release(&mut self.netlink, &name, bridge) {
+                warn!("cannot release {name}: {e}");
+            }
         }
         match policy {
             Some((policy, network)) => {
@@ -104,13 +107,13 @@ impl Kernel {
                 }
             }
             None => {
-                for family in Family::BOTH {
-                    let removed = firewall::apply(family, None);
-                    let removed = removed.and_then(|()| Ok(route::remove(&mut self.netlink, family)?));
-                    if family == Family::V4 {
-                        removed?;
-                    }
-                }
+                let mut clean = |family| {
+                    firewall::apply(family, None)?;
+                    route::remove(&mut self.netlink, family).context("cannot remove the routing")
+                };
+                // Not every phone has it, and `is_dirty` only knows about the other one.
+                let _ = clean(Family::V6);
+                clean(Family::V4)?;
             }
         }
         self.held = held;
