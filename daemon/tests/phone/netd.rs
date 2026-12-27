@@ -250,7 +250,7 @@ fn call(provider: &str) -> io::Result<Socket> {
 }
 
 /// The first message of TLS, as far as the core looks at it. What follows is not encrypted here.
-fn hello(name: &str) -> Vec<u8> {
+pub fn hello(name: &str) -> Vec<u8> {
     fn sized(size: usize, content: &[u8]) -> Vec<u8> {
         [&(content.len() as u32).to_be_bytes()[4 - size..], content].concat()
     }

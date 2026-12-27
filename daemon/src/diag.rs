@@ -5,8 +5,8 @@ use std::net::IpAddr;
 
 use log::debug;
 
-use crate::netlink::{Message, Netlink, Request, u32_at};
-use crate::route::Family;
+use crate::netlink::{Netlink, Request, attributes, number, u32_at};
+use crate::route::{Family, NET_ID};
 
 const SOCK_DIAG_BY_FAMILY: u16 = 20;
 const SOCK_DESTROY: u16 = 21;
@@ -28,28 +28,35 @@ const REQUEST_ID: usize = 8;
 const ANSWER_ID: usize = 4;
 const ID: usize = 48;
 
-/// Closes the connections of TCP that are `chosen`. Whoever uses them hears of it at once.
-pub fn close(chosen: impl Fn(&Connection) -> bool) -> io::Result<()> {
+/// How long `struct inet_diag_msg` is. After that there may be the mark of the socket.
+const ANSWER: usize = 72;
+const MARK: u16 = 15;
+
+/// Closes the connections of TCP that are `chosen`. Whoever uses them hears of it at once. Returns how many
+/// there were.
+pub fn close(chosen: impl Fn(&Connection) -> bool) -> io::Result<usize> {
     close_all(libc::IPPROTO_TCP, STATES, chosen)
 }
 
 /// The same for those of UDP, which is what QUIC uses. Kernels before 4.9 cannot do that.
-pub fn close_udp(chosen: impl Fn(&Connection) -> bool) -> io::Result<()> {
+pub fn close_udp(chosen: impl Fn(&Connection) -> bool) -> io::Result<usize> {
     close_all(libc::IPPROTO_UDP, ESTABLISHED, chosen)
 }
 
-fn close_all(protocol: i32, states: u32, chosen: impl Fn(&Connection) -> bool) -> io::Result<()> {
+fn close_all(protocol: i32, states: u32, chosen: impl Fn(&Connection) -> bool) -> io::Result<usize> {
     let mut netlink = Netlink::open(libc::NETLINK_SOCK_DIAG)?;
-    let (mut works, mut refusal) = (false, None);
+    let (mut count, mut refusal) = (0, None);
     for family in Family::BOTH {
         let list = netlink.list(|| Request::new(SOCK_DIAG_BY_FAMILY, 0, &request(protocol, family, states)))?;
-        for connection in list.iter().filter_map(Connection::of).filter(&chosen) {
-            let Connection { id, uid, source, port, answered } = connection;
-            debug!("a connection of user {uid} from {source} to port {port} ends, answered: {answered}");
+        for connection in list.iter().filter_map(|one| Connection::of(&one.body)).filter(&chosen) {
+            let Connection { id, uid, source, port, answered, network } = connection;
+            debug!(
+                "a connection of user {uid} from {source} to port {port} ends, answered: {answered}, network {network:?}"
+            );
             let mut body = request(protocol, family, u32::MAX);
             body[REQUEST_ID..].copy_from_slice(&id);
             match netlink.change(Request::new(SOCK_DESTROY, 0, &body)) {
-                Ok(()) => works = true,
+                Ok(()) => count += 1,
                 // It has ended by itself.
                 Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
                 // The others must not stay because of this one.
@@ -58,8 +65,8 @@ fn close_all(protocol: i32, states: u32, chosen: impl Fn(&Connection) -> bool) -
         }
     }
     match refusal {
-        Some(e) if !works => Err(e),
-        _ => Ok(()),
+        Some(e) if count == 0 => Err(e),
+        _ => Ok(count),
     }
 }
 
@@ -80,13 +87,14 @@ pub struct Connection {
     pub port: u16,
     /// Otherwise it has only been tried so far.
     pub answered: bool,
+    /// Android's number for the network it belongs to, or zero. Kernels before 4.9 may not tell.
+    pub network: Option<u32>,
 }
 
 impl Connection {
     /// Reads `struct inet_diag_msg`. Nobody has what is only remembered, and older kernels refuse to end it.
-    fn of(message: &Message) -> Option<Self> {
-        let body = &message.body;
-        if body.len() < 72 || body[2] == REMEMBERED {
+    fn of(body: &[u8]) -> Option<Self> {
+        if body.len() < ANSWER || body[2] == REMEMBERED {
             return None;
         }
         let id: [u8; ID] = body[ANSWER_ID..ANSWER_ID + ID].try_into().ok()?;
@@ -96,6 +104,42 @@ impl Connection {
             IpAddr::from(<[u8; 16]>::try_from(&id[4..20]).ok()?)
         };
         let port = u16::from_be_bytes([id[2], id[3]]);
-        Some(Self { id, uid: u32_at(body, 64), source, port, answered: body[1] != SYN_SENT })
+        let mark = attributes(body, ANSWER).find(|(kind, _)| *kind == MARK).map(|(_, mark)| number(mark));
+        let network = mark.map(|mark| mark & NET_ID);
+        Some(Self { id, uid: u32_at(body, 64), source, port, answered: body[1] != SYN_SENT, network })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::netlink::put;
+
+    /// What the kernel says about a connection of user 8642 from 10.0.2.15 to port 443.
+    fn message(timer: u8) -> Vec<u8> {
+        let mut body = vec![0; ANSWER];
+        body[..3].copy_from_slice(&[libc::AF_INET as u8, 1, timer]);
+        body[6..8].copy_from_slice(&443u16.to_be_bytes());
+        body[8..12].copy_from_slice(&[10, 0, 2, 15]);
+        body[64..68].copy_from_slice(&8642u32.to_ne_bytes());
+        // Whether one side has ended it.
+        put(&mut body, 8, &[0]);
+        body
+    }
+
+    #[test]
+    fn connections_tell_whose_they_are() {
+        let mut message = message(0);
+        let connection = Connection::of(&message).unwrap();
+        let Connection { uid, source, port, answered, network, .. } = connection;
+        assert_eq!((uid, source.to_string().as_str(), port, answered), (8642, "10.0.2.15", 443, true));
+        assert_eq!(network, None);
+        put(&mut message, MARK, &0x000c_0064u32.to_ne_bytes());
+        assert_eq!(Connection::of(&message).unwrap().network, Some(100));
+    }
+
+    #[test]
+    fn nobody_has_what_is_only_remembered() {
+        assert!(Connection::of(&message(REMEMBERED)).is_none());
     }
 }

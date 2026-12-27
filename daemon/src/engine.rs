@@ -11,6 +11,7 @@ use serde::Serialize;
 
 use crate::android;
 use crate::core::{self, Core, HIDDEN_ADDRESS, Traffic};
+use crate::diag::Connection;
 use crate::journal;
 use crate::network::{Kind, Network, Place};
 use crate::plan::{Mode, Plan};
@@ -500,17 +501,18 @@ impl Engine {
         {
             warn!("the core stays with its server: {e:#}");
         }
+        // Those of bpf2socks for DNS lead to a server of the old network.
+        let is_bridge = self.state.plan.as_ref().is_some_and(|plan| plan.mode == Mode::Bpf2socks);
+        let leaves_bridge = is_bridge && old.is_left(&self.network);
         // Connections to the server would stay on the old network until it is gone for good. IPv4 and
         // IPv6 do not always move at the same time, so the interface does not tell.
-        let mut left = old.addresses;
-        left.retain(|address| !self.network.addresses.contains(address));
-        if !left.is_empty() && self.state.plan.as_ref().is_some_and(|plan| plan.mode == Mode::Bpf2socks) {
-            // Its connections for DNS lead to a server of the old network.
-            left.push(HIDDEN_ADDRESS.into());
-        }
-        if !left.is_empty()
+        let is_lost = |connection: &Connection| {
+            leaves_bridge && connection.source == HIDDEN_ADDRESS
+                || old.loses(connection.source, connection.network, &self.network)
+        };
+        if old.has_lost(&self.network)
             && let Some(core) = &self.core
-            && let Err(e) = core.close_connections(&left)
+            && let Err(e) = core.close_connections(is_lost)
         {
             // Not every kernel can do that, but a new process does not have any.
             info!("the core starts again, as its old connections cannot be closed: {e}");

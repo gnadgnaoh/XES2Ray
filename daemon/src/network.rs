@@ -153,6 +153,30 @@ impl Network {
         })
     }
 
+    /// Whether the phone has lost an address on the way to the `next` network, or left this one.
+    pub fn has_lost(&self, next: &Self) -> bool {
+        self.is_left(next) || self.addresses.iter().any(|address| !next.addresses.contains(address))
+    }
+
+    /// Whether the phone is in another one now. If Android does not say so, only the addresses tell.
+    pub fn is_left(&self, next: &Self) -> bool {
+        match (self.id, next.id) {
+            (Some(id), Some(next)) => id != next,
+            _ => self.addresses.iter().any(|address| !next.addresses.contains(address)),
+        }
+    }
+
+    /// Whether a connection from `source` is of no use in the `next` network. Android binds each of them to the
+    /// `number` of its network, if the kernel tells, and leads it nowhere when that is gone. This is also so if the
+    /// phone has got the same address again.
+    pub fn loses(&self, source: IpAddr, number: Option<u32>, next: &Self) -> bool {
+        let is_bound = match (self.id, next.id) {
+            (Some(id), Some(next)) => id != next && number.is_none_or(|number| number == id),
+            _ => false,
+        };
+        self.addresses.contains(&source) && (is_bound || !next.addresses.contains(&source))
+    }
+
     /// Destinations that stay outside the proxy because they are nearby.
     pub fn local(&self, family: Family) -> impl Iterator<Item = &Range> {
         PRIVATE.iter().chain(&self.connected).filter(move |range| Family::of(&range.address) == family)
@@ -225,6 +249,42 @@ mod tests {
         ]);
         let text: Vec<_> = ranges.iter().map(Range::to_string).collect();
         assert_eq!(text, ["203.0.113.64/27", "2001:db8:a:1::/64"]);
+    }
+
+    #[test]
+    fn connections_end_with_their_network() {
+        let network = |id, addresses: &[&str]| Network {
+            id,
+            addresses: addresses.iter().map(|address| address.parse().unwrap()).collect(),
+            ..Network::default()
+        };
+        let (address, other) = ("10.0.2.15".parse().unwrap(), "10.0.2.16".parse().unwrap());
+        let mobile = network(Some(100), &["10.0.2.15", "fec0::1"]);
+        assert!(!mobile.is_left(&mobile) && !mobile.has_lost(&mobile));
+        assert!(!mobile.loses(address, None, &mobile));
+
+        // It takes a while until IPv6 is there again.
+        let later = network(Some(100), &["10.0.2.15"]);
+        assert!(mobile.has_lost(&later) && !later.has_lost(&mobile) && !mobile.is_left(&later));
+        assert!(mobile.loses("fec0::1".parse().unwrap(), Some(100), &later));
+        assert!(!mobile.loses(address, None, &later));
+
+        let wifi = network(Some(101), &["10.0.2.16"]);
+        assert!(mobile.is_left(&wifi));
+        assert!(mobile.loses(address, Some(100), &wifi) && mobile.loses(address, Some(0), &wifi));
+        assert!(!mobile.loses(other, Some(101), &wifi) && !mobile.loses(other, None, &wifi));
+
+        let again = network(Some(103), &["10.0.2.15", "fec0::1"]);
+        assert!(mobile.is_left(&again));
+        assert!(mobile.loses(address, Some(100), &again) && mobile.loses(address, None, &again));
+        // One of these has just been opened, and the other one is not bound.
+        assert!(!mobile.loses(address, Some(103), &again) && !mobile.loses(address, Some(0), &again));
+
+        // Without the rules of Android only the address tells.
+        let plain = network(None, &["10.0.2.15"]);
+        assert!(!plain.is_left(&again) && !plain.loses(address, None, &again));
+        assert!(plain.is_left(&wifi) && plain.loses(address, None, &wifi));
+        assert!(!again.loses(address, Some(103), &plain) && again.loses("fec0::1".parse().unwrap(), None, &plain));
     }
 
     #[test]

@@ -17,7 +17,7 @@ use crate::kernel::{self, Kernel};
 use crate::names::Names;
 use crate::network::Network;
 use crate::plan::{Mode, Plan};
-use crate::private_dns::{self, DNS_OVER_TLS, Watch};
+use crate::private_dns::{self, Watch};
 use crate::probe::{self, Verdict};
 use crate::process::{Program, hear};
 use crate::route::Family;
@@ -342,7 +342,7 @@ fn end_attempts(policy: &Policy) {
     let result = diag::close(|connection| {
         let is_outside = connection.uid != USER && !connection.source.is_loopback();
         // Android would ask past the proxy as long as it has a connection.
-        is_outside && (connection.port == DNS_OVER_TLS || !connection.answered && uses_proxy(connection.uid))
+        private_dns::is_try(connection) || is_outside && !connection.answered && uses_proxy(connection.uid)
     });
     if let Err(e) = result {
         debug!("what has begun without the proxy goes on: {e}");

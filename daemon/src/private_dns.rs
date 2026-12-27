@@ -8,20 +8,21 @@
 //! only starts over once it has been off. So if apps find no names, although the DNS servers of the
 //! network have an answer, it is switched off and on.
 
-use std::fs;
 use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::process::Command;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::thread;
 use std::time::{Duration, Instant};
+use std::{env, fs, thread};
 
+use anyhow::Result;
+use log::{debug, info, warn};
 use socket2::{Domain, Socket, Type};
 
-use log::{debug, info, warn};
-
+use crate::core::USER;
+use crate::diag::{self, Connection};
 use crate::firewall::PROTECTED;
 use crate::names::{Kind, Source, ask, found};
 use crate::{android, sys};
@@ -51,7 +52,8 @@ const RECHECK: &str = "recheck";
 /// Whatever happens to us, private DNS has to come back. So this does not depend on us, not even on
 /// somebody who reads what it prints. If the user has changed something in between, that stays. Android
 /// only finds out again where the provider is after it has looked at the network, and it takes the shortest
-/// time to do that while private DNS is off.
+/// time to do that while private DNS is off. That is also when it forgets about a try that fails. One that
+/// still hangs would do so later, and then it would count more than the answer to the next one.
 const START_OVER: &str = "
 trap '' PIPE
 before=$(mode)
@@ -63,6 +65,7 @@ esac
 cmd settings put global private_dns_mode off || exit
 recheck
 sleep 0.5
+\"$XES2RAYD\" forget
 until now=$(mode) && [ \"$now\" != off ]; do cmd settings $back || sleep 1; done
 ";
 
@@ -144,16 +147,33 @@ impl AsRawFd for Watch {
     }
 }
 
+/// Whether Android asks the provider in it, or finds out whether that answers. What the core has is its own.
+pub fn is_try(connection: &Connection) -> bool {
+    connection.port == DNS_OVER_TLS && connection.uid != USER && !connection.source.is_loopback()
+}
+
+/// Ends all tries of Android. What this prints gets into the log.
+pub fn forget() -> Result<()> {
+    println!("{} tries end", diag::close(is_try)?);
+    Ok(())
+}
+
 /// The proxy has gone before the provider has answered. Has Android start over without waiting for it.
 pub fn start_over() {
     info!("Android starts over with private DNS, now without the proxy");
-    let script = format!("{TOOLS}([ \"$(mode)\" = {STRICT} ] || exit\n{START_OVER}) < /dev/null > /dev/null 2>&1 &");
-    let _ = sys::run(Command::new("sh").args(["-c", &script]), &[], Duration::from_secs(2));
+    let script = format!("([ \"$(mode)\" = {STRICT} ] || exit\n{START_OVER}) < /dev/null > /dev/null 2>&1 &");
+    let _ = sys::run(&mut shell(&script), &[], Duration::from_secs(2));
 }
 
 fn run(script: &str) {
-    let result = Command::new("sh").args(["-c", &format!("{TOOLS}{script}")]).output();
+    let result = shell(script).output();
     debug!("{script}: {result:?}");
+}
+
+fn shell(script: &str) -> Command {
+    let mut command = Command::new("sh");
+    command.args(["-c", &format!("{TOOLS}{script}")]).env("XES2RAYD", env::current_exe().unwrap_or_default());
+    command
 }
 
 fn watch(news: &Receiver<News>, mut engine: UnixStream) {

@@ -35,8 +35,8 @@ use app::{ADDRESS, App, Line, Sniffer, TEXT, closing, fresh_name, meanwhile};
 use daemon::{Daemon, processes};
 use world::{
     Groups, Permissions, Phone, QUESTION, QUIC_PORT, SERVER, default_network, families, freeze_server, has_ipv6,
-    inside, is_since, kernel, leave_network, netd_starts, offers_bbr, output, over_quic, packages, run, share_network,
-    traces,
+    inside, is_since, kernel, leave_network, netd_starts, offers_bbr, output, over_quic, packages, renumber, run,
+    share_network, traces,
 };
 
 /// Addresses the proxy server connects from, for the two servers a and b.
@@ -77,6 +77,11 @@ const EXPLICIT: u32 = 1 << 16;
 const PROTECTED: u32 = 1 << 17;
 const MOBILE: u32 = 100;
 const WIFI: u32 = 101;
+/// The number that the mobile network gets the next time.
+const LATER: u32 = 102;
+
+/// The user that the core is.
+const CORE_USER: u32 = 8642;
 
 /// How connections get from the apps to the core. There is a phone for each.
 const MODES: [&str; 5] = ["tproxy", "redirect", "tun", "bpf2socks", "vpn"];
@@ -209,6 +214,9 @@ fn everything(test: &mut Test) {
     test.section("a server over QUIC", server_over_quic);
     test.section("another config", another_config);
     test.section("another network", another_network);
+    if !in_vpn() {
+        test.section("another network with the same address", same_address);
+    }
     test.section("only on Wi-Fi", only_on_wifi);
     test.section("the core crashes", core_crashes);
     if bridge() {
@@ -398,10 +406,12 @@ fn private_dns(daemon: &mut Daemon) -> Vec<Check> {
     netd::LOSES_ANSWERS.store(false, Ordering::Relaxed);
 
     netd::loses_provider();
+    let mut hangs = Line::silent(netd, netd::DNS_OVER_TLS).says(&netd::hello(netd::SILENT));
     checks.extend([
         arrives("Android does not notice that the provider is back", name(), "nothing"),
         expect("the user chooses the server again", daemon.start(plan("named")).is_ok()),
         expect("that makes Android start over", eventually(|| netd::is_strict() && name() == A && netd::is_strict())),
+        expect("a try from before that does not go on", !is_since(4, 5) || hangs.ends()),
     ]);
 
     stop(daemon);
@@ -991,6 +1001,30 @@ fn another_network(daemon: &mut Daemon) -> Vec<Check> {
     }
     move_to(daemon, "rmnet0");
     daemon.wait_for(|daemon| daemon.status()["interface"] == "rmnet0");
+    checks.push(all_go(BROWSER, A));
+    checks
+}
+
+/// The mobile network has gone and comes back. Android leads nothing that belongs to the old one there.
+fn same_address(daemon: &mut Daemon) -> Vec<Check> {
+    // Like connections of the core that go to a server.
+    let core = |mark| App { mark, ..App::of(CORE_USER) };
+    let open = |mark, kind| Line::to(NEIGHBOUR, core(mark), if kind == Type::STREAM { 80 } else { 4000 }, kind);
+    let (mut old, mut old_quic) = (open(MOBILE, Type::STREAM), open(MOBILE, Type::DGRAM));
+    let (mut free, mut free_quic) = (open(0, Type::STREAM), open(0, Type::DGRAM));
+    renumber("rmnet0", MOBILE, LATER);
+    let mut checks = vec![expect("connections to the server do not stay behind", old.ends())];
+    // Older kernels do not tell which ones belong to it, or cannot end the last kind.
+    if is_since(4, 9) {
+        checks.extend([
+            expect("neither do those over UDP", old_quic.ends()),
+            arrives("others go on", free.ask(), DIRECT),
+            arrives("also over UDP", free_quic.ask(), DIRECT),
+        ]);
+    }
+    checks.push(all_go(BROWSER, A));
+    renumber("rmnet0", LATER, MOBILE);
+    checks.push(expect("the proxy is on", eventually(|| daemon.status()["state"] == "on")));
     checks.push(all_go(BROWSER, A));
     checks
 }

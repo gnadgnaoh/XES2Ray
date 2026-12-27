@@ -2,7 +2,7 @@
 
 use std::fs::{self, Permissions};
 use std::io::{self, BufRead, BufReader, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::ops::AddAssign;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
@@ -278,15 +278,15 @@ impl Core {
         self.api("rmo", &tags, &[])
     }
 
-    /// Closes connections that start from one of `addresses`.
-    pub fn close_connections(&self, addresses: &[IpAddr]) -> io::Result<()> {
+    /// Closes its connections that are `lost`.
+    pub fn close_connections(&self, lost: impl Fn(&Connection) -> bool) -> io::Result<()> {
         if self.user != Some(USER) {
             return Err(io::Error::other("other programs have the same user"));
         }
-        let is_left = |connection: &Connection| connection.uid == USER && addresses.contains(&connection.source);
-        diag::close(is_left)?;
+        let is_lost = |connection: &Connection| connection.uid == USER && lost(connection);
+        diag::close(is_lost)?;
         // Without this, QUIC finds out by itself, only later.
-        if let Err(e) = diag::close_udp(is_left) {
+        if let Err(e) = diag::close_udp(is_lost) {
             debug!("this kernel cannot close connections over UDP: {e}");
         }
         Ok(())

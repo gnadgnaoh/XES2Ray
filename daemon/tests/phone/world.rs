@@ -494,6 +494,20 @@ pub fn default_network(name: &str) {
     lead(DEFAULT, name);
 }
 
+/// The network behind `name` is set up once more, with another number.
+pub fn renumber(name: &str, old: u32, new: u32) {
+    let table = NETWORKS.iter().find(|network| network.0 == name).unwrap().2;
+    for family in families() {
+        leave_network(family);
+        for (preference, chosen) in [(16000, EXPLICIT), (23000, 0)] {
+            let rule = |id| format!("pref {preference} fwmark {:#x}/0x1ffff iif lo lookup {table}", chosen | id);
+            run(&format!("ip {family} rule del {}", rule(old)));
+            run(&format!("ip {family} rule add {}", rule(new)));
+        }
+    }
+    default_network(name);
+}
+
 /// IPv4 and IPv6 do not always move at the same time.
 pub fn leave_network(family: &str) {
     run(&format!("ip {family} rule del {DEFAULT}"));

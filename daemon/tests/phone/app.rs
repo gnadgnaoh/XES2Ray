@@ -207,7 +207,11 @@ pub struct Line(io::Result<Socket>);
 
 impl Line {
     pub fn open(app: App, port: u16, kind: Type) -> Self {
-        let mut line = Self(app.socket(SocketAddr::new(HOST.parse().unwrap(), port), kind));
+        Self::to(HOST, app, port, kind)
+    }
+
+    pub fn to(host: &str, app: App, port: u16, kind: Type) -> Self {
+        let mut line = Self(app.socket(SocketAddr::new(host.parse().unwrap(), port), kind));
         line.ask();
         line
     }
@@ -215,6 +219,11 @@ impl Line {
     /// The app does not say anything yet.
     pub fn silent(app: App, port: u16) -> Self {
         Self(app.socket(SocketAddr::new(HOST.parse().unwrap(), port), Type::STREAM))
+    }
+
+    pub fn says(mut self, words: &[u8]) -> Self {
+        self.0 = self.0.and_then(|mut socket| socket.write_all(words).map(|()| socket));
+        self
     }
 
     pub fn ask(&mut self) -> String {
