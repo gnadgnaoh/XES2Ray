@@ -1,8 +1,9 @@
 //! What datagrams look like from outside. Each mask turns them into something else, or adds some of its own.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::mem;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -14,6 +15,7 @@ use serde_json::Value;
 
 use crate::blake2;
 use crate::config::{hex, list, number, only, range, text};
+use crate::fake::{Distances, Way};
 use crate::handshake::random;
 use crate::line::Hop;
 use crate::mask::{Dice, Piece};
@@ -235,15 +237,30 @@ enum Veil {
 pub struct Fake {
     pub name: String,
     pub count: u64,
-    /// How many routers hand them on, if they should not get as far as the server.
+    pub way: Way,
+    /// How many routers hand them on, if that does not have to be found out.
     pub hops: Option<u8>,
     /// The milliseconds between them and the first real datagram.
     pub pause: (u64, u64),
+    /// How far the servers are away, and what has failed with them.
+    pub known: RefCell<Distances>,
 }
 
 impl Fake {
+    /// The first way that may work here.
+    pub fn pick(&self, ends: (IpAddr, IpAddr), now: u64) -> Way {
+        match self.way {
+            // Whoever has said how far it is wants this one.
+            Way::Any if self.hops.is_some() => {
+                self.known.borrow_mut().first(ends, &[Way::Short, Way::Whole, Way::Broken], now)
+            }
+            Way::Any => self.known.borrow_mut().first(ends, &[Way::Whole, Way::Short, Way::Broken], now),
+            way => way,
+        }
+    }
+
     fn read(settings: &Value) -> Result<Self> {
-        only(settings, "fakequic", &["sni", "count", "ttl", "delay"])?;
+        only(settings, "fakequic", &["sni", "way", "count", "ttl", "delay"])?;
         let name = text(&settings["sni"], "").trim_end_matches('.').to_ascii_lowercase();
         ensure!(sniff::is_name(&name), "fakequic.sni must be the name of a site");
         let (count, hops) = (number(&settings["count"], 1)?, number(&settings["ttl"], 0)?);
@@ -251,7 +268,11 @@ impl Fake {
         let hops = u8::try_from(hops).ok().context("fakequic.ttl must be between 1 and 255")?;
         let (from, to) = range(&settings["delay"], (0, 0))?;
         ensure!(from <= to && to <= 1000, "fakequic.delay must be at most 1000");
-        Ok(Self { name, count, hops: (hops > 0).then_some(hops), pause: (from, to) })
+        let wanted = text(&settings["way"], "auto");
+        let way = Way::read(wanted, &[Way::Any, Way::Whole, Way::Short, Way::Broken]);
+        let way = way.with_context(|| format!("fakequic.way {wanted} does not exist"))?;
+        let hops = (hops > 0).then_some(hops);
+        Ok(Self { name, way, count, hops, pause: (from, to), known: RefCell::default() })
     }
 }
 
@@ -689,10 +710,18 @@ impl Veils {
         Some((data, each, pause))
     }
 
-    /// What to say before everything else, and how long to wait after that.
-    pub fn fake(&mut self) -> Option<(&Fake, u64)> {
-        let fake = self.plan.fake.as_ref()?;
-        Some((fake, self.dice.between(fake.pause)))
+    pub fn plan(&self) -> Rc<Plan> {
+        self.plan.clone()
+    }
+
+    /// How long to wait after what is said before everything else.
+    pub fn pause(&mut self) -> u64 {
+        self.plan.fake.as_ref().map_or(0, |fake| self.dice.between(fake.pause))
+    }
+
+    /// The datagram that goes out next.
+    pub fn first(&self) -> Option<&[u8]> {
+        self.queue.front().map(|(data, _)| &data[..])
     }
 
     pub fn is_empty(&self) -> bool {
@@ -921,6 +950,7 @@ mod tests {
             json!({"sni": "a.b", "count": 0}),
             json!({"sni": "a.b", "count": 17}),
             json!({"sni": "a.b", "ttl": 256}),
+            json!({"sni": "a.b", "way": "sequence"}),
             json!({"sni": "a.b", "delay": 1001}),
             json!({"sni": "a.b", "name": "a.b"}),
         ] {

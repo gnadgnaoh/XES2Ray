@@ -26,7 +26,7 @@ use ring::hmac::{self, HMAC_SHA256};
 
 use crate::browsers;
 use crate::config::Carrier;
-use crate::handshake::{self, Handshake, Progress, random};
+use crate::handshake::{self, Handshake, Progress};
 use crate::hello::{Hello, Wish};
 use crate::line::{self, Line};
 use crate::pace::Pace;
@@ -169,13 +169,12 @@ fn first_keys(id: &[u8], news: &Rc<News>) -> Keys {
 const LEAST_FIRST: usize = 1200;
 
 /// The first packet of a connection that nobody goes on with, to a server with this name. Whoever looks for names
-/// on the way finds this one. All of it is in one packet, as not everyone puts several together.
-pub fn fake(name: &str) -> Result<Vec<u8>> {
-    let [theirs, ours] = [random::<8>()?, random::<8>()?];
-    // What Chrome says, but for our number. That one is not empty, so that an answer is not taken for one to the
-    // real connection.
+/// on the way finds this one. All of it is in one packet, as not everyone puts several together. With the names of a
+/// real connection, that of the server first, it looks like the start of that one.
+pub fn fake(name: &str, theirs: &[u8], ours: &[u8]) -> Result<Vec<u8>> {
+    // What Chrome says, but for our number.
     let mut parameters = vec![0x0f, ours.len() as u8];
-    parameters.extend_from_slice(&ours);
+    parameters.extend_from_slice(ours);
     parameters.extend_from_slice(
         b"\x01\x04\x80\x00\x75\x30\x03\x02\x45\xc0\x04\x04\x80\xf0\x00\x00\x05\x04\x80\x60\x00\x00\x06\x04\x80\x60\x00\x00\
           \x07\x04\x80\x60\x00\x00\x08\x02\x40\x64\x09\x02\x40\x67\x20\x04\x80\x01\x00\x00",
@@ -184,9 +183,9 @@ pub fn fake(name: &str) -> Result<Vec<u8>> {
     let hello = Hello::new(&browsers::quic(), wish, Some(parameters))?.0.write(None)?;
 
     let mut packet = vec![0xc0, 0, 0, 0, 1, theirs.len() as u8];
-    packet.extend_from_slice(&theirs);
+    packet.extend_from_slice(theirs);
     packet.push(ours.len() as u8);
-    packet.extend_from_slice(&ours);
+    packet.extend_from_slice(ours);
     // There is no token. The length has two bytes, and the number of the packet, which is 0, one.
     let start = packet.len() + 3;
     packet.push(0);
@@ -198,10 +197,26 @@ pub fn fake(name: &str) -> Result<Vec<u8>> {
     packet.extend_from_slice(&hello);
     ensure!(packet.len() + TAG <= LEAST_FIRST, "the name is too long for one packet");
     packet.resize(LEAST_FIRST, 0);
-    let keys = first_keys(&theirs, &Rc::default());
+    let keys = first_keys(theirs, &Rc::default());
     keys.packet.local.encrypt(0, &mut packet, head);
     keys.header.local.encrypt(start, &mut packet);
     Ok(packet)
+}
+
+/// The names of a connection in its first packet, that of the server first.
+pub fn names(packet: &[u8]) -> Option<(&[u8], &[u8])> {
+    let rest = packet.strip_prefix(&[*packet.first().filter(|first| *first & 0xf0 == 0xc0)?, 0, 0, 0, 1])?;
+    let (theirs, rest) = rest.split_first().and_then(|(size, rest)| rest.split_at_checked((*size).into()))?;
+    let (ours, _) = rest.split_first().and_then(|(size, rest)| rest.split_at_checked((*size).into()))?;
+    (theirs.len() >= 8 && theirs.len() <= 20 && ours.len() <= 20).then_some((theirs, ours))
+}
+
+/// Whether a server sends this to a connection that we call so.
+pub fn is_for(packet: &[u8], ours: &[u8]) -> bool {
+    match packet.first() {
+        Some(first) if first & 0x80 == 0 => packet[1..].starts_with(ours),
+        _ => packet.get(5).is_some_and(|size| usize::from(*size) == ours.len()) && packet[6..].starts_with(ours),
+    }
 }
 
 /// Whether a server asks us to begin again, and has seen `id` in what we have sent. `packet` ends with the proof.
@@ -836,15 +851,17 @@ mod tests {
 
     #[test]
     fn a_fake_tells_its_name() {
-        let packet = fake("www.example.com").unwrap();
+        let packet = fake("www.example.com", b"12345678", b"abc").unwrap();
+        assert_eq!(names(&packet), Some((&b"12345678"[..], &b"abc"[..])));
+        assert!(is_for(&packet, b"12345678") && !is_for(&packet, b"1234567") && is_for(b"\x40abcd", b"abc"));
         assert_eq!(packet.len(), LEAST_FIRST);
         assert!(sniff::is_quic(&packet));
         let found = sniff::Quic::default().add(&packet);
         assert!(matches!(found, sniff::Found::Name(name) if *name == *"www.example.com"));
-        assert_ne!(packet, fake("www.example.com").unwrap());
+        assert_ne!(packet, fake("www.example.com", b"12345678", b"abc").unwrap());
         // The longest name that there is.
         let longest = format!("{0}.{0}.{0}.{1}", "a".repeat(63), "a".repeat(61));
-        assert_eq!((longest.len(), fake(&longest).unwrap().len()), (253, LEAST_FIRST));
+        assert_eq!((longest.len(), fake(&longest, &[1; 20], &[2; 8]).unwrap().len()), (253, LEAST_FIRST));
     }
 
     #[test]

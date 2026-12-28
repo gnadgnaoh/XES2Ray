@@ -59,13 +59,17 @@ private val tcpLayers = Kind.Layers(
                             Option(null, t("Whatever works here", "Tự chọn cách chạy được")),
                             named("sequence", "Wrong sequence number, with root", "Sai số thứ tự gói, cần root"),
                             named("ttl", "Short TTL, without root", "TTL ngắn, không cần root"),
+                            named("timestamp", "Old timestamp, with root", "Dấu thời gian cũ, cần root"),
+                            named("md5", "MD5 signature, with root", "Chữ ký MD5, cần root"),
+                            named("ack", "Wrong acknowledgment, with root", "Số xác nhận sai, cần root"),
+                            named("checksum", "Wrong checksum, with root", "Sai checksum, cần root"),
                         ),
                     ),
                 )
                 add(
                     "ttl", t("TTL", "TTL"), Kind.Whole(1L..255),
                     t("Only for the way with a short TTL. It is measured if you leave it out.", "Chỉ dùng cho cách TTL ngắn. Bỏ trống thì app tự đo."),
-                    shown = { it.scope.text("way") != "sequence" },
+                    shown = { it.scope.text("way").let { way -> way.isNullOrEmpty() || way == "ttl" } },
                 )
             },
         ),
@@ -153,11 +157,23 @@ private val udpLayers = Kind.Layers(
             ),
             fields {
                 add("sni", t("Fake SNI", "SNI giả"), Kind.Line(Checks.domain), t("A site that your network lets through", "Trang mà mạng của bạn cho qua"), basic = true, required = true)
-                add("count", t("How many packets", "Số gói giả"), Kind.Whole(1L..16), hint = "1")
+                add(
+                    "way", t("Way", "Cách làm"),
+                    Kind.Choice(
+                        listOf(
+                            Option(null, t("Whatever works here", "Tự chọn cách chạy được")),
+                            named("full", "All the way to the server, without root", "Gửi tới tận máy chủ, không cần root"),
+                            named("ttl", "Short TTL, without root", "TTL ngắn, không cần root"),
+                            named("checksum", "Wrong checksum, with root", "Sai checksum, cần root"),
+                        ),
+                    ),
+                )
                 add(
                     "ttl", t("TTL", "TTL"), Kind.Whole(1L..255),
-                    t("Lets the fake packet die before it gets to the server. Not needed as a rule.", "Để gói giả hết hạn trước khi tới máy chủ. Thường không cần."),
+                    t("Only for the way with a short TTL. It is measured if you leave it out.", "Chỉ dùng cho cách TTL ngắn. Bỏ trống thì app tự đo."),
+                    shown = { it.scope.text("way").let { way -> way.isNullOrEmpty() || way == "ttl" } },
                 )
+                add("count", t("How many packets", "Số gói giả"), Kind.Whole(1L..16), hint = "1")
                 add("delay", t("Pause after it", "Nghỉ sau khi gửi"), Kind.Span(0L..1000, "ms"), hint = "0")
             },
         ),

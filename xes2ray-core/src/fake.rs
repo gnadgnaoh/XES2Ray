@@ -1,8 +1,10 @@
 //! Lets those who read names on the way find another one first. A hello that names another site goes out in front of
 //! ours, in a way that the server never makes anything of it:
 //!
-//! - With the rights of root, as a packet of its own that repeats a place in the connection which is already over. The
-//!   server throws that away and says so, and so we know that it has gone all the way.
+//! - With the rights of root, as a packet of its own that the server throws away. It repeats a place in the connection
+//!   which is already over, or it is older than what came before. Then the server says so, and we know that it has gone
+//!   all the way. Or it has a signature that nobody has asked for, confirms what was never sent, or has a wrong sum.
+//!   Nobody says anything about those.
 //! - Without them, as the first bytes of the connection itself, in a packet that ends its way before the server. For
 //!   the kernel these are lost, so it sends them again, and by then our own words stand in the same memory.
 
@@ -11,7 +13,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use socket2::{Domain, Protocol, Socket, Type};
 
@@ -31,6 +33,9 @@ const MARGIN: u8 = 2;
 const PROBES: u8 = 6;
 /// How often a packet of its own goes out if nobody says that it has arrived.
 const TRIES: u8 = 3;
+/// How often one goes out about which nobody says anything, and the milliseconds after each of them.
+const COPIES: u8 = 2;
+const PAUSE: u64 = 5;
 /// Milliseconds for the network card to be done with a packet that the kernel has given to it. The kernel does not
 /// send anything again before 200.
 const SETTLE: u64 = 15;
@@ -41,10 +46,47 @@ const STUCK: u64 = 120;
 pub enum Way {
     /// The first one that works here.
     Any,
-    /// With a packet of its own.
+    /// With a packet for a place that is over.
     Past,
     /// With one that does not get there.
     Short,
+    /// With one from long ago.
+    Stale,
+    /// With one that has a signature.
+    Signed,
+    /// With one that confirms too much.
+    Eager,
+    /// With one that has a wrong sum.
+    Broken,
+    /// With a connection of its own that the server gets to see. Only QUIC can do that.
+    Whole,
+}
+
+const WAYS: [(&str, Way); 8] = [
+    ("auto", Way::Any),
+    ("sequence", Way::Past),
+    ("ttl", Way::Short),
+    ("timestamp", Way::Stale),
+    ("md5", Way::Signed),
+    ("ack", Way::Eager),
+    ("checksum", Way::Broken),
+    ("full", Way::Whole),
+];
+
+impl Way {
+    /// Reads one of those that are possible.
+    pub fn read(text: &str, possible: &[Self]) -> Option<Self> {
+        WAYS.iter().find(|(name, way)| *name == text && possible.contains(way)).map(|(_, way)| *way)
+    }
+
+    pub fn name(self) -> &'static str {
+        WAYS.iter().find(|(_, way)| *way == self).map_or("", |(name, _)| name)
+    }
+
+    /// Whether the server says that it has got such a packet.
+    fn is_answered(self) -> bool {
+        matches!(self, Self::Past | Self::Stale)
+    }
 }
 
 /// What the user wants.
@@ -69,12 +111,9 @@ impl Plan {
         only(value, "fakehello", &["sni", "way", "ttl"])?;
         let name = text(&value["sni"], "").trim_end_matches('.');
         ensure!(crate::sniff::is_name(name), "fakehello.sni must be the name of a site");
-        let way = match text(&value["way"], "") {
-            "" | "auto" => Way::Any,
-            "sequence" => Way::Past,
-            "ttl" => Way::Short,
-            other => bail!("fakehello.way {other} does not exist"),
-        };
+        let wanted = text(&value["way"], "auto");
+        let possible = [Way::Any, Way::Past, Way::Short, Way::Stale, Way::Signed, Way::Eager, Way::Broken];
+        let way = Way::read(wanted, &possible).with_context(|| format!("fakehello.way {wanted} does not exist"))?;
         let hops = number(&value["ttl"], 0)?;
         ensure!(hops < 256, "fakehello.ttl is at most 255");
         Ok(Self { name: name.to_owned(), way, hops: (hops > 0).then_some(hops as u8) })
@@ -92,7 +131,7 @@ impl Plan {
 }
 
 /// Finds out how many routers there are on the way to a server: whoever asks with too few gets no answer.
-struct Search {
+pub struct Search {
     own: SocketAddr,
     peer: SocketAddr,
     /// The nearest number that was enough, and the farthest one that was not.
@@ -100,12 +139,13 @@ struct Search {
     short: u8,
     asked: Vec<(u8, Socket)>,
     round: Vec<u8>,
+    began: u64,
     until: u64,
 }
 
 impl Search {
-    fn new(own: SocketAddr, peer: SocketAddr) -> Self {
-        Self { own, peer, enough: None, short: NEAREST - 1, asked: Vec::new(), round: Vec::new(), until: 0 }
+    pub fn new(own: SocketAddr, peer: SocketAddr) -> Self {
+        Self { own, peer, enough: None, short: NEAREST - 1, asked: Vec::new(), round: Vec::new(), began: 0, until: 0 }
     }
 
     fn ask(&self, hops: u8, options: &Options) -> Result<Socket> {
@@ -122,8 +162,13 @@ impl Search {
         }
     }
 
+    /// After how many routers a packet ends shortly before the server. 0 if that is too near, None if nobody knows.
+    pub fn found(&self) -> Option<u8> {
+        self.enough.map(|enough| if enough < NEAREST + MARGIN { 0 } else { enough - MARGIN })
+    }
+
     /// Goes on. Returns whether everything is known, and how it is then in `enough`.
-    fn step(&mut self, options: &Options, patience: u64, now: u64) -> Result<bool> {
+    pub fn step(&mut self, options: &Options, patience: u64, now: u64) -> Result<bool> {
         let mut answered = None;
         self.asked.retain(|(hops, socket)| {
             if socket.peer_addr().is_ok() {
@@ -135,6 +180,8 @@ impl Search {
         });
         if let Some(hops) = answered {
             self.enough = Some(self.enough.unwrap_or(hops).min(hops));
+            // The others would need no longer than this one.
+            self.until = self.until.min(self.began + 2 * (now - self.began) + 60);
             self.asked.retain(|(other, _)| *other < hops);
         }
         if !self.asked.is_empty() && now < self.until {
@@ -159,7 +206,7 @@ impl Search {
                 last = hops;
             }
         }
-        self.until = now + patience;
+        (self.began, self.until) = (now, now + patience);
         Ok(false)
     }
 }
@@ -218,10 +265,10 @@ impl Drop for Page {
 enum Step {
     /// Nothing has happened yet.
     Begin,
-    /// Our packet is on its way. So many of the server count as an answer.
+    /// Our packet is on its way. So many of the server count as an answer, if there is any.
     Said {
         packet: Vec<u8>,
-        enough: u32,
+        enough: Option<u32>,
         until: u64,
         tries: u8,
     },
@@ -249,20 +296,39 @@ pub enum Next {
 pub struct Distances {
     list: Vec<((IpAddr, IpAddr), Option<u8>, u64)>,
     is_wrong: bool,
+    /// What comes to nothing between two ends, and since when.
+    barred: Vec<((IpAddr, IpAddr), Way, u64)>,
 }
 
 /// Milliseconds for which a distance is good.
 const FRESH: u64 = 3_600_000;
 
 impl Distances {
-    fn get(&mut self, ends: (IpAddr, IpAddr), now: u64) -> Option<Option<u8>> {
+    pub fn get(&mut self, ends: (IpAddr, IpAddr), now: u64) -> Option<Option<u8>> {
         self.list.retain(|(.., since)| now < since + FRESH);
         self.list.iter().find(|(other, ..)| *other == ends).map(|(_, hops, _)| *hops)
     }
 
-    fn put(&mut self, ends: (IpAddr, IpAddr), hops: Option<u8>, now: u64) {
+    pub fn put(&mut self, ends: (IpAddr, IpAddr), hops: Option<u8>, now: u64) {
         self.list.retain(|(other, ..)| *other != ends);
         self.list.push((ends, hops, now));
+    }
+
+    /// Someone on the way does not let such a packet through, or is not taken in by it.
+    pub fn bar(&mut self, ends: (IpAddr, IpAddr), way: Way, now: u64) {
+        self.barred.retain(|(other, known, _)| (*other, *known) != (ends, way));
+        self.barred.push((ends, way, now));
+    }
+
+    /// The first one of these that has not failed. If all have, they start over.
+    pub fn first(&mut self, ends: (IpAddr, IpAddr), ways: &[Way], now: u64) -> Way {
+        self.barred.retain(|(.., since)| now < since + FRESH);
+        let is_good = |way: &&Way| !self.barred.iter().any(|(other, known, _)| (other, known) == (&ends, *way));
+        if let Some(way) = ways.iter().find(is_good) {
+            return *way;
+        }
+        self.barred.retain(|(other, ..)| *other != ends);
+        ways[0]
     }
 
     /// Our packet has reached the server, so nothing of what is known about it is right, not even what the user says.
@@ -285,13 +351,32 @@ pub struct Bait {
     pub is_short: bool,
     /// The real name is there for everyone to read.
     pub is_open: bool,
+    /// Whether the server has said that it has got a packet of our own.
+    pub is_seen: Option<bool>,
+    /// How it is done in the end, and after how many routers the packet ends.
+    pub way: Way,
+    pub hops: Option<u8>,
+    /// We may not send packets of our own.
+    is_bound: bool,
 }
 
 impl Bait {
     pub fn new(hello: Vec<u8>, socket: &Socket) -> Result<Self> {
         let own = socket.local_addr()?.as_socket().context("there is no address")?;
         let peer = socket.peer_addr()?.as_socket().context("there is no address")?;
-        Ok(Self { hello, own, peer, step: Step::Begin, doubts: Vec::new(), is_short: false, is_open: false })
+        Ok(Self {
+            hello,
+            own,
+            peer,
+            step: Step::Begin,
+            doubts: Vec::new(),
+            is_short: false,
+            is_open: false,
+            is_seen: None,
+            way: Way::Any,
+            hops: None,
+            is_bound: false,
+        })
     }
 
     pub fn ends(&self) -> (IpAddr, IpAddr) {
@@ -312,55 +397,48 @@ impl Bait {
         let patience = 2 * trip + 60;
         match &mut self.step {
             Step::Begin => {
-                if plan.way != Way::Short {
-                    let hello = plan.hello()?;
-                    match self.packet(&hello, socket) {
-                        Ok((packet, extra)) => {
-                            self.throw(&packet, options)?;
-                            let enough = about.came + 1 + extra;
-                            self.step = Step::Said { packet, enough, until: now + patience, tries: 1 };
-                            return Ok(Next::Wait(now + (trip / 2).max(1)));
-                        }
-                        Err(error) => self.doubts.push(format!("no packet of our own: {error:#}")),
-                    }
+                let way = if plan.way == Way::Any { Way::Past } else { plan.way };
+                if way != Way::Short
+                    && let Some(next) = self.say(plan, way, socket, options, now)?
+                {
+                    return Ok(next);
                 }
-                if plan.way == Way::Past {
+                if plan.way != Way::Any && plan.way != Way::Short {
                     return Ok(self.give_up());
                 }
-                match plan.hops.filter(|_| !distances.is_wrong).map(Some).or_else(|| distances.get(self.ends(), now)) {
-                    Some(hops) => self.shorten(plan, socket, hops, now),
-                    None => {
-                        self.step = Step::Search(Search::new(self.own, self.peer));
-                        Ok(Next::Wait(now))
-                    }
-                }
+                self.stop_short(plan, socket, options, distances, now)
             }
             Step::Said { packet, enough, until, tries } => {
-                if about.came >= *enough {
+                if enough.is_some_and(|enough| about.came >= enough) {
+                    self.is_seen = Some(true);
                     return Ok(self.finish());
                 }
                 if now < *until {
-                    return Ok(Next::Wait(now + 2));
+                    return Ok(Next::Wait(if enough.is_some() { now + 2 } else { *until }));
                 }
-                if *tries >= TRIES {
+                let (most, pause) = if enough.is_some() { (TRIES, patience) } else { (COPIES, PAUSE) };
+                if *tries < most {
+                    (*until, *tries) = (now + pause, *tries + 1);
+                    let packet = packet.clone();
+                    self.throw(&packet, options)?;
+                    return Ok(Next::Wait(now + pause.min(2)));
+                }
+                if enough.is_some() {
                     self.doubts.push("the server does not say that it has seen the fake name".into());
-                    return Ok(self.finish());
+                    self.is_seen = Some(false);
                 }
-                (*until, *tries) = (now + patience, *tries + 1);
-                let packet = packet.clone();
-                self.throw(&packet, options)?;
-                Ok(Next::Wait(now + 2))
+                Ok(self.finish())
             }
             Step::Search(search) => match search.step(options, patience, now) {
                 Ok(false) => Ok(Next::Wait(now + 3)),
                 Ok(true) => {
-                    let hops = search.enough.map(|enough| if enough < NEAREST + MARGIN { 0 } else { enough - MARGIN });
+                    let hops = search.found();
                     distances.put(self.ends(), hops, now);
-                    self.shorten(plan, socket, hops, now)
+                    self.shorten(plan, socket, options, hops, now)
                 }
                 Err(error) => {
                     self.doubts.push(format!("asking how far the server is: {error:#}"));
-                    Ok(self.give_up())
+                    self.go_without(plan, socket, options, now)
                 }
             },
             Step::Lost { page, size, since, hops, begun } => {
@@ -390,23 +468,73 @@ impl Bait {
         self.finish()
     }
 
+    /// Sends a packet of our own. None if we may not do that, or not here.
+    fn say(&mut self, plan: &Plan, way: Way, socket: &Socket, options: &Options, now: u64) -> Result<Option<Next>> {
+        let about = About::of(socket)?;
+        let trip = u64::from(about.trip / 1000);
+        match self.packet(way, &plan.hello()?, socket) {
+            Ok((packet, extra)) => {
+                self.throw(&packet, options)?;
+                (self.way, self.is_seen) = (way, None);
+                let enough = way.is_answered().then_some(about.came + 1 + extra);
+                let (wake, until) = if enough.is_some() { ((trip / 2).max(1), 2 * trip + 60) } else { (PAUSE, PAUSE) };
+                self.step = Step::Said { packet, enough, until: now + until, tries: 1 };
+                Ok(Some(Next::Wait(now + wake)))
+            }
+            Err(error) => {
+                self.is_bound = true;
+                self.doubts.push(format!("no packet of our own: {error:#}"));
+                Ok(None)
+            }
+        }
+    }
+
+    /// A packet that ends before the server is not possible here. Perhaps something else is.
+    fn go_without(&mut self, plan: &Plan, socket: &Socket, options: &Options, now: u64) -> Result<Next> {
+        if plan.way == Way::Any
+            && !self.is_bound
+            && let Some(next) = self.say(plan, Way::Stale, socket, options, now)?
+        {
+            return Ok(next);
+        }
+        Ok(self.give_up())
+    }
+
+    /// Does it with a packet that ends its way before the server, once it is known how far that is.
+    fn stop_short(
+        &mut self,
+        plan: &Plan,
+        socket: &Socket,
+        options: &Options,
+        distances: &mut Distances,
+        now: u64,
+    ) -> Result<Next> {
+        match plan.hops.filter(|_| !distances.is_wrong).map(Some).or_else(|| distances.get(self.ends(), now)) {
+            Some(hops) => self.shorten(plan, socket, options, hops, now),
+            None => {
+                self.step = Step::Search(Search::new(self.own, self.peer));
+                Ok(Next::Wait(now))
+            }
+        }
+    }
+
     /// Sends the first bytes of the connection so that they do not arrive.
-    fn shorten(&mut self, plan: &Plan, socket: &Socket, hops: Option<u8>, now: u64) -> Result<Next> {
+    fn shorten(&mut self, plan: &Plan, socket: &Socket, options: &Options, hops: Option<u8>, now: u64) -> Result<Next> {
         let hops = match hops {
             Some(hops) if hops > 0 => hops,
             Some(_) => {
                 self.doubts.push("the server, or someone who speaks for it, is too near".into());
-                return Ok(self.give_up());
+                return self.go_without(plan, socket, options, now);
             }
             None => {
                 self.doubts.push("nobody knows how far the server is".into());
-                return Ok(self.give_up());
+                return self.go_without(plan, socket, options, now);
             }
         };
         let fake = plan.hello()?;
         let Some(hello) = cut(&self.hello, fake.len()) else {
             self.doubts.push("the fake name is too long for our first words".into());
-            return Ok(self.give_up());
+            return self.go_without(plan, socket, options, now);
         };
         let is_v6 = self.peer.is_ipv6();
         let usual = limit_of(socket, is_v6)?;
@@ -417,30 +545,50 @@ impl Bait {
             // Some of it may be there already.
             ensure!(About::of(socket)?.flying == 0, "sending the fake name: {error}");
             self.doubts.push(format!("sending the fake name: {error}"));
-            return Ok(self.give_up());
+            return self.go_without(plan, socket, options, now);
         }
         self.hello = hello;
-        self.is_short = true;
+        (self.is_short, self.is_seen) = (true, None);
+        (self.way, self.hops) = (Way::Short, Some(hops));
         self.step = Step::Lost { page, size: fake.len(), since: None, hops: usual, begun: now };
         Ok(Next::Wait(now + 1))
     }
 
-    /// A packet that the server has to take for one that it has got before. Also returns how many answers there will be
-    /// to something else.
-    fn packet(&self, hello: &[u8], socket: &Socket) -> Result<(Vec<u8>, u32)> {
+    /// A packet that the server has to throw away. Also returns how many answers there will be to something else.
+    fn packet(&self, way: Way, hello: &[u8], socket: &Socket) -> Result<(Vec<u8>, u32)> {
         // Whoever may not do this gets to know it here, when nothing has happened yet.
         drop(raw(self.peer)?);
         let (sent, heard, is_quiet) = sys::places(socket)?;
-        let mut segment = Vec::with_capacity(20 + hello.len());
+        let mut extras = Vec::new();
+        match way {
+            Way::Stale => {
+                // It is ten minutes old, for a server that remembers how old the last one was.
+                let time = sys::time_of(socket)?.context("the server does not look at the time")?;
+                extras.extend_from_slice(&[1, 1, 8, 10]);
+                extras.extend_from_slice(&time.wrapping_sub(600_000).to_be_bytes());
+                extras.extend_from_slice(&[0; 4]);
+            }
+            Way::Signed => {
+                extras.extend_from_slice(&[1, 1, 19, 18]);
+                extras.extend_from_slice(&handshake::random::<16>()?);
+            }
+            _ => {}
+        }
+        // Whoever keeps track of the connection takes all but the first of them for its next bytes.
+        let place = if way == Way::Past { sent.wrapping_sub(hello.len() as u32) } else { sent };
+        let confirmed = if way == Way::Eager { heard.wrapping_add(1 << 24) } else { heard };
+        let mut segment = Vec::with_capacity(20 + extras.len() + hello.len());
         segment.extend_from_slice(&self.own.port().to_be_bytes());
         segment.extend_from_slice(&self.peer.port().to_be_bytes());
-        segment.extend_from_slice(&sent.wrapping_sub(hello.len() as u32).to_be_bytes());
-        segment.extend_from_slice(&heard.to_be_bytes());
+        segment.extend_from_slice(&place.to_be_bytes());
+        segment.extend_from_slice(&confirmed.to_be_bytes());
         // It has data and confirms what has come.
-        segment.extend_from_slice(&[5 << 4, 0x18, 0xff, 0xff, 0, 0, 0, 0]);
+        segment.extend_from_slice(&[((20 + extras.len()) as u8 / 4) << 4, 0x18, 0xff, 0xff, 0, 0, 0, 0]);
+        segment.extend_from_slice(&extras);
         segment.extend_from_slice(hello);
         let (from, to) = self.ends();
         let sum = !ip::fold(ip::sum(&segment) + ip::sum_of_ends(from, to, ip::TCP, segment.len()));
+        let sum = if way == Way::Broken { sum ^ 0x5555 } else { sum };
         segment[16..18].copy_from_slice(&sum.to_ne_bytes());
 
         let mut head = [0; ip::HEAD];
@@ -472,6 +620,31 @@ impl Bait {
         }
         Ok(())
     }
+}
+
+/// Sends a datagram with a wrong sum, which nobody but those on the way reads.
+pub fn throw_datagram(own: SocketAddr, peer: SocketAddr, data: &[u8], options: &Options) -> Result<()> {
+    let socket = raw(peer)?;
+    options.mark(&socket)?;
+    if !own.ip().is_unspecified() {
+        socket.bind(&SocketAddr::new(own.ip(), 0).into())?;
+    }
+    let size = 8 + data.len();
+    let mut datagram = Vec::with_capacity(size);
+    for number in [own.port(), peer.port(), u16::try_from(size)?, 0] {
+        datagram.extend_from_slice(&number.to_be_bytes());
+    }
+    datagram.extend_from_slice(data);
+    let (from, to) = (own.ip(), peer.ip());
+    let sum = !ip::fold(ip::sum(&datagram) + ip::sum_of_ends(from, to, ip::UDP, size)) ^ 0x5555;
+    // 0 would mean that there is none.
+    datagram[6..8].copy_from_slice(&(if sum == 0 { 0x1111 } else { sum }).to_ne_bytes());
+    let mut head = [0; ip::HEAD];
+    let length = ip::write(&mut head, from, to, ip::UDP, size, 0);
+    let packet = [&head[..length], &datagram].concat();
+    sys::send_cut(&socket, &packet, packet.len(), Some(&SocketAddr::new(to, 0).into()))?
+        .context("there is no room for it")?;
+    Ok(())
 }
 
 /// A socket for whole packets.
@@ -557,11 +730,12 @@ mod tests {
     /// With the rights of root there is a packet in front of it, without them there is none.
     #[test]
     fn the_server_only_gets_our_own_words() {
-        for place in ["127.0.0.1:0", "[::1]:0"] {
+        let ways = ["sequence", "timestamp", "md5", "ack", "checksum"];
+        for (place, way) in ["127.0.0.1:0", "[::1]:0"].into_iter().flat_map(|place| ways.map(|way| (place, way))) {
             let Ok(listener) = TcpListener::bind(place) else { continue };
             let socket = Socket::from(std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap());
             let (mut server, _) = listener.accept().unwrap();
-            let plan = Plan::read(&json!({"sni": "a.example.com", "way": "sequence"})).unwrap();
+            let plan = Plan::read(&json!({"sni": "a.example.com", "way": way})).unwrap();
             let (options, mut distances) = (Options::default(), Distances::default());
             let mut bait = Bait::new(b"our own words".to_vec(), &socket).unwrap();
             let words = (0..2000)
@@ -574,13 +748,45 @@ mod tests {
                 })
                 .unwrap();
             let is_root = unsafe { libc::geteuid() } == 0;
-            assert_eq!(bait.is_open, !is_root, "{place}: {:?}", bait.doubts);
-            assert!(!is_root || bait.doubts.is_empty(), "{place}: {:?}", bait.doubts);
+            assert_eq!(bait.is_open, !is_root, "{place} {way}: {:?}", bait.doubts);
+            assert!(!is_root || bait.doubts.is_empty(), "{place} {way}: {:?}", bait.doubts);
+            assert_eq!(bait.is_seen, (is_root && plan.way.is_answered()).then_some(true), "{place} {way}");
             (&socket).write_all(&words).unwrap();
             drop(socket);
             let mut got = Vec::new();
             server.read_to_end(&mut got).unwrap();
-            assert_eq!(got, b"our own words", "{place}");
+            assert_eq!(got, b"our own words", "{place} {way}");
         }
+    }
+
+    #[test]
+    fn a_datagram_with_a_wrong_sum_is_lost() {
+        for place in ["127.0.0.1:0", "[::1]:0"] {
+            let Ok(server) = std::net::UdpSocket::bind(place) else { continue };
+            server.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let client = std::net::UdpSocket::bind(place).unwrap();
+            let (own, peer) = (client.local_addr().unwrap(), server.local_addr().unwrap());
+            let is_root = unsafe { libc::geteuid() } == 0;
+            assert_eq!(throw_datagram(own, peer, b"fake", &Options::default()).is_ok(), is_root, "{place}");
+            client.send_to(b"real", peer).unwrap();
+            let mut data = [0; 9];
+            assert_eq!(server.recv(&mut data).unwrap(), 4);
+            assert_eq!(&data[..4], b"real", "{place}");
+        }
+    }
+
+    #[test]
+    fn what_fails_makes_room_for_the_next() {
+        let ends = ([192, 0, 2, 1].into(), [192, 0, 2, 2].into());
+        let ways = [Way::Whole, Way::Short, Way::Broken];
+        let mut known = Distances::default();
+        for way in ways {
+            assert_eq!(known.first(ends, &ways, 0), way);
+            known.bar(ends, way, 0);
+        }
+        assert_eq!(known.first(ends, &ways, 0), Way::Whole);
+        known.bar(ends, Way::Whole, 0);
+        assert_eq!(known.first((ends.1, ends.0), &ways, 0), Way::Whole);
+        assert_eq!(known.first(ends, &ways, FRESH), Way::Whole);
     }
 }

@@ -1668,10 +1668,14 @@ impl Core {
             }
             Next::Go(hello) => {
                 conn.is_fooling = bait.is_short;
-                if bait.is_open {
+                if bait.is_seen == Some(false) && !bait.is_open {
+                    note!(Warning, "perhaps nobody has seen the fake name for {}", server.tag);
+                } else if bait.is_open {
                     note!(Warning, "there is no fake name for {} here, so others can read the real one", server.tag);
                 } else {
-                    note!(Debug, "{} was shown as {} after {} ms", server.tag, plan.name, self.now - conn.since);
+                    let (time, way) = (self.now - conn.since, bait.way.name());
+                    let hops = bait.hops.map(|hops| format!(" {hops}")).unwrap_or_default();
+                    note!(Debug, "{} was shown as {} after {time} ms, by {way}{hops}", server.tag, plan.name);
                 }
                 conn.bait = None;
                 conn.push(&hello);

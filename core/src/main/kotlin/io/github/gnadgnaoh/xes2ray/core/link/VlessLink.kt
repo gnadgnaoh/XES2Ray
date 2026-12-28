@@ -202,15 +202,23 @@ object VlessLink {
         return json("udp" to masks)
     }
 
-    /** The fake SNI of other apps. Over QUIC there is another way for it, which only takes the name. */
+    /** The fake SNI of other apps. Over QUIC there are fewer ways for it. */
     private fun fakeName(name: String, method: String?, count: String?, ttl: String?, isQuic: Boolean): JsonObject {
+        val way = when (method) {
+            "decoy222", "low-ttl" -> "ttl"
+            "wrong-checksum" -> "checksum"
+            "wrong-timestamp" -> "timestamp".takeIf { !isQuic }
+            "wrong-md5" -> "md5".takeIf { !isQuic }
+            "wrong-ack" -> "ack".takeIf { !isQuic }
+            else -> null
+        }
+        val hops = ttl?.toIntOrNull()?.takeIf { way == "ttl" && it in 1..255 }
         if (isQuic) {
             val more = count?.toIntOrNull()?.takeIf { it in 2..16 }
-            return json("udp" to listOf(json("type" to "fakequic", "settings" to json("sni" to name, "count" to more))))
+            val settings = json("sni" to name, "way" to way, "ttl" to hops, "count" to more)
+            return json("udp" to listOf(json("type" to "fakequic", "settings" to settings)))
         }
-        val isShort = method == "decoy222" || method == "low-ttl"
-        val settings = json("sni" to name, "way" to "ttl".takeIf { isShort }, "ttl" to ttl?.toIntOrNull()?.takeIf { isShort && it > 0 })
-        return json("tcp" to listOf(json("type" to "fakehello", "settings" to settings)))
+        return json("tcp" to listOf(json("type" to "fakehello", "settings" to json("sni" to name, "way" to way, "ttl" to hops))))
     }
 
     private fun hostAndPort(text: String): Pair<String, Int> {

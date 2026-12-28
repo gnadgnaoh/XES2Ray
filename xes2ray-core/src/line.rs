@@ -6,6 +6,7 @@ use std::io;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::rc::Rc;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -15,6 +16,8 @@ use socket2::{Domain, SockAddr, Socket, Type};
 
 use crate::config::{Options, any_of, list, only, range, text};
 use crate::core::datagram_socket;
+use crate::fake::{Search, Way};
+use crate::handshake::random;
 use crate::mask::Dice;
 use crate::note;
 use crate::quic;
@@ -115,6 +118,38 @@ struct Hopping {
     dice: Dice,
 }
 
+/// How often a line takes another way to say someone else's name, and how long it waits for an answer before that.
+const TURNS: u8 = 3;
+const SILENCE: Duration = Duration::from_millis(2500);
+/// The milliseconds to wait for those that ask how far a server is.
+const PATIENCE: u64 = 600;
+
+/// What goes first on a line, for those on the way.
+struct Lure {
+    options: Options,
+    way: Option<Way>,
+    search: Option<Search>,
+    /// What we are called there, but for our real connection.
+    ours: Vec<[u8; 8]>,
+    /// Since when nobody has answered to the real words.
+    since: Option<Instant>,
+    /// How many other ways there may still be.
+    turns: u8,
+}
+
+impl Lure {
+    fn new(options: &Options, turns: u8) -> Box<Self> {
+        let options = options.clone();
+        Box::new(Self { options, way: None, search: None, ours: Vec::new(), since: None, turns })
+    }
+}
+
+/// The milliseconds since the first question for them.
+fn millis(now: Instant) -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    now.saturating_duration_since(*START.get_or_init(|| now)).as_millis() as u64
+}
+
 /// One socket of a line.
 struct End {
     socket: Socket,
@@ -161,8 +196,9 @@ pub struct Line {
     /// What it had no room for, and how large each datagram of it is.
     kept: VecDeque<(Vec<u8>, usize)>,
     veils: Option<Veils>,
-    /// Whether somebody on the way who only looks at the start has seen it already.
+    /// Whether somebody on the way who only looks at the start has seen it already, and what they are to see.
     is_begun: bool,
+    lure: Option<Box<Lure>>,
     /// When the next ones may go.
     at: Option<Instant>,
     hops: Option<Box<Hopping>>,
@@ -184,6 +220,8 @@ impl Line {
         let to = hop.filter(|hop| hop.is_first || hop.is_theirs).map_or(address, |hop| hop.place(address, &mut dice));
         let hop = hop.filter(|hop| is_quic && (hop.is_own || hop.is_theirs));
         let is_whole = is_quic && plan.is_none_or(|plan| plan.growth().is_some());
+        // Others do not get along with an address that changes.
+        let turns = if is_quic && hop.is_none() { TURNS } else { 0 };
         let end = End::open(to, options, hop.is_some(), is_whole)?;
         let own = end.socket.local_addr()?.as_socket().context("there is no way for datagrams")?;
         Ok(Self {
@@ -196,6 +234,7 @@ impl Line {
             kept: VecDeque::new(),
             veils: plan.map(|plan| Veils::new(plan, own, to, dice.roll())),
             is_begun: false,
+            lure: plan.filter(|plan| plan.fake.is_some()).map(|_| Lure::new(options, turns)),
             at: None,
             hops: hop.zip(plan).map(|(hop, plan)| {
                 let next = now + Duration::from_secs(dice.between(hop.every));
@@ -217,6 +256,7 @@ impl Line {
             kept: VecDeque::new(),
             veils: plan.map(|plan| Veils::new(plan, nobody, address, seed)),
             is_begun: false,
+            lure: plan.filter(|plan| plan.fake.is_some()).map(|_| Lure::new(&Options::default(), 0)),
             at: None,
             hops: None,
         }
@@ -243,7 +283,7 @@ impl Line {
         let hop = self.hops.as_ref().map(|hops| hops.next);
         let Some(veils) = &self.veils else { return hop };
         let next = self.at.filter(|_| !veils.is_empty());
-        [hop, next, veils.deadline()].into_iter().flatten().min()
+        [hop, next, veils.deadline(), self.turn()].into_iter().flatten().min()
     }
 
     /// Does what is due, except for [sending](Self::flush).
@@ -251,11 +291,40 @@ impl Line {
         if let Some(veils) = &mut self.veils {
             veils.tick(now);
         }
+        if self.turn().is_some_and(|at| at <= now)
+            && let Err(error) = self.lure_again(now)
+        {
+            note!(Info, "there is no other way to {}: {error:#}", self.address);
+        }
         if self.hops.as_ref().is_some_and(|hops| hops.next <= now)
             && let Err(error) = self.hop(now)
         {
             note!(Info, "datagrams for {} go on where they went before: {error:#}", self.address);
         }
+    }
+
+    /// When it is time for another way, if nobody answers until then.
+    fn turn(&self) -> Option<Instant> {
+        let lure = self.lure.as_ref().filter(|lure| self.is_begun && lure.turns > 0)?;
+        let plan = self.veils.as_ref()?.plan();
+        plan.fake.as_ref().filter(|fake| fake.way == Way::Any)?;
+        Some(lure.since? + SILENCE)
+    }
+
+    /// Whoever stands in the way was not taken in. As they remember this connection, the next one comes from elsewhere.
+    fn lure_again(&mut self, now: Instant) -> Result<()> {
+        let (Some(lure), Some(veils)) = (&mut self.lure, &self.veils) else { return Ok(()) };
+        let (way, plan) = (lure.way.take(), veils.plan());
+        (lure.since, lure.turns) = (None, lure.turns - 1);
+        if let (Some(way), Some(fake)) = (way, &plan.fake) {
+            note!(Info, "{} says nothing after a fake name by {}", self.address, way.name());
+            let own = self.end.socket.local_addr()?.as_socket().context("there is no address")?;
+            fake.known.borrow_mut().bar((own.ip(), self.address.ip()), way, millis(now));
+        }
+        let end = End::open(self.address, &lure.options, false, self.is_whole)?;
+        self.before = Some(mem::replace(&mut self.end, end));
+        self.is_begun = false;
+        Ok(())
     }
 
     fn hop(&mut self, now: Instant) -> Result<()> {
@@ -304,8 +373,10 @@ impl Line {
             }
         }
         if !self.is_begun && self.veils.as_ref().is_some_and(|veils| !veils.is_empty()) {
+            if self.at.is_some_and(|at| now < at) || !self.begin(now) {
+                return problem.map_or(Ok(false), Err);
+            }
             self.is_begun = true;
-            self.begin(now);
         }
         let most = if self.cuts { CUT } else { 1 };
         while let Some(veils) = self.veils.as_mut().filter(|veils| !veils.is_empty()) {
@@ -329,29 +400,85 @@ impl Line {
         problem.map_or(Ok(true), Err)
     }
 
-    /// Says something else first, if somebody wants that. The connection works without it, too.
-    fn begin(&mut self, now: Instant) {
-        let Some((fake, pause)) = self.veils.as_mut().and_then(Veils::fake) else { return };
+    /// Says something else first, if somebody wants that. The connection works without it, too. Returns whether that is
+    /// done.
+    fn begin(&mut self, now: Instant) -> bool {
+        let (Some(veils), Some(lure)) = (&mut self.veils, &mut self.lure) else { return true };
+        let plan = veils.plan();
+        let Some(fake) = &plan.fake else { return true };
         let (socket, to) = (&self.end.socket, self.end.to.as_ref());
         let place = to.and_then(SockAddr::as_socket).unwrap_or(self.address);
-        let say = || -> Result<()> {
-            let data = quic::fake(&fake.name)?;
-            for _ in 0..fake.count {
-                match fake.hops {
-                    Some(_) if self.is_inside => bail!("only the network counts hops"),
-                    Some(hops) => sys::send_near(socket, &data, hops, place.is_ipv6(), to)?,
-                    None => sys::send_cut(socket, &data, data.len(), to)?,
+        let nobody = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0);
+        let own = socket.local_addr().ok().and_then(|own| own.as_socket()).unwrap_or(nobody);
+        let (ends, time) = ((own.ip(), place.ip()), millis(now));
+        // Only the network counts hops and sums.
+        let mut way = if self.is_inside { Way::Whole } else { lure.way.unwrap_or_else(|| fake.pick(ends, time)) };
+        // If another one stands in for it, it has still had its turn.
+        lure.way = Some(way);
+        let mut hops = None;
+        if way == Way::Short {
+            let known = fake.hops.map(Some).or_else(|| fake.known.borrow_mut().get(ends, time));
+            let found = known.or_else(|| {
+                let search = lure.search.get_or_insert_with(|| Search::new(own, place));
+                let found = match search.step(&lure.options, PATIENCE, time) {
+                    Ok(false) => return None,
+                    Ok(true) => search.found(),
+                    Err(error) => {
+                        note!(Debug, "asking how far {place} is: {error:#}");
+                        None
+                    }
                 };
+                fake.known.borrow_mut().put(ends, found, time);
+                Some(found)
+            });
+            let Some(found) = found else {
+                self.at = Some(now + Duration::from_millis(3));
+                return false;
+            };
+            lure.search = None;
+            hops = found.filter(|hops| *hops > 0);
+            if hops.is_none() {
+                note!(Debug, "{place} is too near for a fake name that ends before it, or nobody knows how far it is");
+                way = Way::Whole;
+            }
+        }
+        let mut say = |way| -> Result<()> {
+            let [theirs, ours] = [random::<8>()?, random::<8>()?];
+            let data = match veils.first().and_then(quic::names) {
+                // The server never sees it, so it can look like the start of our own connection.
+                Some((theirs, ours)) if way != Way::Whole => quic::fake(&fake.name, theirs, ours)?,
+                // An answer must not be taken for one to our own connection.
+                _ => {
+                    lure.ours.push(ours);
+                    quic::fake(&fake.name, &theirs, &ours)?
+                }
+            };
+            for _ in 0..fake.count {
+                match hops {
+                    _ if way == Way::Broken => crate::fake::throw_datagram(own, place, &data, &lure.options)?,
+                    Some(hops) => _ = sys::send_near(socket, &data, hops, place.is_ipv6(), to)?,
+                    None => _ = sys::send_cut(socket, &data, data.len(), to)?,
+                }
             }
             Ok(())
         };
-        match say() {
-            Ok(()) => note!(Debug, "{place} has heard of {} first", fake.name),
+        let mut result = say(way);
+        if let (Way::Broken, Err(error)) = (way, &result) {
+            note!(Debug, "no packet of our own for {place}: {error:#}");
+            way = Way::Whole;
+            result = say(way);
+        }
+        match result {
+            Ok(()) => {
+                let hops = hops.map(|hops| format!(" {hops}")).unwrap_or_default();
+                note!(Debug, "{place} has heard of {} first, by {}{hops}", fake.name, way.name());
+            }
             Err(error) => note!(Warning, "{place} does not hear of {} first: {error:#}", fake.name),
         }
-        if pause > 0 {
-            self.at = Some(now + Duration::from_millis(pause));
-        }
+        lure.since = Some(now);
+        let pause = veils.pause();
+        self.at = (pause > 0).then(|| now + Duration::from_millis(pause));
+        true
     }
 
     /// Hands datagrams to the kernel. If it has no room, they are kept.
@@ -414,6 +541,16 @@ impl Line {
                 let mut rest = BytesMut::from(&inbox[at * slot..][..size]);
                 while !rest.is_empty() {
                     let one = rest.split_to(each.min(rest.len()));
+                    if let Some(lure) = &mut self.lure {
+                        if lure.ours.iter().any(|ours| quic::is_for(&one, ours)) {
+                            // So everything gets there and back that has this name.
+                            if lure.since.is_some() {
+                                note!(Debug, "{} answers to the fake name", self.address);
+                            }
+                            continue;
+                        }
+                        lure.since = None;
+                    }
                     match &mut self.veils {
                         Some(veils) => veils.show(one, now).into_iter().for_each(&mut hear),
                         None => hear(one),
@@ -534,6 +671,44 @@ mod tests {
                 line.tick(now);
             }
         }
+    }
+
+    #[test]
+    fn silence_brings_another_fake() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        sys::set(&server, libc::SOL_IP, libc::IP_RECVTTL, &1i32).unwrap();
+        let plan = json!([{"type": "fakequic", "settings": {"sni": "www.example.com"}}]);
+        let plan = Plan::read(&plan).unwrap().unwrap();
+        // Here nobody finds out how far it is, so we say that.
+        let address = server.local_addr().unwrap();
+        let ends = (address.ip(), address.ip());
+        plan.fake.as_ref().unwrap().known.borrow_mut().put(ends, Some(9), 0);
+        let mut now = Instant::now();
+        let mut line = Line::open(address, &Options::default(), Some(&plan), true, 3, now).unwrap();
+        let real = quic::fake("real.example.com", b"12345678", b"").unwrap();
+        // One that the server gets to see, and one that does not get there.
+        let mut last = None;
+        for (hops, is_same) in [(None, false), (Some(9), true)] {
+            assert!(line.send(&real, real.len(), now).unwrap());
+            let ((fake, near), (data, usual)) = (hear(&server), hear(&server));
+            assert_eq!((near, data == real), (hops.unwrap_or(usual), true));
+            assert_eq!(quic::names(&fake).unwrap() == quic::names(&real).unwrap(), is_same);
+            let place = line.end.socket.local_addr().unwrap().as_socket();
+            assert_ne!(place, last);
+            last = place;
+            assert_eq!(line.deadline(), Some(now + SILENCE));
+            now += SILENCE;
+            if !is_same {
+                line.tick(now);
+            }
+        }
+        // An answer ends that.
+        server.send_to(b"\x40answer", last.unwrap()).unwrap();
+        let (mut batch, mut inbox, mut heard) = (Batch::new(), vec![0; SLOT * BATCH], 0);
+        std::thread::sleep(Duration::from_millis(20));
+        line.receive(&mut batch, &mut inbox, now, |_| heard += 1).unwrap();
+        assert_eq!((heard, line.deadline()), (1, None));
     }
 
     /// The next datagram, and how many routers might still have handed it on.

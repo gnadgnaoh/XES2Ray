@@ -471,6 +471,22 @@ pub fn places(socket: &impl AsRawFd) -> io::Result<(u32, u32, bool)> {
     places.map(|(sent, heard)| (sent, heard, is_quiet))
 }
 
+/// The time that we tell the other end of a connection. None if it does not want to know.
+pub fn time_of(socket: &impl AsRawFd) -> io::Result<Option<u32>> {
+    const TCP_TIMESTAMP: i32 = 24;
+    let mut about = [0u8; 8];
+    let mut size = about.len() as libc::socklen_t;
+    let (level, name, at) = (libc::IPPROTO_TCP, libc::TCP_INFO, about.as_mut_ptr().cast());
+    if unsafe { libc::getsockopt(socket.as_raw_fd(), level, name, at, &mut size) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // The sixth byte says what both ends have agreed on.
+    if about[5] & 1 == 0 {
+        return Ok(None);
+    }
+    Ok(Some(get(socket, libc::IPPROTO_TCP, TCP_TIMESTAMP)? as u32))
+}
+
 /// Gives memory back to the kernel. After that there are zeros in it.
 pub fn give_back(room: &mut [u8]) {
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
