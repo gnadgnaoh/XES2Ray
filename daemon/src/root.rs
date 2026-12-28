@@ -16,6 +16,7 @@ use crate::journal;
 use crate::kernel::{self, Kernel};
 use crate::names::Names;
 use crate::network::Network;
+use crate::other_vpn::Together;
 use crate::plan::{Mode, Plan};
 use crate::private_dns::{self, Watch};
 use crate::probe::{self, Verdict};
@@ -250,6 +251,9 @@ impl Root {
             hotspot: plan.hotspot,
             ipv6: plan.ipv6,
             quic: plan.quic,
+            // Bpf2socks takes the connections of apps before the kernel looks for a way.
+            together: if plan.mode == Mode::Bpf2socks { Together::Before } else { plan.together },
+            holds_vpns: plan.only,
         })
     }
 
@@ -257,9 +261,14 @@ impl Root {
     fn test(&mut self, now: &Situation) -> Result<()> {
         let mode = now.plan.map(|plan| plan.mode);
         let Some(policy) = self.policy(now).filter(|_| self.tested != mode) else { return Ok(()) };
-        // User 9999 is nobody on Android.
-        let user = if policy.only_users { policy.users.first().map(|users| users.0) } else { Some(9999) };
+        // Nobody on Android has the ID 9999. The VPN of someone else usually is only for the first user of the phone.
+        let nobody = if now.network.vpns.is_empty() { 9999 } else { 109_999 };
+        let user = if policy.only_users { policy.users.first().map(|users| users.0) } else { Some(nobody) };
         let Some(user) = user.filter(|_| policy.entrance != Entrance::Closed) else { return Ok(()) };
+        if policy.only_users && policy.together != Together::Before && !now.network.vpns.is_empty() {
+            debug!("the test could go into the VPN of someone else, so it has to wait");
+            return Ok(());
+        }
         let mut works = true;
         // Bpf2socks asks all DNS servers through a few connections, and in each of them the core sends what it
         // cannot answer itself to the server that was the first. That must not be the one of the test.

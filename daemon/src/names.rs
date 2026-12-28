@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,14 @@ const ANDROID: &str = "/dev/socket/dnsproxyd";
 /// Added to the number of a network it leads past private DNS, for those who have the right to. Android
 /// calls it `NETID_USE_LOCAL_NAMESERVERS`.
 const PAST_PRIVATE_DNS: u32 = 1 << 31;
+
+/// Android's number of the network to ask in, or zero for the usual one.
+static NETWORK: AtomicU32 = AtomicU32::new(0);
+
+/// Has everything be asked in `network`, or as usual.
+pub fn use_network(network: Option<u32>) {
+    NETWORK.store(network.unwrap_or(0), Ordering::Relaxed);
+}
 
 /// Who answers.
 #[derive(Clone, Copy, PartialEq)]
@@ -55,7 +64,8 @@ pub enum Answer {
 /// Asks Android for the addresses of `name` on the network that apps use. The answer comes later.
 pub fn ask(name: &str, kind: Kind, source: Source) -> io::Result<UnixStream> {
     let family = if kind == Kind::V4 { libc::AF_INET } else { libc::AF_INET6 };
-    let network = if source == Source::Network && android::has_private_dns() { PAST_PRIVATE_DNS } else { 0 };
+    let past = if source == Source::Network && android::has_private_dns() { PAST_PRIVATE_DNS } else { 0 };
+    let network = NETWORK.load(Ordering::Relaxed) | past;
     let mut android = UnixStream::connect(ANDROID)?;
     // For any service and without further wishes. Naming a protocol has each address appear just once.
     let question = format!("getaddrinfo {name} ^ 0 {family} {} {} {network}\0", libc::SOCK_STREAM, libc::IPPROTO_TCP);

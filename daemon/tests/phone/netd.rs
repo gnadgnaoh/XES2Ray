@@ -17,6 +17,7 @@ use socket2::{Socket, Type};
 
 use crate::app::{ADDRESS, App, describe_address, question_about};
 use crate::daemon::processes;
+use crate::other;
 use crate::world::{NETWORKS, SERVER_NAME, current_network, find, name_of, run};
 use crate::{DIRECT, EXPLICIT, HOST, PROTECTED};
 
@@ -257,8 +258,18 @@ fn answer(mut client: UnixStream) -> io::Result<()> {
     if LOSES_ANSWERS.load(Ordering::Relaxed) && name == SERVER_NAME {
         thread::sleep(Duration::from_secs(5));
     }
-    let past_private_dns = network.parse() == Ok(PAST_PRIVATE_DNS);
-    let found = if family == "2" { look_up(name, past_private_dns) } else { None };
+    let network: u32 = network.parse().unwrap();
+    let past_private_dns = network & PAST_PRIVATE_DNS != 0;
+    // Whoever does not name a network and may use a VPN gets the DNS server of that one.
+    let in_vpn = network & !PAST_PRIVATE_DNS == 0 && other::is_there();
+    let found = match family {
+        "2" if in_vpn => netd(other::NETWORK)
+            .asks_dns(&question_about(name, ADDRESS), HOST.parse().unwrap())
+            .ok()
+            .and_then(|answer| answer.last_chunk::<4>().map(|&address| address.into())),
+        "2" => look_up(name, past_private_dns),
+        _ => None,
+    };
     let Some(address) = found else {
         // Nobody has this name, or nobody has answered. Some versions do not tell the difference.
         return client.write_all(&[&b"401\0\0\0\0\x04"[..], &7i32.to_ne_bytes()].concat());

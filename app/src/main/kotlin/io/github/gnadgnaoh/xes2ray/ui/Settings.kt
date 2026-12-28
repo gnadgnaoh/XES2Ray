@@ -38,6 +38,7 @@ import io.github.gnadgnaoh.xes2ray.core.model.Auto
 import io.github.gnadgnaoh.xes2ray.core.model.Library
 import io.github.gnadgnaoh.xes2ray.core.model.Mode
 import io.github.gnadgnaoh.xes2ray.core.model.Networks
+import io.github.gnadgnaoh.xes2ray.core.model.OtherVpn
 import io.github.gnadgnaoh.xes2ray.core.model.Settings
 import io.github.gnadgnaoh.xes2ray.core.model.WhenDown
 import io.github.gnadgnaoh.xes2ray.core.model.toBackup
@@ -102,7 +103,14 @@ fun SettingsPage(model: Model, library: Library, go: (Place) -> Unit) {
                     t("Start with the phone", "Tự bật khi khởi động"), t("If it was on before", "Nếu trước đó đang bật"),
                     R.drawable.ic_power, settings.autostart,
                 ) { model.set { copy(autostart = it) } }
-                if (!settings.mode.needsRoot) AlwaysOn()
+                if (settings.mode.needsRoot) {
+                    // Bpf2socks has the connections of apps before Android looks for a VPN.
+                    if (settings.mode != Mode.Bpf2socks) {
+                        ChoiceEntry(t("With another VPN", "Khi có VPN khác"), R.drawable.ic_vpn, otherVpns(), settings.otherVpn) { model.set { copy(otherVpn = it) } }
+                    }
+                } else {
+                    AlwaysOn()
+                }
             }
             Group(t("Traffic", "Lưu lượng")) {
                 Entry(t("Rules", "Quy tắc"), rulesText(settings), R.drawable.ic_rules) { go(Place.Rules) }
@@ -251,6 +259,32 @@ private fun modes() = listOf(
     ),
     Choice(Mode.Vpn, nameOf(Mode.Vpn), t("The only one without root. Android shows a key while it is on.", "Chế độ duy nhất không cần root. Android hiện biểu tượng chìa khóa khi đang bật.")),
 )
+
+@Composable
+private fun otherVpns() = listOf(
+    Choice(
+        OtherVpn.Through, nameOf(OtherVpn.Through),
+        t(
+            "Apps use the VPN, and the VPN reaches its server through XES2Ray. The server here has to let UDP through.",
+            "App dùng VPN, còn VPN nối tới máy chủ của nó qua XES2Ray. Máy chủ ở đây phải cho UDP đi qua.",
+        ),
+    ),
+    Choice(
+        OtherVpn.Yield, nameOf(OtherVpn.Yield),
+        t("Apps use the VPN, which connects directly. It may use data that you pay for.", "App dùng VPN, và VPN đi thẳng ra mạng nên có thể bị tính cước data."),
+    ),
+    Choice(
+        OtherVpn.Before, nameOf(OtherVpn.Before),
+        t("Apps use XES2Ray. Only those that you let go directly use the VPN.", "App dùng XES2Ray. Chỉ app bạn cho đi thẳng mới dùng VPN."),
+    ),
+)
+
+@Composable
+fun nameOf(way: OtherVpn): String = when (way) {
+    OtherVpn.Through -> t("VPN through XES2Ray", "VPN đi qua XES2Ray")
+    OtherVpn.Yield -> t("VPN on its own", "Nhường VPN")
+    OtherVpn.Before -> t("XES2Ray first", "XES2Ray trước")
+}
 
 @Composable
 private fun networks() = listOf(

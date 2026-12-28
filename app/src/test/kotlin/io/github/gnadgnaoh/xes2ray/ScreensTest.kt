@@ -37,6 +37,7 @@ import io.github.gnadgnaoh.xes2ray.core.model.Auto
 import io.github.gnadgnaoh.xes2ray.core.model.Library
 import io.github.gnadgnaoh.xes2ray.core.model.LogLevel
 import io.github.gnadgnaoh.xes2ray.core.model.Mode
+import io.github.gnadgnaoh.xes2ray.core.model.OtherVpn
 import io.github.gnadgnaoh.xes2ray.core.model.Route
 import io.github.gnadgnaoh.xes2ray.core.model.Rule
 import io.github.gnadgnaoh.xes2ray.core.model.Server
@@ -335,6 +336,19 @@ class ScreensTest {
         picture("settings")
         open("Khi proxy bị lỗi")
         picture("settings-choice")
+    }
+
+    @Test
+    fun `another VPN can be there, too`() {
+        daemon.example = Status(Status.State.On, device = "rmnet0", kind = Status.Kind.Mobile, otherVpn = "tun0")
+        show { it.withServers() }
+        compose.runOnUiThread { model.proxy.enter(); model.proxy.switch(true) }
+        until { compose.onAllNodesWithText("Đang chạy cùng VPN khác: VPN đi qua XES2Ray").fetchSemanticsNodes().isNotEmpty() }
+        picture("home-other-vpn")
+        open("Cài đặt", "Khi có VPN khác")
+        picture("settings-other-vpn")
+        open("Nhường VPN")
+        until { model.store.library.value!!.settings.otherVpn == OtherVpn.Yield }
     }
 
     @Test

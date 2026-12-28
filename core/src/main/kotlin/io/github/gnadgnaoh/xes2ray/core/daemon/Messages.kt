@@ -44,6 +44,8 @@ data class Status(
     val mistake: String? = null,
     /** Id of the server. In some networks it is another one than the user has chosen for the rest. */
     val server: String? = null,
+    /** The interface of a VPN that belongs to another app. */
+    val otherVpn: String? = null,
 ) {
     @Serializable
     enum class State {

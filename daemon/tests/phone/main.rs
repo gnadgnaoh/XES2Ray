@@ -15,6 +15,7 @@
 mod app;
 mod daemon;
 mod netd;
+mod other;
 mod vpn;
 mod world;
 
@@ -42,6 +43,8 @@ use world::{
 /// Addresses the proxy server connects from, for the two servers a and b.
 const A: &str = "a";
 const B: &str = "b";
+/// What comes out of the VPN of someone else.
+const VPN: &str = "vpn";
 const DIRECT: &str = "direct";
 const REFUSED: &str = "refused";
 const LOST: &str = "lost";
@@ -120,6 +123,9 @@ fn helper_is_right() -> bool {
 }
 
 fn main() -> ExitCode {
+    if let Ok(device) = env::var(other::DEVICE) {
+        other::carry(&device);
+    }
     if unsafe { libc::geteuid() } != 0 {
         println!("skipped: only root can build a phone");
         return ExitCode::SUCCESS;
@@ -225,6 +231,12 @@ fn everything(test: &mut Test) {
         test.section(&format!("{HELPER} crashes"), helper_crashes);
     }
     if !in_vpn() {
+        test.section("the VPN of another app", |daemon| other_vpn(daemon, other::Kind::App));
+        if other::has_wireguard() {
+            test.section("WireGuard in the kernel", |daemon| other_vpn(daemon, other::Kind::Kernel));
+        } else {
+            println!("skipped: this machine has no WireGuard");
+        }
         test.section("other modes", other_modes);
     }
     test.section("the daemon crashes", daemon_crashes);
@@ -1108,6 +1120,69 @@ fn server_for_sim_card(daemon: &mut Daemon) -> Vec<Check> {
         checks.push(expect("one core", eventually(|| processes(CORE).len() == 1)));
     }
     checks.extend([expect("back again", daemon.start(plan(A)).is_ok()), all_go(BROWSER, A)]);
+    checks
+}
+
+/// Someone else has a VPN for all apps.
+fn other_vpn(daemon: &mut Daemon, kind: other::Kind) -> Vec<Check> {
+    daemon.wait_for(|daemon| daemon.status()["interface"] == "rmnet0");
+    let together = |name, way: &str| with(plan(name), json!({ "together": way }));
+    let result = daemon.start(together(A, "through"));
+    let other = other::Vpn::open(kind);
+    let status = daemon.wait_for(|daemon| daemon.status()["otherVpn"] == other::NAME);
+    let mut checks = vec![
+        expect(format!("it changes: {result:?}"), result.is_ok()),
+        expect(format!("the app hears about it: {status}"), status["otherVpn"] == other::NAME),
+        expect("the network is the one below", status["interface"] == "rmnet0" && status["kind"] == "mobile"),
+    ];
+    let system = App { mark: EXPLICIT | PROTECTED | other::NETWORK, ..SYSTEM };
+    let mut all = |what: &str, app, excluded, way: &str| {
+        // Nobody remembers for long which way a connection went before.
+        checks.push(all_go(BROWSER, app));
+        checks.push(all_go(BANK, excluded));
+        checks.push(arrives(&format!("{what}: what the VPN sends"), other.comes_from(), way));
+    };
+    // Bpf2socks takes the connections of apps before they get to the VPN, and does not see those of the kernel.
+    let sent = if bridge() && kind == other::Kind::App { A } else { DIRECT };
+    let (app, through, yielded) = if bridge() { (A, sent, sent) } else { (VPN, A, DIRECT) };
+    all("through the proxy", app, VPN, through);
+    for network in ["wlan0", "rmnet0"] {
+        move_to(daemon, network);
+        daemon.wait_for(|daemon| daemon.status()["interface"] == network);
+        all(network, app, VPN, through);
+    }
+    let _ = daemon.start(together("named", "through"));
+    all("a server with a name", app, VPN, through);
+    let _ = daemon.start(together(A, "yield"));
+    all("past the proxy", app, VPN, yielded);
+    let _ = daemon.start(together(A, "before"));
+    all("the proxy comes first", A, VPN, sent);
+    if !bridge() {
+        checks.push(arrives("the system asks for names", system.looks_up(&fresh_name(), ADDRESS, HOST), A));
+        let _ = daemon.start(together(A, "through"));
+        checks.push(arrives("then in the VPN", system.looks_up(&fresh_name(), ADDRESS, HOST), VPN));
+    }
+
+    let mut special = together("special", "yield");
+    for name in ["only", "strict"] {
+        special["specials"][0][name] = true.into();
+    }
+    let result = daemon.start(special);
+    let status = daemon.status();
+    checks.push(expect(format!("the SIM card is known: {result:?} {}", status["server"]), status["server"] == "b"));
+    if !bridge() {
+        checks.push(arrives("nothing gets past its server", BROWSER.asks(HOST, 80, Type::STREAM), LOST));
+    }
+    let _ = daemon.start(together(A, "through"));
+    drop(other);
+    let status = daemon.wait_for(|daemon| daemon.status()["otherVpn"].is_null());
+    checks.extend([
+        expect("the VPN is gone", status["otherVpn"].is_null()),
+        all_go(BROWSER, A),
+        all_go(BANK, DIRECT),
+        expect("back again", daemon.start(plan(A)).is_ok()),
+        all_go(BROWSER, A),
+    ]);
     checks
 }
 

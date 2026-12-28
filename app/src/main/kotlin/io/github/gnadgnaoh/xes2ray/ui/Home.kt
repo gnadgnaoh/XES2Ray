@@ -62,6 +62,7 @@ import io.github.gnadgnaoh.xes2ray.core.daemon.Status
 import io.github.gnadgnaoh.xes2ray.core.daemon.Traffic
 import io.github.gnadgnaoh.xes2ray.core.model.Library
 import io.github.gnadgnaoh.xes2ray.core.model.Mode
+import io.github.gnadgnaoh.xes2ray.core.model.OtherVpn
 import io.github.gnadgnaoh.xes2ray.core.schema.problemsOf
 import io.github.gnadgnaoh.xes2ray.core.schema.summaryOf
 import io.github.gnadgnaoh.xes2ray.proxy.ProxyState
@@ -104,7 +105,7 @@ fun Home(model: Model, library: Library, go: (Place) -> Unit, showServers: () ->
             Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), Arrangement.spacedBy(20.dp), Alignment.CenterHorizontally) {
                 val on = state.shows(library.on)
                 PowerButton(state, on) { switch(!on) }
-                Headline(state, on, library.settings.mode)
+                Headline(state, on, library)
             }
             Problems(model, library, state, go) { withVpn { model.proxy.use(Mode.Vpn, on = true) } }
             val rates = remember(state.isOn) { if (state.isOn) rates(model.proxy.traffic) else flowOf(null) }.collectAsStateWithLifecycle(null)
@@ -147,8 +148,9 @@ private fun PowerButton(state: ProxyState, on: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-private fun Headline(state: ProxyState, on: Boolean, mode: Mode) = Column(horizontalAlignment = Alignment.CenterHorizontally) {
+private fun Headline(state: ProxyState, on: Boolean, library: Library) = Column(horizontalAlignment = Alignment.CenterHorizontally) {
     val status = state.status
+    val settings = library.settings
     val title = when {
         state.wanted != null && state.root == Root.Asking -> t("Waiting for root access…", "Đang chờ quyền root…")
         state.wanted == true -> t("Switching on…", "Đang bật…")
@@ -170,9 +172,16 @@ private fun Headline(state: ProxyState, on: Boolean, mode: Mode) = Column(horizo
         val now by ticks.collectAsStateWithLifecycle(SystemClock.elapsedRealtime())
         val time = status.since?.let { DateUtils.formatElapsedTime((now - it).coerceAtLeast(0) / 1000) }
         Text(
-            listOfNotNull(nameOf(mode), network, time).joinToString(" · "),
+            listOfNotNull(nameOf(settings.mode), network, time).joinToString(" · "),
             color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyLarge,
         )
+        if (status.otherVpn != null) {
+            val way = nameOf(if (settings.mode == Mode.Bpf2socks) OtherVpn.Before else settings.otherVpn)
+            Text(
+                t("Together with another VPN: $way", "Đang chạy cùng VPN khác: $way"),
+                color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
+            )
+        }
     }
 }
 

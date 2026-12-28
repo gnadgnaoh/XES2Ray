@@ -15,6 +15,7 @@ use log::{debug, warn};
 use crate::bridge::tokens;
 use crate::core::{HIDDEN_ADDRESS, dns_port};
 use crate::network::{Kind, Network};
+use crate::other_vpn::Together;
 use crate::process::GROUP;
 use crate::route::{EXPLICIT, Family, NET_ID, TO_PROXY};
 use crate::sys;
@@ -39,6 +40,9 @@ pub const PROTECTED: u32 = 1 << 17;
 
 /// Who tests whether a network leads to the internet: the system, and since Android 10 a module of its own.
 const TESTERS: [u32; 2] = [1000, 1073];
+
+/// Mark of what the core opens itself. A VPN of someone else must not get it, as that one may need the proxy.
+pub const CORE: u32 = FROM_PROXY | PROTECTED;
 
 /// The bits of a connection's mark that hold the verdict. Android keeps its data below them.
 const VERDICT: u32 = 0xf << 20;
@@ -90,6 +94,10 @@ pub struct Policy {
     pub ipv6: bool,
     /// Without QUIC apps use TCP.
     pub quic: bool,
+    /// What to do if there is a VPN of someone else, too.
+    pub together: Together,
+    /// Whether it may not get past the proxy.
+    pub holds_vpns: bool,
 }
 
 impl Policy {
@@ -373,6 +381,53 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
             let theirs = format!("-m mark --mark {:#x}/{:#x}", EXPLICIT | id, EXPLICIT | NET_ID);
             for protocol in ["udp", "tcp"] {
                 table.rule("XES_OUT", format_args!("-p {protocol} --dport 53 {theirs} -g {use_proxy}"));
+            }
+        }
+    }
+    // By now the kernel has found the way that a packet would take.
+    for vpn in &network.vpns {
+        let into = format!("-o {}", vpn.interface);
+        if policy.together != Together::Before {
+            table.rule("XES_OUT", format_args!("{into} -g XES_DIRECT"));
+            continue;
+        }
+        // Only the DNS servers of the VPN know what is behind it. But nobody can tell for which app the system asks,
+        // and most of them must find names also when the VPN does not work.
+        let target = if vpn.is_wide && !policy.only_users { use_proxy } else { "XES_DIRECT" };
+        for (protocol, port) in [("udp", 53), ("tcp", 53), ("tcp", 853)] {
+            let system = format!("-m mark --mark {PROTECTED:#x}/{PROTECTED:#x} -p {protocol} --dport {port}");
+            table.rule("XES_OUT", format_args!("{into} {system} -g {target}"));
+        }
+    }
+    if !network.vpns.is_empty() {
+        table.chain("XES_VPN", &[]);
+        for range in network.local(family) {
+            table.rule("XES_VPN", format_args!("-d {range} -g XES_DIRECT"));
+        }
+        if policy.together == Together::Through {
+            for protocol in ["udp", "tcp"] {
+                table.rule("XES_VPN", format_args!("-p {protocol} --dport 53 -g {use_proxy}"));
+            }
+            for protocol in ["tcp", "udp"] {
+                table.rule("XES_VPN", format_args!("-p {protocol} -g {rest}"));
+            }
+        } else {
+            let target = if policy.holds_vpns { "XES_REFUSE" } else { "XES_DIRECT" };
+            table.rule("XES_VPN", format_args!("-g {target}"));
+        }
+    }
+    for vpn in &network.vpns {
+        // What it sends itself.
+        if vpn.in_kernel {
+            let none = NET_ID | EXPLICIT | PROTECTED;
+            table.rule("XES_OUT", format_args!("-p udp -m mark --mark {PROTECTED:#x}/{none:#x} -g XES_VPN"));
+        }
+        if let Some(owner) = vpn.owner {
+            let theirs = format!("-m owner --uid-owner {owner}");
+            if policy.together == Together::Through {
+                table.rule("XES_OUT", format_args!("{theirs} -g XES_VPN"));
+            } else {
+                table.rule("XES_OUT", format_args!("{theirs} -m mark --mark {PROTECTED:#x}/{PROTECTED:#x} -g XES_VPN"));
             }
         }
     }

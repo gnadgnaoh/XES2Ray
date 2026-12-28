@@ -8,7 +8,9 @@ use std::path::Path;
 
 use serde::{Deserialize, Deserializer, Serialize, de};
 
+use crate::firewall::PROTECTED;
 use crate::netlink::Netlink;
+use crate::other_vpn::{self, OtherVpn};
 use crate::route::{self, Address, Family, Rule};
 use crate::wifi;
 
@@ -101,6 +103,9 @@ pub struct Network {
     /// Where its DNS servers take questions. With root there is another way to them.
     #[serde(deserialize_with = "resolvers")]
     pub dns: Vec<SocketAddr>,
+    /// Those of others, which are on top of it.
+    #[serde(skip)]
+    pub vpns: Vec<OtherVpn>,
     /// The provider for private DNS, if Android finds that it does not answer in the VPN.
     pub silent: Option<String>,
 }
@@ -114,10 +119,11 @@ impl Network {
         (self.kind, self.wifi.as_ref().or(self.carrier.as_ref()).or(self.interface.as_ref()).cloned())
     }
 
-    /// The network that user `uid` has. `rules` are the ones the kernel routes by.
+    /// The network that user `uid` has below any VPN. `rules` are the ones the kernel routes by.
     pub fn look(netlink: &mut Netlink, uid: u32, rules: &[Rule]) -> io::Result<Self> {
         let addresses = route::addresses(netlink)?;
-        let ways = [route::way_out(netlink, Family::V4, uid)?, route::way_out(netlink, Family::V6, uid)?];
+        let mut way = |family| route::way_out(netlink, family, uid, PROTECTED);
+        let ways = [way(Family::V4)?, way(Family::V6)?];
         let name = ways.into_iter().flatten().find_map(route::interface_name);
         let id = name.as_ref().and_then(|name| {
             let table = rules.iter().find_map(|rule| rule.table_of(name))?;
@@ -144,6 +150,7 @@ impl Network {
             tethered,
             shared,
             connected: connected(&addresses),
+            vpns: other_vpn::find(rules),
             addresses: Family::BOTH
                 .into_iter()
                 .zip(ways)

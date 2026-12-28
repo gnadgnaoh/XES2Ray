@@ -12,9 +12,8 @@ use crate::netlink::Netlink;
 use crate::network::Network;
 use crate::permission;
 use crate::route::{self, Family, Rule};
-use crate::sys;
-use crate::tether;
 use crate::tun::DEVICE;
+use crate::{names, other_vpn, sys, tether};
 
 pub struct Kernel {
     netlink: Netlink,
@@ -27,6 +26,8 @@ pub struct Kernel {
     /// has done.
     device: Option<Option<u32>>,
     generation: u8,
+    /// The apps that have the devices of other VPNs open. It takes a while to find out.
+    owners: BTreeMap<String, u32>,
     /// Why IPv6 cannot go through the proxy, if there is a reason.
     pub without_ipv6: Option<String>,
 }
@@ -41,6 +42,7 @@ impl Kernel {
             held: Vec::new(),
             device: None,
             generation: 0,
+            owners: BTreeMap::new(),
             without_ipv6: None,
         })
     }
@@ -59,7 +61,17 @@ impl Kernel {
         let gone = |rules: &[Rule]| !rules.iter().any(Rule::is_ours);
         self.stale |= self.current.is_some() && (gone(&rules) || self.without_ipv6.is_none() && gone(&rules6));
         rules.extend(rules6);
-        Network::look(&mut self.netlink, USER, &rules)
+        let mut network = Network::look(&mut self.netlink, USER, &rules)?;
+        self.owners.retain(|name, _| network.vpns.iter().any(|vpn| vpn.interface == *name));
+        for vpn in network.vpns.iter_mut().filter(|vpn| !vpn.in_kernel) {
+            vpn.owner = self.owners.get(&vpn.interface).copied().or_else(|| other_vpn::owner(&vpn.interface));
+            if let Some(owner) = vpn.owner {
+                self.owners.insert(vpn.interface.clone(), owner);
+            }
+        }
+        // Otherwise the names that the core needs would be asked for in the VPN, which may need the core.
+        names::use_network(network.id.filter(|_| !network.vpns.is_empty()));
+        Ok(network)
     }
 
     /// Makes the kernel follow `policy`. None removes every trace.
@@ -94,7 +106,11 @@ impl Kernel {
                     }
                     self.device = Some(device);
                 }
-                if self.current.as_ref().is_some_and(|(old, _)| !old.judges_like(policy)) {
+                if self
+                    .current
+                    .as_ref()
+                    .is_some_and(|(old, before)| !old.judges_like(policy) || before.vpns != network.vpns)
+                {
                     self.generation = self.generation.wrapping_add(1);
                 }
                 self.enforce(Family::V4, policy, network)?;

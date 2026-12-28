@@ -20,7 +20,7 @@ use socket2::{Domain, Socket, Type};
 
 use crate::bpf::{self, Question};
 use crate::diag::{self, Connection};
-use crate::firewall::FROM_PROXY;
+use crate::firewall::{CORE, FROM_PROXY};
 use crate::journal;
 use crate::plan::Plan;
 use crate::process::{self, GROUP, Process, Program, Rights, free_port, listeners};
@@ -439,10 +439,10 @@ fn prepare_outbounds(config: &mut Value, marked: bool, congestion: Option<&str>)
         let congestion = congestion.filter(|_| is_server(outbound));
         let complete = |stream: &mut Value| {
             if marked {
-                choose(stream, "mark", FROM_PROXY);
+                choose(stream, "mark", CORE);
                 // Whoever finds out how to hide the name of the server can have options of its own.
                 if let Some(own) = stream.pointer_mut("/tlsSettings/echSockopt").and_then(Value::as_object_mut) {
-                    own.entry("mark").or_insert(FROM_PROXY.into());
+                    own.entry("mark").or_insert(CORE.into());
                 }
             }
             if let Some(name) = congestion {
@@ -654,11 +654,11 @@ mod tests {
         assert_eq!(config["inbounds"][2]["streamSettings"]["sockopt"]["mark"], FROM_PROXY);
         assert_eq!(config["inbounds"][3], json!({ "tag": "metrics" }));
         let stream = &config["outbounds"][0]["streamSettings"];
-        assert_eq!(stream["sockopt"]["mark"], FROM_PROXY);
-        assert_eq!(stream["xhttpSettings"]["downloadSettings"]["sockopt"]["mark"], FROM_PROXY);
-        assert_eq!(stream["tlsSettings"]["echSockopt"], json!({ "tcpFastOpen": true, "mark": FROM_PROXY }));
+        assert_eq!(stream["sockopt"]["mark"], CORE);
+        assert_eq!(stream["xhttpSettings"]["downloadSettings"]["sockopt"]["mark"], CORE);
+        assert_eq!(stream["tlsSettings"]["echSockopt"], json!({ "tcpFastOpen": true, "mark": CORE }));
         assert_eq!(config["outbounds"][1]["streamSettings"], json!({ "sockopt": { "mark": 7 } }));
-        assert_eq!(config["outbounds"][2]["streamSettings"], json!({ "sockopt": { "mark": FROM_PROXY } }));
+        assert_eq!(config["outbounds"][2]["streamSettings"], json!({ "sockopt": { "mark": CORE } }));
     }
 
     #[test]

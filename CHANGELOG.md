@@ -1,5 +1,10 @@
 # Thay đổi
 
+## Chưa phát hành
+
+- **Chạy cùng app VPN khác, ở các chế độ root:** có ba cách trong Cài đặt → Khi có VPN khác. "VPN đi qua XES2Ray" (mặc định): app dùng VPN, còn VPN nối tới máy chủ của nó qua XES2Ray. "Nhường VPN": app dùng VPN, VPN đi thẳng. "XES2Ray trước": app dùng XES2Ray, chỉ app bạn cho đi thẳng mới dùng VPN. Dùng được cả với WireGuard chạy trong nhân. Trang chính báo khi có VPN khác.
+- **Theo từng mạng khi có VPN khác:** app nhận ra SIM hoặc Wi-Fi thật nằm dưới VPN. "Chỉ đi qua máy chủ này" cũng chặn không cho VPN đi thẳng.
+
 ## 1.1.0
 
 - **Theo từng mạng:** chọn máy chủ riêng cho từng SIM, ở cả chế độ VPN lẫn root, và cho từng Wi-Fi ở chế độ root (Cài đặt → Theo từng mạng). Đổi SIM là app tự đổi máy chủ. Mục "Chỉ đi qua máy chủ này" bật sẵn: máy chủ lỗi thì app mất mạng, không đi thẳng và không chuyển sang máy khác. App và quy tắc bạn đã cho đi thẳng thì vẫn đi thẳng.

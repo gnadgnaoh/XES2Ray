@@ -6,6 +6,7 @@ import io.github.gnadgnaoh.xes2ray.core.model.AppFilter
 import io.github.gnadgnaoh.xes2ray.core.model.Library
 import io.github.gnadgnaoh.xes2ray.core.model.Mode
 import io.github.gnadgnaoh.xes2ray.core.model.Networks
+import io.github.gnadgnaoh.xes2ray.core.model.OtherVpn
 import io.github.gnadgnaoh.xes2ray.core.model.Server
 import io.github.gnadgnaoh.xes2ray.core.model.Settings
 import io.github.gnadgnaoh.xes2ray.core.model.WhenDown
@@ -38,6 +39,8 @@ data class Plan(
     /** Whether apps have no internet when the proxy fails. */
     val strict: Boolean,
     val autostart: Boolean,
+    /** How it gets along with a VPN of another app. */
+    val together: OtherVpn = OtherVpn.Through,
     /** What takes the place of the above in some networks. */
     val specials: List<Special> = emptyList(),
 ) {
@@ -51,6 +54,8 @@ data class Plan(
         val ipv6: Boolean,
         val quic: Boolean,
         val strict: Boolean,
+        /** Whether not even the VPN of another app gets past the server. */
+        val only: Boolean,
     )
 
     private fun withId() = copy(id = digest(AppJson.encodeToString(copy(id = ""))))
@@ -69,7 +74,7 @@ data class Plan(
                 // Whoever pays for everything else does not want it to find another way.
                 val settings = library.settings.run { if (special.only) copy(pushDirect = false, whenDown = WhenDown.Block) else this }
                 plan(settings, own, if (special.only) emptyList() else library.standInsFor(own.id)).run {
-                    Special(special.carrier.ifEmpty { null }, special.wifi.ifEmpty { null }, name, config, ipv6, quic, strict)
+                    Special(special.carrier.ifEmpty { null }, special.wifi.ifEmpty { null }, name, config, ipv6, quic, strict, special.only)
                 }
             }
             return plan(library.settings, server, library.standIns).copy(specials = specials).withId()
@@ -104,6 +109,7 @@ data class Plan(
                 quic = (standIns + server).all(config::allowsQuic),
                 strict = settings.whenDown == WhenDown.Block,
                 autostart = settings.autostart,
+                together = settings.otherVpn,
             ).withId()
         }
 

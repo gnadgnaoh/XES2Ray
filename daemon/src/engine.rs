@@ -71,6 +71,8 @@ pub struct Status<'a> {
     without_ipv6: Option<&'a str>,
     /// The provider for private DNS, if apps find no names because it cannot be reached.
     silent_provider: Option<&'a str>,
+    /// The device of a VPN of someone else.
+    other_vpn: Option<&'a str>,
 }
 
 /// What has been replaced, but still has connections.
@@ -660,6 +662,7 @@ impl Engine {
                 Way::Root(root) => root.silent_provider(),
                 Way::Vpn(_) => self.network.silent.as_deref(),
             },
+            other_vpn: self.network.vpns.first().map(|vpn| vpn.interface.as_str()),
         }
     }
 

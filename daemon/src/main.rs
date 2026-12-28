@@ -14,6 +14,7 @@ mod kernel;
 mod names;
 mod netlink;
 mod network;
+mod other_vpn;
 mod permission;
 mod plan;
 mod private_dns;

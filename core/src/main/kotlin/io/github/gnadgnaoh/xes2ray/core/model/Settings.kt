@@ -71,6 +71,19 @@ enum class WhenDown {
     @SerialName("block") Block,
 }
 
+/** What happens in the modes with root while another app has a VPN, too. */
+@Serializable
+enum class OtherVpn {
+    /** Apps use the VPN, and the VPN uses the proxy. */
+    @SerialName("through") Through,
+
+    /** Apps use the VPN, which connects past the proxy. */
+    @SerialName("yield") Yield,
+
+    /** Apps use the proxy, and only those that do without it get into the VPN. */
+    @SerialName("before") Before,
+}
+
 @Serializable
 enum class LogLevel {
     @SerialName("none") None,
@@ -149,6 +162,7 @@ data class Settings(
     val dns: Dns = Dns(),
     val rules: List<Rule> = emptyList(),
     val whenDown: WhenDown = WhenDown.Direct,
+    val otherVpn: OtherVpn = OtherVpn.Through,
     val autostart: Boolean = false,
     /** As long as this app is being tested it writes down everything. Later warnings will do. */
     val logLevel: LogLevel = LogLevel.Debug,

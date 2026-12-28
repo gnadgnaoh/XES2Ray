@@ -72,13 +72,13 @@ class PlanTest {
         fun text(config: JsonObject, part: String) = config.getValue(part).toString()
         fun JsonObject.hasServer(id: String) = "\"px-$id\"" in text(this, "outbounds")
         // Nothing gets past this server: no other one stands in, and Google's push connection goes there, too.
-        assertTrue(own.strict && own.config.hasServer("b") && !own.config.hasServer("a"))
+        assertTrue(own.strict && own.only && own.config.hasServer("b") && !own.config.hasServer("a"))
         assertFalse("5228" in text(own.config, "routing"))
         assertTrue(!usual.strict && usual.config.hasServer("a") && usual.config.hasServer("b") && "5228" in text(usual.config, "routing"))
 
         val loose = Plan.of(library(settings.copy(specials = listOf(settings.specials[0].copy(only = false)))))!!
         val open = loose.specials.single()
-        assertTrue(!open.strict && open.config.hasServer("a") && "5228" in text(open.config, "routing"))
+        assertTrue(!open.strict && !open.only && open.config.hasServer("a") && "5228" in text(open.config, "routing"))
         assertNotEquals(usual.id, loose.id)
         assertEquals(usual.id, Plan.of(library(settings))!!.id)
         assertNull(realCore.complaint(own.config))

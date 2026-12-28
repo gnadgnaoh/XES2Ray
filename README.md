@@ -44,6 +44,7 @@ Trong app không có Xray. Dự án chỉ dùng Xray làm máy chủ cho các b�
 - **Thử máy chủ có lý do rõ ràng:** đo độ trễ từng máy, chọn máy nhanh nhất, và nói bằng tiếng Việt vì sao một máy không dùng được.
 - **Tự chuyển máy chủ** (tùy chọn, mặc định tắt): máy chủ đang dùng không trả lời thì lõi dùng tạm máy kế tiếp còn chạy được, rồi tự quay về khi máy đầu chạy lại. Lõi chỉ hỏi thăm khi có kết nối bị treo, nên không tốn pin và data cho việc thăm dò định kỳ. App nhớ máy nào chạy được ở mạng nào.
 - **Theo từng mạng:** mỗi SIM một máy chủ, đổi SIM là app tự đổi máy chủ. Các chế độ root còn chọn được theo tên Wi-Fi. Mặc định trên mạng đã gán, máy chủ lỗi thì app mất mạng chứ không đi thẳng, để không tốn tiền data.
+- **Chạy cùng VPN khác** ở các chế độ root, kể cả WireGuard chạy trong nhân: cho VPN đi qua XES2Ray, nhường VPN, hoặc để XES2Ray đi trước.
 - **Sao lưu và khôi phục** máy chủ cùng cài đặt bằng một tệp.
 - Android 8.0 trở lên, đủ 4 kiến trúc: `arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`.
 
@@ -114,6 +115,7 @@ Muốn đăng bằng tay thì tải `packages-…` trong kết quả của `Buil
 ## Giới hạn đã biết
 
 - Chế độ VPN không chia sẻ được proxy cho máy khác qua điểm phát sóng, vì Android không cho kết nối của chúng vào VPN của app. Chế độ này cũng không biết tên Wi-Fi.
+- Khi có VPN khác, cách "VPN đi qua XES2Ray" cần máy chủ cho UDP đi qua, và chậm hơn vì mã hóa hai lần. BPF2SOCKS luôn đi trước VPN và không thấy gói tin của WireGuard trong nhân, nên không chọn cách được và WireGuard đó đi thẳng.
 - App tải gói đăng ký và thử máy chủ bằng kết nối thẳng. SIM hết dung lượng thì cần Wi-Fi để cập nhật gói đăng ký.
 - Wi-Fi có trang đăng nhập: hãy đăng nhập trước. Android tự kiểm tra Wi-Fi bằng kết nối thẳng, nên trang đó vẫn hiện ra được.
 - Từ Android 17, muốn dùng máy chủ nằm trong mạng nội bộ thì phải cho app quyền “Thiết bị ở gần”. App tự hỏi khi cần. Ở các chế độ dùng root, chỉ nút Thử cần quyền này.

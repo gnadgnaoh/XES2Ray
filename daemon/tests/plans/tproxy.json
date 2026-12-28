@@ -2070,7 +2070,7 @@
     "autostart": false
   },
   "special": {
-    "id": "8ce61e008fafee2b",
+    "id": "135fd8c88f35fc50",
     "name": "a",
     "config": {
       "log": {
@@ -2869,7 +2869,8 @@
         },
         "ipv6": true,
         "quic": true,
-        "strict": true
+        "strict": true,
+        "only": true
       }
     ]
   }

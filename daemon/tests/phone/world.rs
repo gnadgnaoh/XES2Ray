@@ -19,7 +19,7 @@ use socket2::{Domain, Socket, Type};
 use crate::app::{App, encoded};
 use crate::daemon::xray;
 use crate::netd::{self, DNS_OVER_TLS};
-use crate::{A, B, DIRECT, EXPLICIT, HOST, HOST6, MOBILE, PACKAGES, PROTECTED, SHIELDED, WIFI, has_device};
+use crate::{A, B, DIRECT, EXPLICIT, HOST, HOST6, MOBILE, PACKAGES, PROTECTED, SHIELDED, VPN, WIFI, has_device};
 
 /// Where the plans expect the proxy server. One of them only knows its name.
 pub const SERVER: &str = "10.77.0.1";
@@ -378,6 +378,7 @@ pub fn find(question: &[u8], from: IpAddr) -> Vec<u8> {
     answer.push(match name_of(from).trim() {
         A => 101,
         B => 102,
+        VPN => 103,
         _ => 0,
     });
     answer
@@ -407,6 +408,7 @@ pub fn name_of(address: IpAddr) -> String {
     match text.rsplit([':', '.']).next() {
         Some("101") => format!("{A:<8}"),
         Some("102") => format!("{B:<8}"),
+        Some("103") => format!("{VPN:<8}"),
         _ => format!("{DIRECT:<8}"),
     }
 }

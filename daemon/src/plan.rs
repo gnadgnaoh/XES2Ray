@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::network::{Kind, Network};
+use crate::other_vpn::Together;
 
 /// How connections get from the apps to the core.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -68,6 +69,9 @@ pub struct Special {
     pub quic: bool,
     #[serde(default)]
     pub strict: bool,
+    /// Whether not even a VPN of someone else gets past the server.
+    #[serde(default)]
+    pub only: bool,
 }
 
 impl Special {
@@ -109,9 +113,15 @@ pub struct Plan {
     /// Whether to go on after a restart of the phone.
     #[serde(default)]
     pub autostart: bool,
+    /// How it gets along with a VPN of someone else.
+    #[serde(default)]
+    pub together: Together,
     /// What takes the place of the above in some networks.
     #[serde(default)]
     pub specials: Vec<Special>,
+    /// Whether this is one of them where nothing gets past the server.
+    #[serde(skip)]
+    pub only: bool,
 }
 
 impl Plan {
@@ -119,8 +129,8 @@ impl Plan {
     pub fn at(&self, network: &Network) -> Self {
         let mut plan = Self { specials: Vec::new(), ..self.clone() };
         if let Some(special) = self.specials.iter().find(|special| special.is_for(network)) {
-            let Special { name, config, ipv6, quic, strict, .. } = special.clone();
-            plan = Self { name, config, ipv6, quic, strict, ..plan };
+            let Special { name, config, ipv6, quic, strict, only, .. } = special.clone();
+            plan = Self { name, config, ipv6, quic, strict, only, ..plan };
         }
         plan
     }
@@ -151,6 +161,8 @@ impl fmt::Debug for Plan {
             .field("quic", &self.quic)
             .field("strict", &self.strict)
             .field("autostart", &self.autostart)
+            .field("together", &self.together)
+            .field("only", &self.only)
             .field("specials", &self.specials)
             .finish_non_exhaustive()
     }
@@ -166,6 +178,7 @@ impl fmt::Debug for Special {
             .field("ipv6", &self.ipv6)
             .field("quic", &self.quic)
             .field("strict", &self.strict)
+            .field("only", &self.only)
             .finish_non_exhaustive()
     }
 }

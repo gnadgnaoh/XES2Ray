@@ -149,7 +149,8 @@ jobs:
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
         run: |
-          sudo modprobe tcp_bbr
+          sudo modprobe -a tcp_bbr wireguard
+          sudo apt-get install -y --no-install-recommends wireguard-tools
           sudo update-alternatives --set iptables /usr/sbin/iptables-${{ matrix.iptables }}
           sudo update-alternatives --set ip6tables /usr/sbin/ip6tables-${{ matrix.iptables }}
           cargo test --test phone --locked
