@@ -18,12 +18,12 @@ use crate::route::{NET_ID, Rule};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Together {
-    /// Apps use the VPN, and what it sends goes through the proxy.
+    /// Apps use the VPN, and what it sends goes through the proxy. The app does not mention it, as it is the usual way.
+    #[default]
     Through,
     /// Apps use the VPN, and what it sends goes straight out.
     Yield,
     /// Apps use the proxy. Only those that do without it get into the VPN.
-    #[default]
     Before,
 }
 

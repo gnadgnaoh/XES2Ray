@@ -26,8 +26,8 @@ pub const NETWORK: u32 = 110;
 const TABLE: u32 = 1019;
 const PORT: u16 = 51820;
 
-/// The app with the VPN.
-const APP: App = App { mark: PROTECTED, ..App::of(10300) };
+/// The app with the VPN. Its process does not know which ports the others have taken.
+const APP: App = App { mark: PROTECTED, port: 900, ..App::of(10300) };
 
 /// Its process finds the name of its device here.
 pub const DEVICE: &str = "PHONE_DEVICE";

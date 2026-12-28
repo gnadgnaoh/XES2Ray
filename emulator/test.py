@@ -37,7 +37,7 @@ KNOWN = "example.org"
 GREETING = "you came through the proxy"
 
 # This machine also has WireGuard. Whoever uses it finds another web server there.
-TUNNEL, INSIDE, IN_VPN = 51820, "10.77.0.1", "you came through the VPN"
+TUNNEL, INSIDE, IN_TUNNEL, IN_VPN = 51820, "10.77.0.1", "10.77.0.2", "you came through the VPN"
 
 OTHERS = ("REDIRECT + TPROXY", "TUN")
 
@@ -425,11 +425,14 @@ class Packets(socketserver.BaseRequestHandler):
 
 
 class WebInVpn(Web):
-    greeting = IN_VPN
+    """The proxy server gets here, too, but not with the address of the phone."""
+    @property
+    def greeting(self):
+        return IN_VPN if self.client_address[0] == IN_TUNNEL else GREETING
 
 
 class PacketsInVpn(Packets):
-    greeting = IN_VPN
+    greeting = WebInVpn.greeting
 
 
 def new_certificate():
@@ -1040,7 +1043,7 @@ def other_vpn(link):
     allow(True)
     open_link(link)
     step("the link becomes a server", find("Test server", 60) is not None)
-    if "wg9" not in root("ip link add wg9 type wireguard; ip link show wg9"):
+    if "mtu" not in root("ip link add wg9 type wireguard; ip link show wg9"):
         print("this kernel has no WireGuard")
         return
     tap("Settings")
@@ -1061,7 +1064,7 @@ def start_wireguard():
         file.flush()
         for command in (
             "ip link add wg9 type wireguard",
-            f"wg set wg9 listen-port {TUNNEL} private-key {file.name} peer {key(near)} allowed-ips 10.77.0.2/32",
+            f"wg set wg9 listen-port {TUNNEL} private-key {file.name} peer {key(near)} allowed-ips {IN_TUNNEL}/32",
             f"ip address add {INSIDE}/24 dev wg9", "ip link set wg9 up",
         ):
             subprocess.run(["sudo", *command.split()], check=True)
@@ -1077,7 +1080,7 @@ def start_wireguard():
         f"./ld-linux-x86-64.so.2 --library-path . ./wg set wg9 fwmark 0x20000 private-key wg.key "
         f"peer {key(far)} endpoint {SERVER_ADDRESS}:{TUNNEL} allowed-ips 0.0.0.0/0; rm wg.key; "
         "iptables -I OUTPUT 1 -m mark --mark 0x20000 -j ACCEPT; "
-        "ip address add 10.77.0.2/32 dev wg9; ip link set mtu 1280 up dev wg9 2>&1"
+        f"ip address add {IN_TUNNEL}/32 dev wg9; ip link set mtu 1280 up dev wg9 2>&1"
     ).strip())
 
 

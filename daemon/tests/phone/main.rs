@@ -1126,7 +1126,11 @@ fn server_for_sim_card(daemon: &mut Daemon) -> Vec<Check> {
 /// Someone else has a VPN for all apps.
 fn other_vpn(daemon: &mut Daemon, kind: other::Kind) -> Vec<Check> {
     daemon.wait_for(|daemon| daemon.status()["interface"] == "rmnet0");
-    let together = |name, way: &str| with(plan(name), json!({ "together": way }));
+    // The app only mentions what is not the usual way.
+    let together = |name, way: &str| match way {
+        "through" => plan(name),
+        way => with(plan(name), json!({ "together": way })),
+    };
     let result = daemon.start(together(A, "through"));
     let other = other::Vpn::open(kind);
     let status = daemon.wait_for(|daemon| daemon.status()["otherVpn"] == other::NAME);
