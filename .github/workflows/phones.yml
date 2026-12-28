@@ -12,7 +12,7 @@ on:
         default: '["26", "30", "34", "37.2"]'
       parts:
         description: What to test on each of them
-        default: '["modes", "other-modes", "hotspot", "private-dns", "other-private-dns"]'
+        default: '["modes", "other-modes", "hotspot", "private-dns", "other-private-dns", "other-vpn"]'
       options:
         description: More options for the emulator
 
@@ -35,6 +35,9 @@ jobs:
             part: private-dns
           - api: "26"
             part: other-private-dns
+          # Its kernel has no WireGuard.
+          - api: "26"
+            part: other-vpn
     steps:
       - uses: actions/checkout@v7
       - uses: actions/cache/restore@v6
@@ -57,6 +60,10 @@ jobs:
       - run: emulator/start.sh ${{ matrix.api }} default $OPTIONS
         env:
           OPTIONS: ${{ inputs.options }}
+      - if: matrix.part == 'other-vpn'
+        run: |
+          sudo modprobe wireguard
+          sudo apt-get install -y --no-install-recommends wireguard-tools
       - run: emulator/test.py app/build/outputs/apk/release/app-x86_64-release.apk xray/out/host/xray results ${{ matrix.part }}
       - if: always()
         continue-on-error: true
