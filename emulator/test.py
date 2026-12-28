@@ -915,6 +915,9 @@ def with_sim_card(mode, link):
     tap("Servers")
     tap("Test server")
     tap("Home")
+    # Otherwise the app goes on with it as soon as it is open again.
+    tap("Proxy")
+    step("it is off again", until(lambda: not programs()), programs)
 
 
 def private_dns(link):
