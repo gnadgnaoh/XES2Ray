@@ -30,17 +30,20 @@ impl Sims {
     /// The code of the country and of the carrier who has sold the SIM card for `network`. None if it is not a mobile
     /// one, or if nobody can tell.
     pub fn carrier(&mut self, network: &Network) -> Option<String> {
-        if network.kind != Some(Kind::Mobile) {
-            return None;
-        }
+        // Some modems look just like a cable.
+        let is_sure = match network.kind {
+            Some(Kind::Mobile) => true,
+            Some(Kind::Wired) => false,
+            _ => return None,
+        };
         if let Some((_, carrier)) = self.last.as_ref().filter(|last| Some(last.0) == network.id) {
             return Some(carrier.clone());
         }
-        match self.find(network.id) {
+        match self.find(network.id, is_sure) {
             Ok(carrier) => {
-                info!("the mobile network {:?} belongs to {carrier}", network.id);
-                self.last = network.id.map(|id| (id, carrier.clone()));
-                Some(carrier)
+                info!("the network {:?} belongs to the carrier {carrier:?}", network.id);
+                self.last = network.id.zip(carrier.clone());
+                carrier
             }
             Err(e) => {
                 warn!("nobody can tell whose mobile network this is: {e:#}");
@@ -49,17 +52,23 @@ impl Sims {
         }
     }
 
-    fn find(&mut self, network: Option<u32>) -> Result<String> {
+    /// None if this is no mobile network after all, which only happens if nobody `is_sure`.
+    fn find(&mut self, network: Option<u32>, is_sure: bool) -> Result<Option<String>> {
         let slots = property(CARRIERS)?;
         // Without its SIM card there would be no network.
-        if let Some(carrier) = only(&slots) {
-            return Ok(carrier.to_owned());
+        if let Some(carrier) = only(&slots).filter(|_| is_sure) {
+            return Ok(Some(carrier.to_owned()));
         }
-        let card = network.and_then(|id| card_of(&agents(id)?)).map_or_else(usual_card, Ok)?;
+        let card = match network.and_then(|id| card_of(&agents(id)?)) {
+            Some(card) => card,
+            None if is_sure => usual_card()?,
+            None => return Ok(None),
+        };
         if !self.known.contains_key(&card) {
             self.known.extend(cards(&rows()?, &slots));
         }
-        self.known.get(&card).cloned().with_context(|| format!("SIM card {card} is not in {slots:?}"))
+        let carrier = self.known.get(&card).with_context(|| format!("SIM card {card} is not in {slots:?}"))?;
+        Ok(Some(carrier.clone()))
     }
 }
 

@@ -739,9 +739,9 @@ def other_modes(link):
     for mode in OTHERS:
         attempt(with_other, mode)
     attempt(without_screens)
-    attempt(with_direct_wifi)
     for mode in ("TPROXY", "VPN"):
         attempt(with_sim_card, mode, link)
+    attempt(with_direct_wifi)
 
 
 def with_other(mode):
@@ -851,6 +851,7 @@ def with_server_nearby(link):
 
 def with_direct_wifi():
     open_app()
+    choose("Mode", "TPROXY")
     tap("Proxy")
     step("the proxy is on", until(is_proxied), situation)
     tap_again("Settings")
@@ -908,7 +909,11 @@ def with_sim_card(mode, link):
     tap("For each network")
     tap("Server")
     tap("The chosen one")
+    # The dialog takes a moment to go.
+    time.sleep(2)
     back()
+    tap("Servers")
+    tap("Test server")
     tap("Home")
 
 
