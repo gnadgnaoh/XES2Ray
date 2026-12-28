@@ -43,6 +43,7 @@ Trong app không có Xray. Dự án chỉ dùng Xray làm máy chủ cho các b�
 - **Tùy chỉnh mọi trường của server VLESS** mà lõi hiểu, có giải thích và kiểm lỗi. Bộ test đối chiếu từng trường với lõi, và báo khi Xray có thêm trường mới.
 - **Thử máy chủ có lý do rõ ràng:** đo độ trễ từng máy, chọn máy nhanh nhất, và nói bằng tiếng Việt vì sao một máy không dùng được.
 - **Tự chuyển máy chủ** (tùy chọn, mặc định tắt): máy chủ đang dùng không trả lời thì lõi dùng tạm máy kế tiếp còn chạy được, rồi tự quay về khi máy đầu chạy lại. Lõi chỉ hỏi thăm khi có kết nối bị treo, nên không tốn pin và data cho việc thăm dò định kỳ. App nhớ máy nào chạy được ở mạng nào.
+- **Theo từng mạng:** mỗi SIM một máy chủ, đổi SIM là app tự đổi máy chủ. Các chế độ root còn chọn được theo tên Wi-Fi. Mặc định trên mạng đã gán, máy chủ lỗi thì app mất mạng chứ không đi thẳng, để không tốn tiền data.
 - **Sao lưu và khôi phục** máy chủ cùng cài đặt bằng một tệp.
 - Android 8.0 trở lên, đủ 4 kiến trúc: `arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`.
 

@@ -17,7 +17,7 @@ use socket2::{Socket, Type};
 
 use crate::app::{ADDRESS, App, describe_address, question_about};
 use crate::daemon::processes;
-use crate::world::{SERVER_NAME, current_network, find, name_of, run};
+use crate::world::{NETWORKS, SERVER_NAME, current_network, find, name_of, run};
 use crate::{DIRECT, EXPLICIT, HOST, PROTECTED};
 
 /// Programs that only Android has.
@@ -44,7 +44,23 @@ const PM: &str = "#!/bin/sh
 
 /// The last version in which programs compile the package that they are from, if they may.
 const GETPROP: &str = "#!/bin/sh
-[ \"$*\" = ro.build.version.sdk ] && echo 28
+case \"$*\" in
+    ro.build.version.sdk) echo 28 ;;
+    gsm.sim.operator.numeric) echo 45202,45204 ;;
+esac
+";
+
+/// Only one of the two SIM cards is for data, and it is not in the first slot.
+const DUMPSYS: &str = "#!/bin/sh
+echo '  NetworkRequest [ LISTEN id=3, [ Capabilities: INTERNET Specifier: <TelephonyNetworkSpecifier [mSubId = 1]>] ]'
+echo '  NetworkAgentInfo{network{NUMBER}  ni{MOBILE[LTE]}  nc{[ Transports: CELLULAR Specifier: <TelephonyNetworkSpecifier [mSubId = 7]> ]}}'
+";
+
+/// Knows where the SIM cards are.
+const CONTENT: &str = "#!/bin/sh
+echo 'Row: 0 _id=1, sim_id=0'
+echo 'Row: 1 _id=3, sim_id=-1'
+echo 'Row: 2 _id=7, sim_id=1'
 ";
 
 /// The program in our app claims that the network works, and maybe also the opposite. Then it crashes, about
@@ -163,7 +179,9 @@ pub fn serve() {
     for directory in [PROGRAMS, SETTINGS, "/dev/socket"] {
         fs::create_dir_all(directory).unwrap();
     }
-    for (name, script) in [("cmd", CMD), ("pm", PM), ("getprop", GETPROP), ("app_process", APP_PROCESS)] {
+    let dumpsys = DUMPSYS.replace("NUMBER", &NETWORKS[0].1.to_string());
+    let programs = [("cmd", CMD), ("pm", PM), ("getprop", GETPROP), ("app_process", APP_PROCESS)];
+    for (name, script) in programs.into_iter().chain([("dumpsys", &*dumpsys), ("content", CONTENT)]) {
         let program = format!("{PROGRAMS}/{name}");
         fs::write(&program, script).unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();

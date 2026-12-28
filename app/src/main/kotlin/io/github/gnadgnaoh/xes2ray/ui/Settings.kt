@@ -87,6 +87,7 @@ fun SettingsPage(model: Model, library: Library, go: (Place) -> Unit) {
                     val state by model.proxy.state.collectAsStateWithLifecycle()
                     DirectWifi(settings.directWifi, state.status?.wifi) { model.set { copy(directWifi = it) } }
                 }
+                Entry(t("For each network", "Theo từng mạng"), networksText(library), R.drawable.ic_tune) { go(Place.Networks) }
                 Entry(t("Apps", "Ứng dụng"), appsText(settings), R.drawable.ic_apps) { go(Place.Apps) }
                 SwitchEntry(
                     t("Shared connection", "Mạng chia sẻ"),

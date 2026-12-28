@@ -23,6 +23,7 @@ mod report;
 mod root;
 mod route;
 mod server;
+mod sim;
 mod state;
 mod sys;
 mod tether;

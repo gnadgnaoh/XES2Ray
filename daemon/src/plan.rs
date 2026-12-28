@@ -5,7 +5,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::network::Kind;
+use crate::network::{Kind, Network};
 
 /// How connections get from the apps to the core.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -52,6 +52,31 @@ impl Networks {
     }
 }
 
+/// What is different in one network, as the user wants another server there.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Special {
+    /// The mobile network, by the carrier of the SIM card.
+    #[serde(default)]
+    pub carrier: Option<String>,
+    /// Or the name of the Wi-Fi.
+    #[serde(default)]
+    pub wifi: Option<String>,
+    pub name: String,
+    pub config: Value,
+    pub ipv6: bool,
+    pub quic: bool,
+    #[serde(default)]
+    pub strict: bool,
+}
+
+impl Special {
+    fn is_for(&self, network: &Network) -> bool {
+        let fits = |wanted: &Option<String>, found: &Option<String>| wanted.is_some() && wanted == found;
+        fits(&self.wifi, &network.wifi) || fits(&self.carrier, &network.carrier)
+    }
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Plan {
@@ -84,9 +109,27 @@ pub struct Plan {
     /// Whether to go on after a restart of the phone.
     #[serde(default)]
     pub autostart: bool,
+    /// What takes the place of the above in some networks.
+    #[serde(default)]
+    pub specials: Vec<Special>,
 }
 
 impl Plan {
+    /// What it comes down to in `network`.
+    pub fn at(&self, network: &Network) -> Self {
+        let mut plan = Self { specials: Vec::new(), ..self.clone() };
+        if let Some(special) = self.specials.iter().find(|special| special.is_for(network)) {
+            let Special { name, config, ipv6, quic, strict, .. } = special.clone();
+            plan = Self { name, config, ipv6, quic, strict, ..plan };
+        }
+        plan
+    }
+
+    /// Whether it depends on the SIM card in use.
+    pub fn needs_carrier(&self) -> bool {
+        self.specials.iter().any(|special| special.carrier.is_some())
+    }
+
     /// What the log is about, in the words of the config.
     pub fn log_level(&self) -> &str {
         self.config["log"]["loglevel"].as_str().unwrap_or_default()
@@ -108,13 +151,54 @@ impl fmt::Debug for Plan {
             .field("quic", &self.quic)
             .field("strict", &self.strict)
             .field("autostart", &self.autostart)
+            .field("specials", &self.specials)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The same is true here.
+impl fmt::Debug for Special {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("Special")
+            .field("carrier", &self.carrier)
+            .field("wifi", &self.wifi)
+            .field("name", &self.name)
+            .field("ipv6", &self.ipv6)
+            .field("quic", &self.quic)
+            .field("strict", &self.strict)
             .finish_non_exhaustive()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+
+    #[test]
+    fn a_plan_is_another_one_where_the_user_wants_that() {
+        let special = |key: &str, value: &str, name: &str| json!({ key: value, "name": name, "config": { "is": name }, "ipv6": false, "quic": false, "strict": true });
+        let plan: Plan = serde_json::from_value(json!({
+            "id": "1", "name": "usual", "config": { "is": "usual" }, "ipv6": true, "quic": true,
+            "specials": [special("carrier", "45204", "one"), special("wifi", "Home", "two")],
+        }))
+        .unwrap();
+        let name = |carrier: Option<&str>, wifi: Option<&str>| {
+            let network =
+                Network { carrier: carrier.map(Into::into), wifi: wifi.map(Into::into), ..Network::default() };
+            let here = plan.at(&network);
+            assert_eq!((&*here.id, here.config["is"].as_str().unwrap()), ("1", &*here.name));
+            assert_eq!([here.ipv6, here.quic, !here.strict], [here.name == "usual"; 3]);
+            here.name
+        };
+        assert!(plan.needs_carrier());
+        assert_eq!(name(Some("45204"), None), "one");
+        assert_eq!(name(Some("45202"), None), "usual");
+        assert_eq!(name(None, Some("Home")), "two");
+        assert_eq!(name(None, Some("Work")), "usual");
+        assert_eq!(name(None, None), "usual");
+    }
 
     #[test]
     fn network_modes_include_what_their_name_says() {

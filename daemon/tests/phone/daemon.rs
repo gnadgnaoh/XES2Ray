@@ -108,7 +108,9 @@ impl Daemon {
     pub fn hears_from_android(&mut self, name: &str, dns: &[&str], silent: Option<&str>) {
         let (_, id, ..) = NETWORKS.iter().find(|network| network.0 == name).unwrap();
         let kind = if name == "rmnet0" { "mobile" } else { "wifi" };
-        let network = json!({ "interface": name, "kind": kind, "id": id, "dns": dns, "silent": silent });
+        let carrier = (kind == "mobile").then_some("45204");
+        let network =
+            json!({ "interface": name, "kind": kind, "carrier": carrier, "id": id, "dns": dns, "silent": silent });
         self.service.as_mut().unwrap().call("network", network).unwrap();
     }
 

@@ -41,6 +41,7 @@ import io.github.gnadgnaoh.xes2ray.core.model.Route
 import io.github.gnadgnaoh.xes2ray.core.model.Rule
 import io.github.gnadgnaoh.xes2ray.core.model.Server
 import io.github.gnadgnaoh.xes2ray.core.model.Settings
+import io.github.gnadgnaoh.xes2ray.core.model.Special
 import io.github.gnadgnaoh.xes2ray.core.model.Subscription
 import io.github.gnadgnaoh.xes2ray.core.model.toBackup
 import io.github.gnadgnaoh.xes2ray.data.isNewerThan
@@ -346,6 +347,29 @@ class ScreensTest {
         picture("settings-wifi")
         open("Lưu")
         assertEquals(setOf("Quán cà phê", "Nhà"), model.store.library.value!!.settings.directWifi)
+    }
+
+    @Test
+    fun `a SIM card can have a server of its own`() {
+        show { it.withServers().copy(settings = Settings(mode = Mode.Vpn, specials = listOf(Special("45204", name = "Viettel")))) }
+        val (first, second) = model.store.library.value!!.servers.map { it.id }
+        open("Cài đặt", "Theo từng mạng", "Máy chủ")
+        picture("networks-choice")
+        open("Hà Nội")
+        fun special() = model.store.library.value!!.settings.specials.single()
+        until { special() == Special("45204", name = "Viettel", server = second) }
+        open("Chỉ đi qua máy chủ này")
+        until { !special().only }
+        picture("networks")
+
+        daemon.example = Status(Status.State.On, device = "ccmni2", kind = Status.Kind.Mobile, server = second)
+        compose.runOnUiThread { model.proxy.enter(); model.proxy.switch(true) }
+        until { model.proxy.state.value.run { isOn && wanted == null } }
+        compose.onNodeWithContentDescription("Quay lại").performClick()
+        open("Trang chính")
+        until { compose.onAllNodesWithText("Mạng này dùng Hà Nội").fetchSemanticsNodes().isNotEmpty() }
+        picture("home-special")
+        assertEquals(first, model.store.library.value!!.selected)
     }
 
     @Test

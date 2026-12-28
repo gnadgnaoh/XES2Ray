@@ -46,11 +46,20 @@ data class Library(
      * Those that take its place while it does not work, the best one first. The user puts them in order. One
      * that has failed when it was tried may still work in another network.
      */
-    val standIns: List<Server>
+    val standIns: List<Server> get() = standInsFor(selected)
+
+    /** The same for the server with this [id]. */
+    fun standInsFor(id: String?): List<Server> {
+        if (!settings.standIns) return emptyList()
+        val others = servers.filter { it.id != id && it.standsIn }.sortedBy { checks[it.id]?.problem != null }
+        return others.asSequence().filter { problemsOf(it.outbound).all(Problem::isWarning) }.take(MOST_STAND_INS).toList()
+    }
+
+    /** Every server that may be used without anybody asking for it. */
+    val inUse: List<Server>
         get() {
-            if (!settings.standIns) return emptyList()
-            val others = servers.filter { it.id != selected && it.standsIn }.sortedBy { checks[it.id]?.problem != null }
-            return others.asSequence().filter { problemsOf(it.outbound).all(Problem::isWarning) }.take(MOST_STAND_INS).toList()
+            val special = settings.specials.mapNotNull { special -> servers.find { it.id == special.server } }
+            return (listOfNotNull(server) + standIns + special).distinctBy { it.id }
         }
 
     /** Whether the way to [server] begins in the local network, as far as the address that is reached first tells. */

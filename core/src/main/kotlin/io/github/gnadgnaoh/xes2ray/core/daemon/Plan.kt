@@ -38,15 +38,41 @@ data class Plan(
     /** Whether apps have no internet when the proxy fails. */
     val strict: Boolean,
     val autostart: Boolean,
+    /** What takes the place of the above in some networks. */
+    val specials: List<Special> = emptyList(),
 ) {
+    /** A network is known by the [carrier] of the SIM card, or by the name of the [wifi]. */
+    @Serializable
+    data class Special(
+        val carrier: String?,
+        val wifi: String?,
+        val name: String,
+        val config: JsonObject,
+        val ipv6: Boolean,
+        val quic: Boolean,
+        val strict: Boolean,
+    )
+
+    private fun withId() = copy(id = digest(AppJson.encodeToString(copy(id = ""))))
+
     companion object {
         /** What the user has chosen, or null without a server. */
         fun of(library: Library, privateDns: Boolean = false): Plan? {
             val server = library.server ?: return null
-            val standIns = library.standIns
-            // What apps get must not depend on which of them is in use.
-            val reachesIpv6 = (standIns + server).all { library.checks[it.id]?.ipv6 == true }
-            return of(library.settings, server, library.servers, reachesIpv6, privateDns, standIns)
+            fun plan(settings: Settings, server: Server, standIns: List<Server>): Plan {
+                // What apps get must not depend on which of them is in use.
+                val reachesIpv6 = (standIns + server).all { library.checks[it.id]?.ipv6 == true }
+                return of(settings, server, library.servers, reachesIpv6, privateDns, standIns)
+            }
+            val specials = library.settings.specials.mapNotNull { special ->
+                val own = library.servers.find { it.id == special.server } ?: return@mapNotNull null
+                // Whoever pays for everything else does not want it to find another way.
+                val settings = library.settings.run { if (special.only) copy(pushDirect = false, whenDown = WhenDown.Block) else this }
+                plan(settings, own, if (special.only) emptyList() else library.standInsFor(own.id)).run {
+                    Special(special.carrier.ifEmpty { null }, special.wifi.ifEmpty { null }, name, config, ipv6, quic, strict)
+                }
+            }
+            return plan(library.settings, server, library.standIns).copy(specials = specials).withId()
         }
 
         /**
@@ -65,7 +91,7 @@ data class Plan(
             // Not knowing it is no reason to try: apps would wait for each address in vain.
             val ipv6 = settings.ipv6.or(reachesIpv6 == true)
             val config = CoreConfig(settings, servers, ipv6)
-            val plan = Plan(
+            return Plan(
                 name = server.name,
                 config = config.of(server, standIns).let { if (privateDns) withoutNames(it) else it },
                 mode = settings.mode,
@@ -78,8 +104,7 @@ data class Plan(
                 quic = (standIns + server).all(config::allowsQuic),
                 strict = settings.whenDown == WhenDown.Block,
                 autostart = settings.autostart,
-            )
-            return plan.copy(id = digest(AppJson.encodeToString(plan)))
+            ).withId()
         }
 
         /**

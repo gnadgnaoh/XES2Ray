@@ -111,6 +111,22 @@ data class Dns(
     val hosts: Map<String, String> = emptyMap(),
 )
 
+/** What the user wants in one network: a mobile one by the [carrier] of the SIM card, or a [wifi] by its name. */
+@Serializable
+data class Special(
+    /** The codes of the country and the carrier, like 45204. */
+    val carrier: String = "",
+    val wifi: String = "",
+    /** What people call it. */
+    val name: String = "",
+    /** Id of the server that is used there. */
+    val server: String = "",
+    /** Whether nothing may get past this server, even if it does not work. */
+    val only: Boolean = true,
+) {
+    fun isFor(other: Special) = carrier == other.carrier && wifi == other.wifi
+}
+
 @Serializable
 data class Settings(
     val mode: Mode = Mode.Tproxy,
@@ -119,6 +135,8 @@ data class Settings(
     val networks: Networks = Networks.All,
     /** Names of Wi-Fi networks that do without the proxy. */
     val directWifi: Set<String> = emptySet(),
+    /** Networks with a server of their own. */
+    val specials: List<Special> = emptyList(),
     val appFilter: AppFilter = AppFilter.Exclude,
     val apps: Set<String> = emptySet(),
     val hotspot: Boolean = false,

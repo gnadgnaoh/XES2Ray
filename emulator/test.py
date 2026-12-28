@@ -740,6 +740,8 @@ def other_modes(link):
         attempt(with_other, mode)
     attempt(without_screens)
     attempt(with_direct_wifi)
+    for mode in ("TPROXY", "VPN"):
+        attempt(with_sim_card, mode, link)
 
 
 def with_other(mode):
@@ -866,6 +868,48 @@ def with_direct_wifi():
     step("it goes on with mobile data", until(is_proxied), situation)
     wifi("enable")
     step("it pauses again", until(lambda: not is_proxied()), situation)
+
+
+def with_sim_card(mode, link):
+    """The chosen server is dead, and the SIM card has one that works. With root the app has to find out which of
+    two cards it is, so there seems to be another one."""
+    open_app()
+    open_link(link.replace(f":{PORT}", ":18444").replace("Test%20server", "Dead%20one"))
+    # A message has the same words for a moment.
+    time.sleep(10)
+    open_app()
+    tap("Servers")
+    tap("Dead one")
+    choose("Mode", mode)
+    turn_to("Settings", "Mode", "QUIC in apps", "About")
+    tap("For each network")
+    picture("networks")
+    tap("Server")
+    tap("Test server")
+    picture("networks-chosen")
+    back()
+    tap("Home")
+    carrier = shell("getprop gsm.sim.operator.numeric").strip(" ,\n")
+    root(f"setprop gsm.sim.operator.numeric {carrier},45204")
+    print(shell("getprop gsm.sim.operator.numeric").strip(), root("content query --uri content://telephony/siminfo --projection _id:sim_id").strip())
+    tap("Proxy")
+    if mode == "VPN":
+        agree()
+    step("the chosen server does not work on Wi-Fi", until(cores) and not is_proxied(), situation)
+    for _ in range(2):
+        wifi("disable")
+        step(f"{mode} uses the server of the SIM card", until(is_proxied), situation)
+        wifi("enable")
+        step("and not on Wi-Fi", until(is_on_wifi) and until(lambda: not is_proxied()), situation)
+    picture("sim-card")
+    root(f"setprop gsm.sim.operator.numeric {carrier}")
+    # The next one starts like this one.
+    turn_to("Settings", "Mode", "QUIC in apps", "About")
+    tap("For each network")
+    tap("Server")
+    tap("The chosen one")
+    back()
+    tap("Home")
 
 
 def private_dns(link):

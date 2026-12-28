@@ -58,6 +58,9 @@ sealed interface Place : NavKey {
     data object Apps : Place
 
     @Serializable
+    data object Networks : Place
+
+    @Serializable
     data object Rules : Place
 
     /** For the rule at this place in the list, or for a new one. */
@@ -97,6 +100,7 @@ fun Screens(model: Model) {
                 entry<Place.Main> { Tabs(model, library, ::go) }
                 entry<Place.Editor> { Editor(model, library, it.server, ::back) }
                 entry<Place.Apps> { Apps(model, library, ::back) }
+                entry<Place.Networks> { NetworksPage(model, library, ::back) }
                 entry<Place.Rules> { Rules(model, library, ::go, ::back) }
                 entry<Place.EditRule> { EditRule(model, library, it.index, ::back) }
                 entry<Place.Dns> { EditDns(model, library, ::back) }

@@ -17,6 +17,7 @@ use crate::network::{Kind, Network, Place};
 use crate::plan::{Mode, Plan};
 use crate::process::{Program, hear};
 use crate::root::{Root, Situation};
+use crate::sim::Sims;
 use crate::state::{self, State};
 use crate::sys::Poll;
 use crate::vpn::Vpn;
@@ -55,6 +56,8 @@ pub struct Status<'a> {
     /// The plan that is followed.
     plan: Option<&'a str>,
     name: Option<&'a str>,
+    /// What the app calls it. In some networks there is another one than usual.
+    server: Option<&'a str>,
     /// When the proxy was switched on, on the clock that counts from the start of the phone.
     since: Option<u64>,
     interface: Option<&'a str>,
@@ -112,8 +115,11 @@ pub struct Engine {
     program: Rc<Program>,
     way: Way,
     state: State,
+    /// What the plan comes down to in this network.
+    here: Option<Plan>,
     since: Option<u64>,
     network: Network,
+    sims: Sims,
     core: Option<Core>,
     /// What was there before, and until when it may finish what it has begun.
     old: Option<(Old, Instant)>,
@@ -129,7 +135,14 @@ pub struct Engine {
     /// What went through processes that have ended.
     traffic: Traffic,
     /// Which of several servers was in use at each place. They need not all work everywhere.
-    habits: Vec<(Place, String)>,
+    habits: Vec<Habit>,
+}
+
+struct Habit {
+    place: Place,
+    /// The server that the user wants there, for which others may stand in.
+    best: Option<String>,
+    used: String,
 }
 
 /// What went through the proxy and past it, and the server in use if there are several.
@@ -152,8 +165,10 @@ impl Engine {
             program: core::open(programs)?,
             way,
             state,
+            here: None,
             since: None,
             network: Network::default(),
+            sims: Sims::default(),
             core: None,
             old: None,
             turn: false,
@@ -207,14 +222,16 @@ impl Engine {
             // The user wants another server.
             self.habits.clear();
         }
-        if let Way::Root(root) = &mut self.way
-            && self.core.is_none()
-        {
-            self.network = root.network()?;
+        if let Way::Root(root) = &mut self.way {
+            if self.core.is_none() {
+                self.network = root.network()?;
+            }
+            self.network.carrier = if plan.needs_carrier() { self.sims.carrier(&self.network) } else { None };
         }
-        if self.needs_core(&plan) {
-            self.open_way(&plan)?;
-            self.use_config(&plan)?;
+        let here = plan.at(&self.network);
+        if self.needs_core(&here) {
+            self.open_way(&here)?;
+            self.use_config(&here)?;
         }
         self.failures = 0;
         self.retry = None;
@@ -224,6 +241,7 @@ impl Engine {
             root.prepare(&plan, &mut self.state);
         }
         self.state.plan = Some(plan);
+        self.here = Some(here);
         self.state.on = true;
         self.save();
 
@@ -245,7 +263,7 @@ impl Engine {
 
     /// Makes room for another daemon, or for the phone to switch off.
     pub fn leave(&mut self) {
-        let strict = self.state.on && self.state.plan.as_ref().is_some_and(|plan| plan.strict);
+        let strict = self.state.on && self.here.as_ref().is_some_and(|plan| plan.strict);
         if strict && matches!(self.way, Way::Root(_)) {
             info!("the rules stay, so apps have no network without the proxy");
             self.end_core();
@@ -339,7 +357,7 @@ impl Engine {
             Way::Vpn(vpn) => (self.network.dns.clone(), vpn.inlet()?),
         };
         let directory = PathBuf::from(if self.turn { "run-1" } else { "run-0" });
-        let used = habit(&self.habits, &self.network.place());
+        let used = habit(&self.habits, &self.network.place(), core::best(&plan.config));
         let core = Core::start(self.program.clone(), &plan.config, directory, inlet, resolvers, used)?;
         self.poll.add(&core.process, CORE)?;
         self.turn = !self.turn;
@@ -445,7 +463,11 @@ impl Engine {
 
     /// Starts what is missing.
     fn restart(&mut self) -> Result<()> {
-        let Some(plan) = self.state.plan.clone() else { return Ok(()) };
+        let Some(plan) = self.here.clone() else { return Ok(()) };
+        if self.core.as_ref().is_some_and(|core| !core.is(&plan.config)) {
+            // It leads to the server of another network. Until the next one is there nothing goes anywhere.
+            self.end_core();
+        }
         if self.core.is_none() && self.needs_core(&plan) {
             self.open_way(&plan)?;
             core::check(&self.program, &plan)?;
@@ -456,7 +478,7 @@ impl Engine {
 
     /// Leads connections to the core, and makes sure that they arrive.
     fn lead(&mut self) -> Result<()> {
-        let now = situation(&self.way, &self.state, &self.network, &self.core, self.retry);
+        let now = situation(&self.way, wanted(&self.state, &self.here), &self.network, &self.core, self.retry);
         match &mut self.way {
             Way::Root(root) => root.lead(&now),
             Way::Vpn(_) => self.follow(),
@@ -465,7 +487,7 @@ impl Engine {
 
     /// Makes the way fit the situation.
     fn follow(&mut self) -> Result<()> {
-        let now = situation(&self.way, &self.state, &self.network, &self.core, self.retry);
+        let now = situation(&self.way, wanted(&self.state, &self.here), &self.network, &self.core, self.retry);
         let wanted = now.plan.is_some_and(|plan| now.core.is_some() || plan.strict);
         match &mut self.way {
             Way::Root(root) => root.follow(&now)?,
@@ -493,10 +515,19 @@ impl Engine {
         if !self.state.on {
             return Ok(());
         }
-        let network = root.network()?;
+        let mut network = root.network()?;
+        if self.state.plan.as_ref().is_some_and(Plan::needs_carrier) {
+            network.carrier = self.sims.carrier(&network);
+        }
+        let before = self.here.clone();
         let Some(old) = self.move_to(network) else { return Ok(()) };
+        if self.here != before {
+            info!("the user wants something else in this network: {:?}", self.here);
+            return self.restart();
+        }
+        let best = self.here.as_ref().and_then(|plan| core::best(&plan.config));
         if old.place() != self.network.place()
-            && let (Some(core), Some(name)) = (&self.core, habit(&self.habits, &self.network.place()))
+            && let (Some(core), Some(name)) = (&self.core, habit(&self.habits, &self.network.place(), best))
             && let Err(e) = core.go_on_with(name)
         {
             warn!("the core stays with its server: {e:#}");
@@ -551,6 +582,7 @@ impl Engine {
             self.remember();
         }
         let old = std::mem::replace(&mut self.network, network);
+        self.here = self.state.plan.as_ref().map(|plan| plan.at(&self.network));
         if old != self.network {
             info!("{:?}", self.network);
         }
@@ -561,9 +593,10 @@ impl Engine {
     fn remember(&mut self) {
         if let Some(name) = self.core.as_ref().and_then(Core::used) {
             let place = self.network.place();
-            self.habits.retain(|habit| habit.0 != place);
+            let best = self.here.as_ref().and_then(|plan| core::best(&plan.config)).map(str::to_owned);
+            self.habits.retain(|habit| habit.place != place);
             self.habits.truncate(PLACES - 1);
-            self.habits.insert(0, (place, name));
+            self.habits.insert(0, Habit { place, best, used: name });
         }
     }
 
@@ -604,7 +637,7 @@ impl Engine {
     }
 
     pub fn status(&self) -> Status<'_> {
-        let plan = self.state.plan.as_ref().filter(|_| self.state.on);
+        let plan = wanted(&self.state, &self.here);
         Status {
             state: match plan {
                 None => "off",
@@ -614,6 +647,7 @@ impl Engine {
             },
             plan: plan.map(|plan| plan.id.as_str()),
             name: plan.map(|plan| plan.name.as_str()),
+            server: plan.and_then(|plan| core::best(&plan.config)).map(core::id),
             since: self.since,
             interface: self.network.interface.as_deref(),
             kind: self.network.kind,
@@ -648,21 +682,28 @@ impl Engine {
     }
 }
 
-/// The server that was in use at `place`, or else the last one that was in use anywhere.
-fn habit<'a>(habits: &'a [(Place, String)], place: &Place) -> Option<&'a str> {
-    habits.iter().find(|habit| habit.0 == *place).or(habits.first()).map(|habit| &*habit.1)
+/// The server that was in use for the `best` one at `place`, or else the last one that was so anywhere.
+fn habit<'a>(habits: &'a [Habit], place: &Place, best: Option<&str>) -> Option<&'a str> {
+    let mut habits = habits.iter().filter(|habit| habit.best.as_deref() == best).peekable();
+    let last = habits.peek().copied();
+    habits.find(|habit| habit.place == *place).or(last).map(|habit| &*habit.used)
+}
+
+/// What the user wants here while the proxy is on.
+fn wanted<'a>(state: &State, here: &'a Option<Plan>) -> Option<&'a Plan> {
+    here.as_ref().filter(|_| state.on)
 }
 
 /// After too many failures it takes a break. Until then nothing goes to the core, whether it runs or not.
 fn situation<'a>(
     way: &Way,
-    state: &'a State,
+    plan: Option<&'a Plan>,
     network: &'a Network,
     core: &'a Option<Core>,
     retry: Option<Instant>,
 ) -> Situation<'a> {
     Situation {
-        plan: state.plan.as_ref().filter(|plan| state.on && way.is_for(network, plan)),
+        plan: plan.filter(|plan| way.is_for(network, plan)),
         core: core.as_ref().filter(|_| retry.is_none()),
         network,
     }

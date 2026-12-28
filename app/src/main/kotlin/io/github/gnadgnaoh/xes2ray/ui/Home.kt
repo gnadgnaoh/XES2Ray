@@ -88,7 +88,7 @@ fun Home(model: Model, library: Library, go: (Place) -> Unit, showServers: () ->
             if (server.id !in library.checks) model.checks.start(listOf(server.id))
             if (Build.VERSION.SDK_INT >= 33) notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
-        withNearby(library.standIns + server) { if (library.settings.mode.needsRoot) start() else withVpn(start) }
+        withNearby(library.inUse) { if (library.settings.mode.needsRoot) start() else withVpn(start) }
     }
     Scaffold(
         topBar = {
@@ -109,7 +109,7 @@ fun Home(model: Model, library: Library, go: (Place) -> Unit, showServers: () ->
             Problems(model, library, state, go) { withVpn { model.proxy.use(Mode.Vpn, on = true) } }
             val rates = remember(state.isOn) { if (state.isOn) rates(model.proxy.traffic) else flowOf(null) }.collectAsStateWithLifecycle(null)
             val used by remember(rates) { derivedStateOf { rates.value?.total?.server } }
-            ServerCard(model, library, used, withNearby, showServers)
+            ServerCard(model, library, state.status?.server, used, withNearby, { go(Place.Networks) }, showServers)
             TrafficCard(rates)
         }
     }
@@ -349,9 +349,9 @@ fun ProblemCard(
     }
 }
 
-/** [used] is the id of the server that does the work, if that is known. */
+/** [wanted] is the id of the server that the user wants in this network, and [used] that of the one that does the work, if that is known. */
 @Composable
-private fun ServerCard(model: Model, library: Library, used: String?, withNearby: WithNearby, showServers: () -> Unit) {
+private fun ServerCard(model: Model, library: Library, wanted: String?, used: String?, withNearby: WithNearby, showNetworks: () -> Unit, showServers: () -> Unit) {
     val server = library.server
     val running by model.checks.running.collectAsStateWithLifecycle()
     if (server == null) {
@@ -384,7 +384,15 @@ private fun ServerCard(model: Model, library: Library, used: String?, withNearby
             ) { Text(check.problem!!.here) }
             if (library.servers.size > 1) Entry(t("Use the fastest server", "Dùng máy chủ nhanh nhất"), t("Tests all of them first", "Thử tất cả rồi chọn"), R.drawable.ic_bolt) { withNearby(library.servers, model::useFastest) }
         }
-        library.standIns.find { it.id == used }?.let { other ->
+        val special = library.servers.find { it.id == wanted && it.id != server.id }
+        if (special != null) {
+            val other = library.servers.find { it.id == used && it.id != wanted }
+            Entry(
+                t("${special.name} is for this network", "Mạng này dùng ${special.name}"),
+                if (other == null) t("As you have set it up", "Theo cài đặt Theo từng mạng của bạn") else t("It does not answer, so ${other.name} stands in", "Máy này không trả lời, đang dùng tạm ${other.name}"),
+                R.drawable.ic_tune, onClick = showNetworks,
+            )
+        } else library.standIns.find { it.id == used }?.let { other ->
             Entry(
                 t("${other.name} stands in", "Đang dùng tạm ${other.name}"),
                 t(

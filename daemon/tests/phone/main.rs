@@ -219,6 +219,7 @@ fn everything(test: &mut Test) {
         test.section("another network with the same address", same_address);
     }
     test.section("only on Wi-Fi", only_on_wifi);
+    test.section("another server for a SIM card", server_for_sim_card);
     test.section("the core crashes", core_crashes);
     if bridge() {
         test.section(&format!("{HELPER} crashes"), helper_crashes);
@@ -1083,6 +1084,31 @@ fn android_test(way: &str) -> Check {
         _ => &[A, ENDED],
     };
     (format!("Android's test of the network: {way}, should be one of {ways:?}"), ways.contains(&way))
+}
+
+/// Server b is for the SIM card, and a for all other networks.
+fn server_for_sim_card(daemon: &mut Daemon) -> Vec<Check> {
+    // The last test has only just come back to this network.
+    daemon.wait_for(|daemon| daemon.status()["interface"] == "rmnet0");
+    let special = plan("special");
+    let result = daemon.start(special.clone());
+    let status = daemon.status();
+    let mut checks = vec![
+        expect(format!("it changes: {result:?}"), result.is_ok()),
+        expect(format!("the app hears about it: {}", status["server"]), status["server"] == "b"),
+        expect("it is the plan of the app", status["plan"] == special["id"]),
+        all_go(BROWSER, B),
+    ];
+    for (network, server, way) in [("wlan0", "a", A), ("rmnet0", "b", B), ("wlan0", "a", A), ("rmnet0", "b", B)] {
+        move_to(daemon, network);
+        let began = Instant::now();
+        let status = daemon.wait_for(|daemon| daemon.status()["server"] == server);
+        checks.push(expect(format!("{server} on {network} after {:?}", began.elapsed()), status["state"] == "on"));
+        checks.push(all_go(BROWSER, way));
+        checks.push(expect("one core", eventually(|| processes(CORE).len() == 1)));
+    }
+    checks.extend([expect("back again", daemon.start(plan(A)).is_ok()), all_go(BROWSER, A)]);
+    checks
 }
 
 fn only_on_wifi(daemon: &mut Daemon) -> Vec<Check> {

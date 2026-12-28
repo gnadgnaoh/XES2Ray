@@ -42,6 +42,8 @@ data class Status(
     val silentProvider: String? = null,
     /** A mistake that the core has made. It goes on after that. */
     val mistake: String? = null,
+    /** Id of the server. In some networks it is another one than the user has chosen for the rest. */
+    val server: String? = null,
 ) {
     @Serializable
     enum class State {

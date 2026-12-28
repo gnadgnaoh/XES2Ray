@@ -83,6 +83,8 @@ pub struct Network {
     /// What the Wi-Fi is called, if it is one. Without root only apps that may know where the phone is get
     /// to know that.
     pub wifi: Option<String>,
+    /// Who has sold the SIM card, by the codes of the country and the carrier, if somebody wants to know that.
+    pub carrier: Option<String>,
     /// Android's number for this network.
     pub id: Option<u32>,
     /// Interfaces whose clients share the connection: hotspot, USB, Bluetooth.
@@ -109,7 +111,7 @@ pub type Place = (Option<Kind>, Option<String>);
 impl Network {
     /// Where the phone is. SIM cards mostly get interfaces of their own.
     pub fn place(&self) -> Place {
-        (self.kind, self.wifi.as_ref().or(self.interface.as_ref()).cloned())
+        (self.kind, self.wifi.as_ref().or(self.carrier.as_ref()).or(self.interface.as_ref()).cloned())
     }
 
     /// The network that user `uid` has. `rules` are the ones the kernel routes by.

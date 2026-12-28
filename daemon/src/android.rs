@@ -195,9 +195,14 @@ pub fn has_private_dns() -> bool {
     const PIE: u32 = 28;
     static KNOWN: OnceLock<bool> = OnceLock::new();
     *KNOWN.get_or_init(|| {
-        let version = sys::run(Command::new("getprop").arg("ro.build.version.sdk"), &[], Duration::from_secs(2));
-        version.map_or(true, |output| text(&output.stdout).parse().is_ok_and(|version: u32| version >= PIE))
+        property("ro.build.version.sdk").map_or(true, |text| text.parse().is_ok_and(|version: u32| version >= PIE))
     })
+}
+
+/// What everyone on the phone can read under this `name`. That is empty if there is nothing.
+pub fn property(name: &str) -> Result<String> {
+    let output = sys::run(Command::new("getprop").arg(name), &[], Duration::from_secs(2))?;
+    Ok(text(&output.stdout))
 }
 
 /// What Android has as `name` in its settings for the whole phone. That is "null" if there is nothing.
