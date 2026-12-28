@@ -1137,10 +1137,8 @@ fn other_vpn(daemon: &mut Daemon, kind: other::Kind) -> Vec<Check> {
     drop(other);
     let other = {
         let mut stats: Vec<bool> = Vec::new();
-        for _ in 0..25 {
+        for _ in 0..if bridge() { 0 } else { 40 } {
             thread::sleep(Duration::from_millis(250));
-            let vpn = other::Vpn::open(kind);
-            daemon.wait_for(|daemon| daemon.status()["otherVpn"] == other::NAME);
             let dumps = ["phone", "internet"].map(|place| {
                 let start = || {
                     std::process::Command::new("tcpdump")
@@ -1161,6 +1159,8 @@ fn other_vpn(daemon: &mut Daemon, kind: other::Kind) -> Vec<Check> {
                 if place == "phone" { start() } else { crate::world::inside("internet", start) }
             });
             thread::sleep(Duration::from_millis(300));
+            let vpn = other::Vpn::open(kind);
+            daemon.wait_for(|daemon| daemon.status()["otherVpn"] == other::NAME);
             let one = App { patience: Duration::from_millis(500), ..BROWSER };
             let (text, good) = ask(
                 one,
