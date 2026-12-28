@@ -103,7 +103,7 @@ impl Vpn {
                 let mut packet = [0; 2000];
                 while let Ok(count) = packets.read(&mut packet) {
                     if let Some(to) = *to.lock().unwrap() {
-                        let _ = back.send_to(&packet[..count], to);
+                        tell("the server does not get to the app", back.send_to(&packet[..count], to));
                     }
                 }
             });
@@ -113,7 +113,7 @@ impl Vpn {
                 while !ends.load(Ordering::Relaxed) {
                     if let Ok((count, client)) = socket.recv_from(&mut packet) {
                         *from.lock().unwrap() = Some(client);
-                        let _ = device.write_all(&packet[..count]);
+                        tell("the server does not get out", device.write(&packet[..count]));
                     }
                 }
             });
@@ -186,15 +186,22 @@ pub fn carry(name: &str) -> ! {
         loop {
             // The kernel tells here if a packet was refused.
             if let Ok(count) = packets.read(&mut packet) {
-                let _ = server.write(&packet[..count]);
+                tell("it does not get to its server", server.write(&packet[..count]));
             }
         }
     });
     let mut packet = [0; 2000];
     loop {
         if let Ok(count) = socket.read(&mut packet) {
-            let _ = device.write(&packet[..count]);
+            tell("it does not get to the apps", device.write(&packet[..count]));
         }
+    }
+}
+
+/// Says why a packet gets lost.
+fn tell(what: &str, result: io::Result<usize>) {
+    if let Err(why) = result {
+        println!("  a packet of the VPN gets lost, as {what}: {why}");
     }
 }
 
