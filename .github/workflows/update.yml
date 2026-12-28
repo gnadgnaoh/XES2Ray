@@ -104,6 +104,10 @@ jobs:
         and this went wrong: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - run: |
+          echo "::error title=$TITLE::$TEXT"
+          if [ "$(gh api "repos/$GH_REPO" --jq .has_issues)" = false ]; then
+              exit
+          fi
           if ! gh issue list --state open --limit 100 --json title --jq '.[].title' | grep -Fxq "$TITLE"; then
               gh issue create --title "$TITLE" --body "$TEXT"
           fi
