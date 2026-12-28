@@ -1159,6 +1159,14 @@ fn other_vpn(daemon: &mut Daemon, kind: other::Kind) -> Vec<Check> {
                 if place == "phone" { start() } else { crate::world::inside("internet", start) }
             });
             thread::sleep(Duration::from_millis(300));
+            let trace = |text: &str, file: &str| drop(std::fs::write(format!("/run/trace/{file}"), text));
+            let _ = std::fs::create_dir("/run/trace");
+            if !std::path::Path::new("/run/trace/trace").exists() {
+                let _ = std::process::Command::new("mount").args(["-t", "tracefs", "tracefs", "/run/trace"]).status();
+            }
+            trace("", "trace");
+            trace("mono", "trace_clock");
+            trace("1", "events/skb/kfree_skb/enable");
             let vpn = other::Vpn::open(kind);
             daemon.wait_for(|daemon| daemon.status()["otherVpn"] == other::NAME);
             let one = App { patience: Duration::from_millis(500), ..BROWSER };
@@ -1168,6 +1176,7 @@ fn other_vpn(daemon: &mut Daemon, kind: other::Kind) -> Vec<Check> {
                     [..2 * families().len()],
                 VPN,
             );
+            trace("0", "events/skb/kfree_skb/enable");
             thread::sleep(Duration::from_millis(100));
             for mut dump in dumps {
                 let _ = dump.kill();
@@ -1175,6 +1184,25 @@ fn other_vpn(daemon: &mut Daemon, kind: other::Kind) -> Vec<Check> {
             }
             if !good && stats.iter().filter(|good| !**good).count() < 2 {
                 println!("BAD {text}");
+                let lines = std::fs::read_to_string("/run/trace/trace").unwrap_or_default();
+                for line in lines.lines().filter(|line| line.contains("protocol=2048")).take(250) {
+                    println!("KFREE {line}");
+                }
+                println!("RULES {}", output("iptables-save -c -t mangle"));
+                println!(
+                    "LOG {}",
+                    daemon
+                        .call("log", Value::Null)
+                        .unwrap_or_default()
+                        .as_str()
+                        .unwrap_or_default()
+                        .lines()
+                        .filter(|line| line.starts_with("2026"))
+                        .rev()
+                        .take(40)
+                        .collect::<Vec<_>>()
+                        .join("\nLOG ")
+                );
                 for place in ["phone", "internet"] {
                     println!(
                         "DUMP {place}
