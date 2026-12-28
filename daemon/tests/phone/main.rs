@@ -1134,6 +1134,64 @@ fn other_vpn(daemon: &mut Daemon, kind: other::Kind) -> Vec<Check> {
     let result = daemon.start(together(A, "through"));
     let other = other::Vpn::open(kind);
     let status = daemon.wait_for(|daemon| daemon.status()["otherVpn"] == other::NAME);
+    drop(other);
+    let other = {
+        let mut stats: Vec<bool> = Vec::new();
+        for _ in 0..25 {
+            thread::sleep(Duration::from_millis(250));
+            let vpn = other::Vpn::open(kind);
+            daemon.wait_for(|daemon| daemon.status()["otherVpn"] == other::NAME);
+            let dumps = ["phone", "internet"].map(|place| {
+                let start = || {
+                    std::process::Command::new("tcpdump")
+                        .args([
+                            "-n",
+                            "-tt",
+                            "-i",
+                            "any",
+                            "-w",
+                            &format!("/run/{place}.pcap"),
+                            "-U",
+                            "net 10.200.0.0/24 or net fd00:200::/64 or udp port 51820 or udp port 443 or icmp or icmp6",
+                        ])
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                        .unwrap()
+                };
+                if place == "phone" { start() } else { crate::world::inside("internet", start) }
+            });
+            thread::sleep(Duration::from_millis(300));
+            let one = App { patience: Duration::from_millis(500), ..BROWSER };
+            let (text, good) = ask(
+                one,
+                &[("TCP", HOST, 80), ("UDP", HOST, 443), ("TCP6", HOST6, 80), ("UDP6", HOST6, 443)]
+                    [..2 * families().len()],
+                VPN,
+            );
+            thread::sleep(Duration::from_millis(100));
+            for mut dump in dumps {
+                let _ = dump.kill();
+                let _ = dump.wait();
+            }
+            if !good && stats.iter().filter(|good| !**good).count() < 2 {
+                println!("BAD {text}");
+                for place in ["phone", "internet"] {
+                    println!(
+                        "DUMP {place}
+{}",
+                        output(&format!("tcpdump -n -tt -r /run/{place}.pcap"))
+                    );
+                }
+            }
+            stats.push(good);
+            drop(vpn);
+            daemon.wait_for(|daemon| daemon.status()["otherVpn"].is_null());
+        }
+        println!("STATS {} bad of {}", stats.iter().filter(|good| !**good).count(), stats.len());
+        thread::sleep(Duration::from_millis(400));
+        other::Vpn::open(kind)
+    };
+    daemon.wait_for(|daemon| daemon.status()["otherVpn"] == other::NAME);
     let mut checks = vec![
         expect(format!("it changes: {result:?}"), result.is_ok()),
         expect(format!("the app hears about it: {status}"), status["otherVpn"] == other::NAME),
