@@ -408,8 +408,7 @@ pub struct Server {
     /// What connections of TCP look like from outside, and what datagrams do.
     pub masks: Rc<[Mask]>,
     pub veils: Option<Rc<veil::Plan>>,
-    /// The name that others get to read instead of the real one, how far addresses are away for that, how often it has
-    /// gone wrong, and until when nobody tries it again.
+    /// The name that others get to read first, and how far addresses are away for that.
     pub fake: Option<fake::Plan>,
     pub distances: RefCell<fake::Distances>,
     /// Where answers come from, if that is another server.
@@ -1028,7 +1027,7 @@ fn server(outbound: &Value) -> Result<Server> {
     };
     // Otherwise the real name would go out alone.
     let is_faked = veils.as_ref().is_some_and(|plan| plan.fake.is_some());
-    ensure!(is_tcp || is_faked || fake.is_none(), "with HTTP/3 the fake name has to be fakequic in finalmask.udp");
+    ensure!(is_tcp || is_faked || fake.is_none(), "over UDP the fake name has to be fakequic in finalmask.udp");
     ensure!(!is_tcp || !is_faked || fake.is_some(), "over TCP the fake name has to be fakehello in finalmask.tcp");
     let (fake, masks) = if is_tcp { (fake, masks) } else { (None, Rc::default()) };
     let mut options = options(sockets, "sockopt")?;
@@ -1800,6 +1799,47 @@ mod tests {
             }
             _ => panic!(),
         }
+    }
+
+    #[test]
+    fn a_fake_name_fits_what_carries_it() {
+        let fake = |kind: &str, more: Value| {
+            let mut settings = json!({ "sni": "www.example.com" });
+            settings.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            json!([{ "type": kind, "settings": settings }])
+        };
+        let read = |stream: Value, masks: Value| {
+            let mut stream = stream;
+            stream["finalmask"] = masks;
+            server(&with(stream))
+        };
+        let web =
+            |protocols: Value| json!({ "network": "xhttp", "security": "tls", "tlsSettings": { "alpn": protocols } });
+        let (h2, h3) = (web(json!(["h3", "h2"])), web(json!(["h3"])));
+        for way in ["sequence", "ttl", "timestamp", "md5", "ack", "checksum"] {
+            let made = read(h2.clone(), json!({ "tcp": fake("fakehello", json!({ "way": way, "ttl": 5 })) })).unwrap();
+            let plan = made.fake.unwrap();
+            assert_eq!((&*plan.name, plan.way.name(), plan.hops), ("www.example.com", way, Some(5)));
+            // Nothing may go out before it.
+            assert!(!made.options.fast && !made.options.several);
+        }
+        for way in ["full", "ttl", "checksum"] {
+            let more = json!({ "way": way, "ttl": 5, "count": 3, "delay": "2-4" });
+            let made = read(h3.clone(), json!({ "udp": fake("fakequic", more) })).unwrap().veils.unwrap();
+            let plan = made.fake.as_ref().unwrap();
+            let wanted = ("www.example.com", way, Some(5), 3, (2, 4));
+            assert_eq!((&*plan.name, plan.way.name(), plan.hops, plan.count, plan.pause), wanted);
+        }
+        let (hello, quic) = (fake("fakehello", json!({})), fake("fakequic", json!({})));
+        let both = json!({ "tcp": hello, "udp": quic });
+        let (over_tcp, over_udp) = (read(h2.clone(), both.clone()).unwrap(), read(h3.clone(), both).unwrap());
+        assert_eq!(over_tcp.fake.unwrap().way.name(), "ttl");
+        assert!(over_udp.fake.is_none() && over_udp.veils.unwrap().fake.as_ref().unwrap().way.name() == "ttl");
+        // The real name would go out alone.
+        let wrong = |stream, masks| format!("{:#}", read(stream, masks).err().unwrap());
+        assert!(wrong(h2, json!({ "udp": quic })).starts_with("over TCP"));
+        assert!(wrong(h3, json!({ "tcp": hello })).starts_with("over UDP"));
+        assert!(wrong(json!({}), json!({ "tcp": hello })).contains("for TLS or REALITY"));
     }
 
     #[test]

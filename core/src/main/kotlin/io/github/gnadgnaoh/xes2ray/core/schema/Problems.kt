@@ -2,6 +2,7 @@ package io.github.gnadgnaoh.xes2ray.core.schema
 
 import io.github.gnadgnaoh.xes2ray.core.Text
 import io.github.gnadgnaoh.xes2ray.core.at
+import io.github.gnadgnaoh.xes2ray.core.config.usesUdp
 import io.github.gnadgnaoh.xes2ray.core.link.inUse
 import io.github.gnadgnaoh.xes2ray.core.obj
 import io.github.gnadgnaoh.xes2ray.core.text
@@ -155,6 +156,20 @@ private fun conflicts(outbound: JsonObject): List<Problem> = buildList {
         bad(
             "mask", "streamSettings.finalmask.udp", "Only port hopping can come after the fake SNI",
             "Sau Fake SNI chỉ có thể là Nhảy cổng, các lớp khác phải đứng trước",
+        )
+    }
+    // Otherwise the real name would go out alone.
+    val isUdp = usesUdp(outbound, "streamSettings")
+    if (isUdp && "fakehello" in tcpLayers && "fakequic" !in udpLayers) {
+        bad(
+            "mask", "streamSettings.finalmask.tcp", "This connection runs over UDP, so it needs the fake SNI for QUIC",
+            "Kết nối này chạy qua UDP nên phải dùng Fake SNI (QUIC) ở phần UDP",
+        )
+    }
+    if (!isUdp && "fakequic" in udpLayers && "fakehello" !in tcpLayers) {
+        bad(
+            "mask", "streamSettings.finalmask.udp", "This connection runs over TCP, so it needs the fake SNI for TLS",
+            "Kết nối này chạy qua TCP nên phải dùng Fake SNI (TLS) ở phần TCP",
         )
     }
     if (stream.at("sockopt.happyEyeballs.tryDelayMs") != null && stream.text("sockopt.domainStrategy") == null) {

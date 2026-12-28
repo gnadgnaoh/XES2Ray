@@ -11,9 +11,11 @@ import io.github.gnadgnaoh.xes2ray.core.link.jsonOf
 import io.github.gnadgnaoh.xes2ray.core.merge
 import io.github.gnadgnaoh.xes2ray.core.realCore
 import io.github.gnadgnaoh.xes2ray.core.setting
+import io.github.gnadgnaoh.xes2ray.core.text
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -150,12 +152,66 @@ class ProblemsTest {
             """{"streamSettings":{"security":"none","finalmask":{"tcp":[{"type":"fakehello","settings":{"sni":"a.example.com"}}]}}}""",
             """{"streamSettings":{"security":"tls","finalmask":{"tcp":[{"type":"fakehello","settings":{"sni":"192.0.2.1"}}]}}}""",
             """{"streamSettings":{"security":"tls","finalmask":{"tcp":[{"type":"fragment","settings":{"length":3}},{"type":"fakehello","settings":{"sni":"a.example.com"}}]}}}""",
+            """{"streamSettings":{"finalmask":{"udp":[{"type":"fakequic","settings":{"sni":"a.example.com"}}]}}}""",
+            """{"streamSettings":{"network":"xhttp","tlsSettings":{"alpn":["h3","h2"]},"finalmask":{"udp":[{"type":"fakequic","settings":{"sni":"a.example.com"}}]}}}""",
+            """{"streamSettings":{"network":"xhttp","tlsSettings":{"alpn":["h3"]},"finalmask":{"tcp":[{"type":"fakehello","settings":{"sni":"a.example.com"}}]}}}""",
+            """{"streamSettings":{"network":"hysteria","finalmask":{"tcp":[{"type":"fakehello","settings":{"sni":"a.example.com"}}]}}}""",
             """{"sendThrough":"example.com"}""",
             """{"streamSettings":{"network":"kcp","kcpSettings":{"mtu":1400,"maxSendingWindow":1399}}}""",
             """{"streamSettings":{"network":"xhttp","xhttpSettings":{"sessionIDTable":"number","sessionIDLength":9}}}""",
         )
         for (changes in refused) assertTrue(changes, errors(vless(changes)).isNotEmpty())
         assertEquals(refused, realCore.complaints(refused.associateWith(::vless)).keys.toList())
+    }
+
+    /** Every way that the form offers, with and without the other settings, over everything that can carry it. */
+    @Test
+    fun `the core takes every fake SNI that the app offers`() {
+        val reality = """"security":"reality","realitySettings":{"serverName":"a.example.com","publicKey":"$key32"}"""
+        val overTcp = listOf(
+            """{"settings":{"flow":"xtls-rprx-vision"}}""",
+            """{"settings":{"flow":"xtls-rprx-vision"},"streamSettings":{$reality}}""",
+            """{"streamSettings":{"network":"ws"}}""",
+            """{"streamSettings":{"network":"httpupgrade"}}""",
+            """{"streamSettings":{"network":"grpc"}}""",
+            """{"streamSettings":{"network":"xhttp","tlsSettings":{"alpn":["h2"]}}}""",
+            """{"streamSettings":{"network":"xhttp","tlsSettings":{"alpn":["h3","h2"]}}}""",
+            """{"streamSettings":{"network":"xhttp",$reality}}""",
+        )
+        val overUdp = listOf(
+            """{"streamSettings":{"network":"xhttp","tlsSettings":{"alpn":["h3"]}}}""",
+            """{"streamSettings":{"network":"hysteria"}}""",
+            """{"streamSettings":{"network":"kcp"}}""",
+        )
+        val tcp = fakes("tcp", "fakehello", listOf(EmptyObject))
+        val udp = fakes("udp", "fakequic", listOf(EmptyObject, json("count" to 16, "delay" to "0-1000")))
+        assertEquals(setOf(null, "sequence", "ttl", "timestamp", "md5", "ack", "checksum"), tcp.map { it.text("way") }.toSet())
+        assertEquals(setOf(null, "full", "ttl", "checksum"), udp.map { it.text("way") }.toSet())
+
+        val hop = jsonOf("""{"type":"udphop","settings":{"mode":"intervalLocal"}}""")
+        val noise = json("type" to "noise", "settings" to EmptyObject)
+        fun hello(settings: JsonObject) = json("type" to "fakehello", "settings" to settings)
+        fun quic(settings: JsonObject) = json("type" to "fakequic", "settings" to settings)
+        val masks = tcp.map { overTcp to json("tcp" to listOf(hello(it))) } +
+            udp.map { overUdp to json("udp" to listOf(quic(it))) } +
+            // A server may have both, and other masks stay possible around the one for QUIC.
+            (overTcp + overUdp to json("tcp" to listOf(hello(tcp.first())), "udp" to listOf(quic(udp.first())))) +
+            (overUdp to json("udp" to listOf(noise, quic(udp.first()), hop)))
+        val servers = masks.flatMap { (carriers, mask) -> carriers.map { "$it $mask" to vless(it).setting("streamSettings.finalmask", mask) } }.toMap()
+        for ((name, server) in servers) assertEquals(name, emptyList<Problem>(), problemsOf(server))
+        assertEquals(emptyMap<String, String>(), realCore.complaints(servers))
+    }
+
+    /** The settings of a fake SNI for each way in the form, also with a TTL where there is a field for it. */
+    private fun fakes(part: String, type: String, others: List<JsonObject>): List<JsonObject> {
+        val layers = sectionsOf(vless("{}")).single { it.id == "mask" }.fields.single { it.path == part }.kind as Kind.Layers
+        val fields = layers.types.single { it.type == type }.fields
+        val hops = fields.single { it.path == "ttl" }
+        return (fields.single { it.path == "way" }.kind as Kind.Choice).options.flatMap { option ->
+            val plain = json("sni" to "b.example.com", "way" to option.value)
+            val ends = if (hops.shown(Here(EmptyObject, plain))) listOf(1, 255).map { plain.setting("ttl", JsonPrimitive(it)) } else emptyList()
+            (listOf(plain) + ends).flatMap { one -> others.map { JsonObject(one + it) } }
+        }
     }
 
     /** Xray has these, but nobody uses them. */
