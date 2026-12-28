@@ -25,7 +25,8 @@ const FAR: &str = "far9";
 /// The number that it gets from Android.
 pub const NETWORK: u32 = 110;
 const TABLE: u32 = 1019;
-const PORT: u16 = 51820;
+/// The usual one is among those that the kernel hands out, so the proxy server may already have it.
+const PORT: u16 = 5182;
 
 /// The app with the VPN. Its process does not know which ports the others have taken.
 const APP: App = App { mark: PROTECTED, port: 900, ..App::of(10300) };
