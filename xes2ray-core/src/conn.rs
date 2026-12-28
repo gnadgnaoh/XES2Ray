@@ -1673,7 +1673,7 @@ impl Core {
                 } else if bait.is_open {
                     note!(Warning, "there is no fake name for {} here, so others can read the real one", server.tag);
                 } else {
-                    let (time, way) = (self.now - conn.since, bait.way.name());
+                    let (time, way) = (self.now - conn.since, plan.way.name());
                     let hops = bait.hops.map(|hops| format!(" {hops}")).unwrap_or_default();
                     note!(Debug, "{} was shown as {} after {time} ms, by {way}{hops}", server.tag, plan.name);
                 }

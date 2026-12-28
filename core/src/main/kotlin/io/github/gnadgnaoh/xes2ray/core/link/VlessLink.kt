@@ -207,6 +207,7 @@ object VlessLink {
         val way = when (method) {
             "decoy222", "low-ttl" -> "ttl"
             "wrong-checksum" -> "checksum"
+            "wrong-sequence" -> "sequence".takeIf { !isQuic }
             "wrong-timestamp" -> "timestamp".takeIf { !isQuic }
             "wrong-md5" -> "md5".takeIf { !isQuic }
             "wrong-ack" -> "ack".takeIf { !isQuic }

@@ -2,9 +2,9 @@
 
 ## Chưa phát hành
 
-- **Fake SNI cho TLS:** với TLS và REALITY qua TCP (kể cả XHTTP qua HTTP/2), có thể cho nhà mạng thấy một lời chào mang tên trang khác trước lời chào thật (mục Ngụy trang TCP, `fakehello`). Chỉ cần nhập SNI giả, app tự chọn cách: có root thì gửi một gói sai số thứ tự, chế độ VPN không root thì gửi một gói hết hạn giữa đường. Khi có root còn chọn được dấu thời gian cũ, chữ ký MD5, số xác nhận sai và sai checksum. Máy chủ không phải đổi gì. Nếu không cách nào chạy được, app vẫn kết nối bình thường và ghi lý do vào nhật ký.
+- **Fake SNI cho TLS:** với TLS và REALITY qua TCP (kể cả XHTTP qua HTTP/2), có thể cho nhà mạng thấy một lời chào mang tên trang khác trước lời chào thật (mục Ngụy trang TCP, `fakehello`). Chỉ cần nhập SNI giả, mặc định app gửi một gói hết hạn giữa đường, không cần root. Khi có root còn chọn được sai số thứ tự, dấu thời gian cũ, chữ ký MD5, số xác nhận sai và sai checksum. Máy chủ không phải đổi gì. Nếu không cách nào chạy được, app vẫn kết nối bình thường và ghi lý do vào nhật ký.
 - **Đọc link có `spoof`:** link có `spoof`, `spoofMethod`, `spoofCount`, `spoofTTL` của các app khác được đổi sang `fakehello`, hoặc `fakequic` nếu là HTTP/3.
-- **Fake SNI cho QUIC:** với XHTTP qua HTTP/3 và Hysteria, có thể mở đầu mỗi kết nối bằng một gói QUIC mang tên trang khác (mục Ngụy trang UDP, `fakequic`). Có ba cách: gói giả tới tận máy chủ, gói giả hết hạn giữa đường, và gói giả sai checksum (cần root). Mặc định app tự đổi cách khi máy chủ không trả lời. Máy chủ không phải sửa gì.
+- **Fake SNI cho QUIC:** với XHTTP qua HTTP/3 và Hysteria, có thể mở đầu mỗi kết nối bằng một gói QUIC mang tên trang khác (mục Ngụy trang UDP, `fakequic`). Có ba cách: gói giả tới tận máy chủ, gói giả hết hạn giữa đường, và gói giả sai checksum (cần root). Mặc định là gói hết hạn giữa đường. Bạn chọn cách nào thì app chỉ dùng cách đó. Máy chủ không phải sửa gì.
 
 ## 1.0.0
 

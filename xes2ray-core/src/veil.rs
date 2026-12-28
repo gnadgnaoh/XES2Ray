@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::mem;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -242,23 +242,11 @@ pub struct Fake {
     pub hops: Option<u8>,
     /// The milliseconds between them and the first real datagram.
     pub pause: (u64, u64),
-    /// How far the servers are away, and what has failed with them.
+    /// How far the servers are away.
     pub known: RefCell<Distances>,
 }
 
 impl Fake {
-    /// The first way that may work here.
-    pub fn pick(&self, ends: (IpAddr, IpAddr), now: u64) -> Way {
-        match self.way {
-            // Whoever has said how far it is wants this one.
-            Way::Any if self.hops.is_some() => {
-                self.known.borrow_mut().first(ends, &[Way::Short, Way::Whole, Way::Broken], now)
-            }
-            Way::Any => self.known.borrow_mut().first(ends, &[Way::Whole, Way::Short, Way::Broken], now),
-            way => way,
-        }
-    }
-
     fn read(settings: &Value) -> Result<Self> {
         only(settings, "fakequic", &["sni", "way", "count", "ttl", "delay"])?;
         let name = text(&settings["sni"], "").trim_end_matches('.').to_ascii_lowercase();
@@ -268,8 +256,8 @@ impl Fake {
         let hops = u8::try_from(hops).ok().context("fakequic.ttl must be between 1 and 255")?;
         let (from, to) = range(&settings["delay"], (0, 0))?;
         ensure!(from <= to && to <= 1000, "fakequic.delay must be at most 1000");
-        let wanted = text(&settings["way"], "auto");
-        let way = Way::read(wanted, &[Way::Any, Way::Whole, Way::Short, Way::Broken]);
+        let wanted = text(&settings["way"], "ttl");
+        let way = Way::read(wanted, &[Way::Whole, Way::Short, Way::Broken]);
         let way = way.with_context(|| format!("fakequic.way {wanted} does not exist"))?;
         let hops = (hops > 0).then_some(hops);
         Ok(Self { name, way, count, hops, pause: (from, to), known: RefCell::default() })

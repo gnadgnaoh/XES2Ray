@@ -91,7 +91,7 @@ pub fn over_quic() -> Value {
 pub fn with_a_fake_name() -> Value {
     let mut settings = over_quic();
     settings["tlsSettings"]["alpn"] = json!(["h2"]);
-    settings["finalmask"] = json!({ "tcp": [{ "type": "fakehello", "settings": { "sni": FAKE_NAME } }] });
+    settings["finalmask"] = json!({ "tcp": [{ "type": "fakehello", "settings": { "sni": FAKE_NAME, "way": "sequence" } }] });
     settings
 }
 

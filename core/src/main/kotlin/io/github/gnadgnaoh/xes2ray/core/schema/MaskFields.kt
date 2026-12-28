@@ -56,7 +56,7 @@ private val tcpLayers = Kind.Layers(
                     "way", t("Way", "Cách làm"),
                     Kind.Choice(
                         listOf(
-                            Option(null, t("Whatever works here", "Tự chọn cách chạy được")),
+                            Option(null, t("Short TTL (default)", "TTL ngắn (mặc định)")),
                             named("sequence", "Wrong sequence number, with root", "Sai số thứ tự gói, cần root"),
                             named("ttl", "Short TTL, without root", "TTL ngắn, không cần root"),
                             named("timestamp", "Old timestamp, with root", "Dấu thời gian cũ, cần root"),
@@ -161,7 +161,7 @@ private val udpLayers = Kind.Layers(
                     "way", t("Way", "Cách làm"),
                     Kind.Choice(
                         listOf(
-                            Option(null, t("Whatever works here", "Tự chọn cách chạy được")),
+                            Option(null, t("Short TTL (default)", "TTL ngắn (mặc định)")),
                             named("full", "All the way to the server, without root", "Gửi tới tận máy chủ, không cần root"),
                             named("ttl", "Short TTL, without root", "TTL ngắn, không cần root"),
                             named("checksum", "Wrong checksum, with root", "Sai checksum, cần root"),

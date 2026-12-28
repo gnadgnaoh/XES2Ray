@@ -96,11 +96,8 @@ class VlessLinkTest {
             jsonOf("""{"tcp":[{"type":"fakehello","settings":{"sni":"c.example.com","way":"ttl","ttl":5}}]}"""),
             masks("alpn=h2&spoof=c.example.com&spoofMethod=decoy222&spoofCount=1&spoofTTL=5"),
         )
-        assertEquals(
-            jsonOf("""{"tcp":[{"type":"fakehello","settings":{"sni":"c.example.com"}}]}"""),
-            masks("alpn=h2&spoof=c.example.com&spoofMethod=wrong-sequence"),
-        )
-        for (way in listOf("timestamp", "md5", "ack", "checksum")) {
+        assertEquals(jsonOf("""{"tcp":[{"type":"fakehello","settings":{"sni":"c.example.com"}}]}"""), masks("alpn=h2&spoof=c.example.com"))
+        for (way in listOf("sequence", "timestamp", "md5", "ack", "checksum")) {
             assertEquals(
                 jsonOf("""{"tcp":[{"type":"fakehello","settings":{"sni":"c.example.com","way":"$way"}}]}"""),
                 masks("alpn=h2&spoof=c.example.com&spoofMethod=wrong-$way&spoofTTL=5"),
