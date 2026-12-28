@@ -10,6 +10,7 @@ use crate::core::USER;
 use crate::firewall::{self, Entrance, Policy};
 use crate::netlink::Netlink;
 use crate::network::Network;
+use crate::other_vpn::OtherVpn;
 use crate::permission;
 use crate::route::{self, Family, Rule};
 use crate::tun::DEVICE;
@@ -26,6 +27,8 @@ pub struct Kernel {
     /// has done.
     device: Option<Option<u32>>,
     generation: u8,
+    /// What the kernel has judged connections by. It remembers that even while there are no rules.
+    judged: Option<(Policy, Vec<OtherVpn>)>,
     /// The apps that have the devices of other VPNs open. It takes a while to find out.
     owners: BTreeMap<String, u32>,
     /// Why IPv6 cannot go through the proxy, if there is a reason.
@@ -42,6 +45,7 @@ impl Kernel {
             held: Vec::new(),
             device: None,
             generation: 0,
+            judged: None,
             owners: BTreeMap::new(),
             without_ipv6: None,
         })
@@ -106,11 +110,8 @@ impl Kernel {
                     }
                     self.device = Some(device);
                 }
-                if self
-                    .current
-                    .as_ref()
-                    .is_some_and(|(old, before)| !old.judges_like(policy) || before.vpns != network.vpns)
-                {
+                let judged = self.judged.replace((policy.clone(), network.vpns.clone()));
+                if judged.is_some_and(|(old, vpns)| !old.judges_like(policy) || vpns != network.vpns) {
                     self.generation = self.generation.wrapping_add(1);
                 }
                 self.enforce(Family::V4, policy, network)?;

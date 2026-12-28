@@ -1131,7 +1131,9 @@ fn other_vpn(daemon: &mut Daemon, kind: other::Kind) -> Vec<Check> {
         "through" => plan(name),
         way => with(plan(name), json!({ "together": way })),
     };
-    let result = daemon.start(together(A, "through"));
+    // Networks without the proxy are as if there were none, and a VPN may already be there before it goes on.
+    let paused = || with(plan(A), json!({ "networks": "wifi" }));
+    let result = daemon.start(paused());
     let other = other::Vpn::open(kind);
     let status = daemon.wait_for(|daemon| daemon.status()["otherVpn"] == other::NAME);
     let mut checks = vec![
@@ -1139,10 +1141,10 @@ fn other_vpn(daemon: &mut Daemon, kind: other::Kind) -> Vec<Check> {
         expect(format!("the app hears about it: {status}"), status["otherVpn"] == other::NAME),
         expect("the network is the one below", status["interface"] == "rmnet0" && status["kind"] == "mobile"),
     ];
-    // What this VPN has sent before the rules knew it went directly. Now and then the kernel refuses the first packet
+    // What this VPN sends before there are rules for it goes directly. Now and then the kernel refuses the first packet
     // after that. Real ones begin by greeting their server, and do so again if there is no answer.
-    let begins = eventually(|| BANK.asks(HOST, 4000, Type::DGRAM) == VPN);
-    checks.push(expect("the VPN has begun", begins));
+    let greets = || assert!(eventually(|| BANK.asks(HOST, 4000, Type::DGRAM) == VPN), "the VPN does not work");
+    greets();
     let system = App { mark: EXPLICIT | PROTECTED | other::NETWORK, ..SYSTEM };
     let mut all = |what: &str, app, excluded, way: &str| {
         // Nobody remembers for long which way a connection went before.
@@ -1153,6 +1155,9 @@ fn other_vpn(daemon: &mut Daemon, kind: other::Kind) -> Vec<Check> {
     // Bpf2socks takes the connections of apps before they get to the VPN, and does not see those of the kernel.
     let sent = if bridge() && kind == other::Kind::App { A } else { DIRECT };
     let (app, through, yielded) = if bridge() { (A, sent, sent) } else { (VPN, A, DIRECT) };
+    all("paused", VPN, VPN, DIRECT);
+    let _ = daemon.start(together(A, "through"));
+    greets();
     all("through the proxy", app, VPN, through);
     for network in ["wlan0", "rmnet0"] {
         move_to(daemon, network);
@@ -1163,6 +1168,16 @@ fn other_vpn(daemon: &mut Daemon, kind: other::Kind) -> Vec<Check> {
     all("a server with a name", app, VPN, through);
     let _ = daemon.start(together(A, "yield"));
     all("past the proxy", app, VPN, yielded);
+    // Nobody remembers what applied before the pause.
+    let _ = daemon.start(paused());
+    all("paused again", VPN, VPN, DIRECT);
+    move_to(daemon, "wlan0");
+    daemon.wait_for(|daemon| daemon.status()["state"] == "on");
+    greets();
+    all("on again", app, VPN, through);
+    move_to(daemon, "rmnet0");
+    daemon.wait_for(|daemon| daemon.status()["state"] == "paused");
+    all("paused on the way", VPN, VPN, DIRECT);
     let _ = daemon.start(together(A, "before"));
     all("the proxy comes first", A, VPN, sent);
     if !bridge() {

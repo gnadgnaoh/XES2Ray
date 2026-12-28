@@ -2,8 +2,9 @@
 
 ## Chưa phát hành
 
-- **Chạy cùng app VPN khác, ở các chế độ root:** có ba cách trong Cài đặt → Khi có VPN khác. "VPN đi qua XES2Ray" (mặc định): app dùng VPN, còn VPN nối tới máy chủ của nó qua XES2Ray. "Nhường VPN": app dùng VPN, VPN đi thẳng. "XES2Ray trước": app dùng XES2Ray, chỉ app bạn cho đi thẳng mới dùng VPN. Dùng được cả với WireGuard chạy trong nhân. Trang chính báo khi có VPN khác.
+- **Chạy cùng app VPN khác, ở các chế độ root:** có ba cách trong Cài đặt → Khi có VPN khác. "VPN đi qua XES2Ray" (mặc định): app dùng VPN, còn VPN nối tới máy chủ của nó qua XES2Ray. "Nhường VPN": app dùng VPN, VPN đi thẳng. "XES2Ray trước": app dùng XES2Ray, chỉ app bạn cho đi thẳng mới dùng VPN. Dùng được cả với WireGuard chạy trong nhân. Trang chính báo khi có VPN khác, và nói rõ khi VPN đang đi thẳng vì app tạm nghỉ ở mạng này.
 - **Theo từng mạng khi có VPN khác:** app nhận ra SIM hoặc Wi-Fi thật nằm dưới VPN. "Chỉ đi qua máy chủ này" cũng chặn không cho VPN đi thẳng.
+- **Đổi cài đặt lúc app đang tạm nghỉ:** kết nối đã có từ trước lúc nghỉ giờ cũng theo cài đặt mới khi app chạy lại. Trước đây nó có thể vẫn đi đường cũ.
 
 ## 1.1.0
 
