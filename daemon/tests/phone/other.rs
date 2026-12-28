@@ -8,6 +8,7 @@ use std::path::Path;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 use std::{env, fs, thread};
 
@@ -61,11 +62,13 @@ pub struct Vpn {
     /// Who has sent the last packet to the server.
     from: Arc<Mutex<Option<SocketAddr>>>,
     ends: Arc<AtomicBool>,
+    /// What the server does. Its port is taken as long as that goes on.
+    server: Vec<JoinHandle<()>>,
 }
 
 impl Vpn {
     pub fn open(kind: Kind) -> Self {
-        let mut vpn = Self { kind, process: None, from: Arc::default(), ends: Arc::default() };
+        let mut vpn = Self { kind, process: None, from: Arc::default(), ends: Arc::default(), server: Vec::new() };
         match kind {
             Kind::App => vpn.open_app(),
             Kind::Kernel => open_wireguard(),
@@ -93,13 +96,13 @@ impl Vpn {
 
     fn open_app(&mut self) {
         let (from, ends) = (self.from.clone(), self.ends.clone());
-        inside("internet", || {
+        self.server = inside("internet", || {
             let device = tunnel(FAR).unwrap();
             let socket = UdpSocket::bind((HOST, PORT)).unwrap();
             socket.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
             let (back, to) = (socket.try_clone().unwrap(), from.clone());
             let mut packets = device.try_clone().unwrap();
-            thread::spawn(move || {
+            let answers = thread::spawn(move || {
                 let mut packet = [0; 2000];
                 while let Ok(count) = packets.read(&mut packet) {
                     if let Some(to) = *to.lock().unwrap() {
@@ -107,7 +110,7 @@ impl Vpn {
                     }
                 }
             });
-            thread::spawn(move || {
+            let questions = thread::spawn(move || {
                 let mut device = device;
                 let mut packet = [0; 2000];
                 while !ends.load(Ordering::Relaxed) {
@@ -117,6 +120,7 @@ impl Vpn {
                     }
                 }
             });
+            vec![answers, questions]
         });
         self.process = Some(Command::new(env::current_exe().unwrap()).env(DEVICE, NAME).spawn().unwrap());
         while !exists(NAME) {
@@ -154,6 +158,9 @@ impl Drop for Vpn {
             None => run(&format!("ip link del {NAME}")),
         }
         inside("internet", || run(&format!("ip link del {FAR}")));
+        for part in self.server.drain(..) {
+            part.join().unwrap();
+        }
     }
 }
 
