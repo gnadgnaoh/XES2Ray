@@ -45,9 +45,8 @@ const SETUP: u64 = 15_000;
 const STUCK: u64 = 4_000;
 /// How long that is remembered.
 const SMALL: u64 = 3_600_000;
-/// If the server has not understood us so often after a fake name, there is none for so long.
-const FLOPS: u8 = 3;
-const HONEST: u64 = 600_000;
+/// How often a connection begins again because its fake name was too far.
+const TOO_FAR: u8 = 4;
 /// A connection without requests is closed after that. Nobody on the way remembers one over UDP for long.
 const UNUSED: u64 = 300_000;
 const UNUSED_QUIC: u64 = 30_000;
@@ -227,9 +226,10 @@ pub struct Conn {
     /// What stands between it and the network, as long as there is something.
     masks: Option<Box<Masks>>,
     pub phase: Phase,
-    /// Someone else's name goes first, and whether that was in packets that must not arrive.
+    /// Someone else's name goes first, after how many routers it has ended if it must not arrive, and how often it has.
     bait: Option<Box<Bait>>,
-    is_fooling: bool,
+    fooled: u8,
+    too_far: u8,
     /// Addresses that were not tried yet, how many questions about more of them are open, and the one that
     /// has answered first.
     addresses: VecDeque<IpAddr>,
@@ -313,7 +313,8 @@ impl Conn {
             masks: None,
             phase: Phase::Naming,
             bait: None,
-            is_fooling: false,
+            fooled: 0,
+            too_far: 0,
             addresses: VecDeque::new(),
             questions: 0,
             repeats: 0,
@@ -797,24 +798,17 @@ impl Conn {
     }
 }
 
+/// Where a connection begins and where it ends.
+fn ends_of(socket: &Socket) -> Option<(IpAddr, IpAddr)> {
+    let [own, peer] = [socket.local_addr(), socket.peer_addr()].map(|end| end.ok()?.as_socket());
+    Some((own?.ip(), peer?.ip()))
+}
+
 /// What did not work, for a message.
 fn connecting(server: &Server, address: SocketAddr) -> String {
     match server.place() {
         (Host::Name(name), port) if server.is_far => format!("connecting to {name}:{port}"),
         _ => format!("connecting to {address}"),
-    }
-}
-
-impl Server {
-    /// A fake name has got in the way of a connection.
-    fn has_flopped(&self, now: u64) {
-        self.flops.set(self.flops.get() + 1);
-        if self.flops.get() >= FLOPS {
-            let minutes = HONEST / 60_000;
-            note!(Warning, "fake names do not work with {}, so there are none for {minutes} minutes", self.tag);
-            self.flops.set(0);
-            self.honest.set(now + HONEST);
-        }
     }
 }
 
@@ -1640,9 +1634,9 @@ impl Core {
         conn.small |= self.now < server.small.get();
         let mut hello = Vec::new();
         conn.phase = Phase::Handshake(Box::new(Exchange::new(config, conn.small, &mut hello)?));
-        conn.is_fooling = false;
+        conn.fooled = 0;
         // Whoever carries our connection to the server gets to see all of it anyway.
-        if server.fake.is_some() && server.via == Via::Net && self.now >= server.honest.get() {
+        if server.fake.is_some() && server.via == Via::Net {
             conn.bait = Some(Box::new(Bait::new(hello, conn.socket()?)?));
             return self.fool(conn);
         }
@@ -1658,25 +1652,16 @@ impl Core {
             return Ok(());
         };
         let next = bait.go_on(plan, socket, &server.options, &mut server.distances.borrow_mut(), self.now)?;
-        for doubt in bait.doubts.drain(..) {
-            note!(Debug, "a fake name for {}: {doubt}", server.tag);
-        }
         match next {
             Next::Wait(at) => {
                 (conn.then, conn.timer.wake) = (at, at);
                 self.arm(&mut conn.timer, CONN, conn.token);
             }
             Next::Go(hello) => {
-                conn.is_fooling = bait.is_short;
-                if bait.is_seen == Some(false) && !bait.is_open {
-                    note!(Warning, "perhaps nobody has seen the fake name for {}", server.tag);
-                } else if bait.is_open {
-                    note!(Warning, "there is no fake name for {} here, so others can read the real one", server.tag);
-                } else {
-                    let (time, way) = (self.now - conn.since, plan.way.name());
-                    let hops = bait.hops.map(|hops| format!(" {hops}")).unwrap_or_default();
-                    note!(Debug, "{} was shown as {} after {time} ms, by {way}{hops}", server.tag, plan.name);
-                }
+                conn.fooled = bait.hops.unwrap_or(0);
+                let (time, way) = (self.now - conn.since, plan.way.name());
+                let hops = bait.hops.map(|hops| format!(" {hops}")).unwrap_or_default();
+                note!(Debug, "{} was shown as {} after {time} ms, by {way}{hops}", server.tag, plan.name);
                 conn.bait = None;
                 conn.push(&hello);
                 self.expect(conn);
@@ -1690,14 +1675,14 @@ impl Core {
     fn is_too_far(&mut self, conn: &mut Conn) -> Result<bool> {
         let server = conn.server.clone();
         let Some(socket) = &conn.socket else { return Ok(false) };
-        if !conn.is_fooling || conn.heard != 0 || About::of(socket)?.again > 0 {
+        if conn.fooled == 0 || conn.heard != 0 || About::of(socket)?.again > 0 {
             return Ok(false);
         }
-        let ends = (socket.local_addr()?.as_socket(), socket.peer_addr()?.as_socket());
-        let (Some(own), Some(peer)) = ends else { return Ok(false) };
+        let Some(ends) = ends_of(socket) else { return Ok(false) };
         note!(Debug, "{} has got the fake name, so there is another connection", server.tag);
-        server.distances.borrow_mut().forget((own.ip(), peer.ip()));
-        server.has_flopped(self.now);
+        server.distances.borrow_mut().is_too_far(ends, conn.fooled);
+        conn.too_far += 1;
+        ensure!(conn.too_far < TOO_FAR, "every fake name reaches the server");
         self.start_over(conn)?;
         Ok(true)
     }
@@ -1715,7 +1700,11 @@ impl Core {
         (conn.then, conn.timer.wake) = (0, 0);
         let is_reality = conn.server.tls.as_ref().is_some_and(|config| config.is_reality());
         if !conn.small && !is_reality {
-            conn.then = self.now + STUCK + conn.masks.as_ref().map_or(0, |masks| masks.time());
+            // What gets lost on a slow network takes a while to come again.
+            let trip =
+                conn.socket.as_ref().and_then(|socket| About::of(socket).ok()).map_or(0, |about| about.trip / 1000);
+            let patience = (8 * u64::from(trip)).clamp(STUCK, 2 * STUCK);
+            conn.then = self.now + patience + conn.masks.as_ref().map_or(0, |masks| masks.time());
             conn.timer.wake = conn.then;
             self.arm(&mut conn.timer, CONN, conn.token);
         }
@@ -1733,9 +1722,6 @@ impl Core {
         }
         let Phase::Handshake(exchange) = mem::replace(&mut conn.phase, Phase::Ready) else { return Ok(()) };
         let done = exchange.finish()?;
-        if conn.is_fooling {
-            conn.server.flops.set(0);
-        }
         self.agree(conn, done.protocol.as_deref())?;
         ensure!(conn.vision.is_none() || !done.keys.is_old(), "Vision needs TLS 1.3, which the server does not know");
         note!(Debug, "TLS with {} is ready after {} ms", conn.server.tag, self.now - conn.since);
@@ -1906,7 +1892,15 @@ impl Core {
             conn.heard = self.now + self.asleep;
             let Phase::Handshake(exchange) = &mut conn.phase else { break };
             exchange.incoming.extend_from_slice(&self.inbox[..count]);
-            self.shake(conn)?;
+            if let Err(error) = self.shake(conn) {
+                // Perhaps the server speaks to the one with the fake name.
+                if conn.fooled > 0
+                    && let Some(ends) = conn.socket.as_ref().and_then(ends_of)
+                {
+                    conn.server.distances.borrow_mut().doubt(ends);
+                }
+                return Err(error);
+            }
         }
         if conn.readable && !conn.stopped && conn.broken.is_none() && matches!(conn.phase, Phase::Ready | Phase::Open) {
             let mut inbox = mem::take(&mut self.inbox);
@@ -1925,7 +1919,7 @@ impl Core {
     fn is_time(&mut self, conn: &mut Conn) -> Result<()> {
         match conn.phase {
             Phase::Handshake(_) if conn.bait.is_some() => self.fool(conn),
-            Phase::Handshake(_) if conn.is_fooling && conn.heard == 0 => {
+            Phase::Handshake(_) if conn.fooled > 0 && conn.heard == 0 => {
                 bail!("the server says nothing after a fake name")
             }
             Phase::Handshake(_) if conn.heard == 0 && !conn.small => {
@@ -2013,9 +2007,6 @@ impl Core {
             }
             if let (Phase::Handshake(_), Some(config)) = (&conn.phase, &conn.server.tls) {
                 config.forget();
-            }
-            if conn.is_fooling {
-                conn.server.has_flopped(self.now);
             }
         }
         conn.say_goodbye();

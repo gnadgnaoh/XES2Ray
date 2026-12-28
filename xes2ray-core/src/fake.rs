@@ -24,11 +24,22 @@ use crate::hello::{Hello, Wish};
 use crate::sys::{self, About};
 use crate::{ip, tls};
 
-/// How many routers there may be on the way to a server. The first ones are not worth a question.
+/// How many routers there may be on the way to a server.
 const FARTHEST: u8 = 28;
-const NEAREST: u8 = 4;
 /// So many routers before the server our packet ends, as the way is not always the same.
 const MARGIN: u8 = 2;
+/// Nearer than this there is no room for more than one.
+const NEAR: u8 = 6;
+/// Our packet ends after so many if nobody finds out how far the server is.
+const GUESS: u8 = 7;
+/// Few servers are farther away than this. It only looks like that if answers got lost.
+const USUAL: u8 = 14;
+/// On a network where answers take more milliseconds than this, no distance is sure at once.
+const SLOW: u64 = 400;
+/// Milliseconds for the first answer, which takes long on a bad network.
+const FIRST: u64 = 1_000;
+/// And for all of them.
+const LONGEST: u64 = 1_500;
 /// How many connections ask at once for how far it is.
 const PROBES: u8 = 6;
 /// How often a packet of its own goes out if nobody says that it has arrived.
@@ -39,8 +50,8 @@ const PAUSE: u64 = 5;
 /// Milliseconds for the network card to be done with a packet that the kernel has given to it. The kernel does not
 /// send anything again before 200.
 const SETTLE: u64 = 15;
-/// How long that may take at most.
-const STUCK: u64 = 120;
+/// How long that may take at most, and how long we wait on a bad network for it to be sent again.
+const STUCK: u64 = 2_000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Way {
@@ -138,11 +149,15 @@ pub struct Search {
     round: Vec<u8>,
     began: u64,
     until: u64,
+    is_checked: bool,
+    /// When this has to be over.
+    end: Option<u64>,
 }
 
 impl Search {
     pub fn new(own: SocketAddr, peer: SocketAddr) -> Self {
-        Self { own, peer, enough: None, short: NEAREST - 1, asked: Vec::new(), round: Vec::new(), began: 0, until: 0 }
+        let (asked, round) = (Vec::new(), Vec::new());
+        Self { own, peer, enough: None, short: 0, asked, round, began: 0, until: 0, is_checked: false, end: None }
     }
 
     fn ask(&self, hops: u8, options: &Options) -> Result<Socket> {
@@ -161,11 +176,16 @@ impl Search {
 
     /// After how many routers a packet ends shortly before the server. 0 if that is too near, None if nobody knows.
     pub fn found(&self) -> Option<u8> {
-        self.enough.map(|enough| if enough < NEAREST + MARGIN { 0 } else { enough - MARGIN })
+        self.enough.map(|enough| enough.saturating_sub(if enough < NEAR { 1 } else { MARGIN }))
     }
 
     /// Goes on. Returns whether everything is known, and how it is then in `enough`.
     pub fn step(&mut self, options: &Options, patience: u64, now: u64) -> Result<bool> {
+        if now >= *self.end.get_or_insert(now + LONGEST) {
+            // What is known until now may be too far.
+            self.enough = None;
+            return Ok(true);
+        }
         let mut answered = None;
         self.asked.retain(|(hops, socket)| {
             if socket.peer_addr().is_ok() {
@@ -191,7 +211,10 @@ impl Search {
         let most = self.enough.unwrap_or(FARTHEST + 1);
         (self.asked, self.round) = (Vec::new(), Vec::new());
         if most <= self.short + 1 {
-            return Ok(true);
+            if self.is_checked || most <= USUAL && patience < SLOW {
+                return Ok(true);
+            }
+            (self.is_checked, self.short) = (true, 0);
         }
         let steps = u16::from(most - self.short);
         let mut last = self.short;
@@ -203,6 +226,7 @@ impl Search {
                 last = hops;
             }
         }
+        let patience = if self.enough.is_none() { patience.max(FIRST) } else { patience };
         (self.began, self.until) = (now, now + patience);
         Ok(false)
     }
@@ -277,6 +301,8 @@ enum Step {
         since: Option<u64>,
         hops: i32,
         begun: u64,
+        /// As it may get lost too early, it goes out until so many were sent again.
+        again: u32,
     },
 }
 
@@ -289,30 +315,57 @@ pub enum Next {
 }
 
 /// How far servers are away, by both ends of a connection, and since when that is known.
-#[derive(Default)]
 pub struct Distances {
     list: Vec<((IpAddr, IpAddr), Option<u8>, u64)>,
     is_wrong: bool,
+    /// What to take for a distance that nobody knows.
+    guess: u8,
+    /// More were too many.
+    most: u8,
+}
+
+impl Default for Distances {
+    fn default() -> Self {
+        Self { list: Vec::new(), is_wrong: false, guess: GUESS, most: u8::MAX }
+    }
 }
 
 /// Milliseconds for which a distance is good.
 const FRESH: u64 = 3_600_000;
+/// The same if nobody has found out.
+const UNKNOWN: u64 = 30_000;
 
 impl Distances {
     pub fn get(&mut self, ends: (IpAddr, IpAddr), now: u64) -> Option<Option<u8>> {
-        self.list.retain(|(.., since)| now < since + FRESH);
+        self.list.retain(|(_, hops, since)| now < since + if hops.is_some() { FRESH } else { UNKNOWN });
         self.list.iter().find(|(other, ..)| *other == ends).map(|(_, hops, _)| *hops)
     }
 
     pub fn put(&mut self, ends: (IpAddr, IpAddr), hops: Option<u8>, now: u64) {
         self.list.retain(|(other, ..)| *other != ends);
         self.list.push((ends, hops, now));
+        // On another day the way there is about as long.
+        if let Some(hops) = hops.filter(|hops| *hops > 0 && *hops <= USUAL) {
+            self.guess = hops;
+        }
     }
 
-    /// Our packet has reached the server, so nothing of what is known about it is right, not even what the user says.
-    pub fn forget(&mut self, ends: (IpAddr, IpAddr)) {
+    /// After how many routers our packet ends.
+    pub fn choose(&self, known: Option<u8>) -> u8 {
+        known.unwrap_or(self.guess).min(self.most)
+    }
+
+    /// Perhaps our packet has reached the server, so nothing of what is known about it is sure, not even what the
+    /// user says.
+    pub fn doubt(&mut self, ends: (IpAddr, IpAddr)) {
         self.list.retain(|(other, ..)| *other != ends);
         self.is_wrong = true;
+    }
+
+    /// It has done so after so many routers.
+    pub fn is_too_far(&mut self, ends: (IpAddr, IpAddr), hops: u8) {
+        self.doubt(ends);
+        self.most = hops - 1;
     }
 }
 
@@ -323,14 +376,6 @@ pub struct Bait {
     own: SocketAddr,
     peer: SocketAddr,
     step: Step,
-    /// Why there was another way, or none.
-    pub doubts: Vec<String>,
-    /// Some of our bytes are on their way that must not arrive.
-    pub is_short: bool,
-    /// The real name is there for everyone to read.
-    pub is_open: bool,
-    /// Whether the server has said that it has got a packet of our own.
-    pub is_seen: Option<bool>,
     /// After how many routers the packet ends, if it is one like that.
     pub hops: Option<u8>,
 }
@@ -339,24 +384,14 @@ impl Bait {
     pub fn new(hello: Vec<u8>, socket: &Socket) -> Result<Self> {
         let own = socket.local_addr()?.as_socket().context("there is no address")?;
         let peer = socket.peer_addr()?.as_socket().context("there is no address")?;
-        Ok(Self {
-            hello,
-            own,
-            peer,
-            step: Step::Begin,
-            doubts: Vec::new(),
-            is_short: false,
-            is_open: false,
-            is_seen: None,
-            hops: None,
-        })
+        Ok(Self { hello, own, peer, step: Step::Begin, hops: None })
     }
 
     pub fn ends(&self) -> (IpAddr, IpAddr) {
         (self.own.ip(), self.peer.ip())
     }
 
-    /// Goes on. An error means that the connection is of no use any more. Whatever else goes wrong is in `doubts`.
+    /// Goes on. After an error the connection is of no use, as the real name does not go out without the other one.
     pub fn go_on(
         &mut self,
         plan: &Plan,
@@ -373,11 +408,10 @@ impl Bait {
                 if plan.way == Way::Short {
                     return self.stop_short(plan, socket, distances, now);
                 }
-                Ok(self.say(plan, socket, options, now)?.unwrap_or_else(|| self.give_up()))
+                self.say(plan, socket, options, now)
             }
             Step::Said { packet, enough, until, tries } => {
                 if enough.is_some_and(|enough| about.came >= enough) {
-                    self.is_seen = Some(true);
                     return Ok(self.finish());
                 }
                 if now < *until {
@@ -390,10 +424,8 @@ impl Bait {
                     self.throw(&packet, options)?;
                     return Ok(Next::Wait(now + pause.min(2)));
                 }
-                if enough.is_some() {
-                    self.doubts.push("the server does not say that it has seen the fake name".into());
-                    self.is_seen = Some(false);
-                }
+                let way = plan.way.name();
+                ensure!(enough.is_none(), "the fake name by {way} does not get through this network");
                 Ok(self.finish())
             }
             Step::Search(search) => match search.step(options, patience, now) {
@@ -401,17 +433,19 @@ impl Bait {
                 Ok(true) => {
                     let hops = search.found();
                     distances.put(self.ends(), hops, now);
-                    self.shorten(plan, socket, hops, now)
+                    self.shorten(plan, socket, distances.choose(hops), now)
                 }
-                Err(error) => {
-                    self.doubts.push(format!("asking how far the server is: {error:#}"));
-                    Ok(self.give_up())
-                }
+                Err(error) => Err(error.context("asking how far the server is")),
             },
-            Step::Lost { page, size, since, hops, begun } => {
+            Step::Lost { page, size, since, hops, begun, again } => {
                 let is_gone = about.unsent == 0 && sys::on_the_way(socket) == 0;
-                if !is_gone && now < *begun + STUCK {
+                if !is_gone {
+                    // With the real name in it, it must not go out any more.
+                    ensure!(now < *begun + STUCK, "the fake name does not leave the phone");
                     return Ok(Next::Wait(now + 1));
+                }
+                if about.again < *again && now < *begun + STUCK {
+                    return Ok(Next::Wait(now + 5));
                 }
                 let end = *since.get_or_insert(now) + SETTLE;
                 if now < end {
@@ -430,35 +464,24 @@ impl Bait {
         Next::Go(std::mem::take(&mut self.hello))
     }
 
-    fn give_up(&mut self) -> Next {
-        self.is_open = true;
-        self.finish()
-    }
-
-    /// Sends a packet of our own. None if we may not do that, or not here.
-    fn say(&mut self, plan: &Plan, socket: &Socket, options: &Options, now: u64) -> Result<Option<Next>> {
+    /// Sends a packet of our own.
+    fn say(&mut self, plan: &Plan, socket: &Socket, options: &Options, now: u64) -> Result<Next> {
         let about = About::of(socket)?;
         let trip = u64::from(about.trip / 1000);
-        match self.packet(plan.way, &plan.hello()?, socket) {
-            Ok((packet, extra)) => {
-                self.throw(&packet, options)?;
-                self.is_seen = None;
-                let enough = plan.way.is_answered().then_some(about.came + 1 + extra);
-                let (wake, until) = if enough.is_some() { ((trip / 2).max(1), 2 * trip + 60) } else { (PAUSE, PAUSE) };
-                self.step = Step::Said { packet, enough, until: now + until, tries: 1 };
-                Ok(Some(Next::Wait(now + wake)))
-            }
-            Err(error) => {
-                self.doubts.push(format!("no packet of our own: {error:#}"));
-                Ok(None)
-            }
-        }
+        let way = plan.way.name();
+        let packet = self.packet(plan.way, &plan.hello()?, socket);
+        let (packet, extra) = packet.with_context(|| format!("a fake name by {way} is not possible here"))?;
+        self.throw(&packet, options)?;
+        let enough = plan.way.is_answered().then_some(about.came + 1 + extra);
+        let (wake, until) = if enough.is_some() { ((trip / 2).max(1), 2 * trip + 60) } else { (PAUSE, PAUSE) };
+        self.step = Step::Said { packet, enough, until: now + until, tries: 1 };
+        Ok(Next::Wait(now + wake))
     }
 
     /// Does it with a packet that ends its way before the server, once it is known how far that is.
     fn stop_short(&mut self, plan: &Plan, socket: &Socket, distances: &mut Distances, now: u64) -> Result<Next> {
         match plan.hops.filter(|_| !distances.is_wrong).map(Some).or_else(|| distances.get(self.ends(), now)) {
-            Some(hops) => self.shorten(plan, socket, hops, now),
+            Some(hops) => self.shorten(plan, socket, distances.choose(hops), now),
             None => {
                 self.step = Step::Search(Search::new(self.own, self.peer));
                 Ok(Next::Wait(now))
@@ -467,38 +490,24 @@ impl Bait {
     }
 
     /// Sends the first bytes of the connection so that they do not arrive.
-    fn shorten(&mut self, plan: &Plan, socket: &Socket, hops: Option<u8>, now: u64) -> Result<Next> {
-        let hops = match hops {
-            Some(hops) if hops > 0 => hops,
-            Some(_) => {
-                self.doubts.push("the server, or someone who speaks for it, is too near".into());
-                return Ok(self.give_up());
-            }
-            None => {
-                self.doubts.push("nobody knows how far the server is".into());
-                return Ok(self.give_up());
-            }
-        };
+    fn shorten(&mut self, plan: &Plan, socket: &Socket, hops: u8, now: u64) -> Result<Next> {
+        ensure!(hops > 0, "the server, or someone who speaks for it, is too near for a fake name by ttl");
         let fake = plan.hello()?;
-        let Some(hello) = cut(&self.hello, fake.len()) else {
-            self.doubts.push("the fake name is too long for our first words".into());
-            return Ok(self.give_up());
-        };
+        let hello = cut(&self.hello, fake.len()).context("the fake name is too long for our first words")?;
         let is_v6 = self.peer.is_ipv6();
         let usual = limit_of(socket, is_v6)?;
         let page = Page::new(&fake)?;
         limit(socket, is_v6, hops.into())?;
         if let Err(error) = page.send(socket, fake.len()) {
             limit(socket, is_v6, usual)?;
-            // Some of it may be there already.
-            ensure!(About::of(socket)?.flying == 0, "sending the fake name: {error}");
-            self.doubts.push(format!("sending the fake name: {error}"));
-            return Ok(self.give_up());
+            return Err(error).context("sending the fake name");
         }
         self.hello = hello;
-        (self.is_short, self.is_seen) = (true, None);
         self.hops = Some(hops);
-        self.step = Step::Lost { page, size: fake.len(), since: None, hops: usual, begun: now };
+        let about = About::of(socket)?;
+        let is_bad = about.again > 0 || 2 * u64::from(about.trip / 1000) + 60 >= SLOW;
+        let again = about.again + u32::from(is_bad);
+        self.step = Step::Lost { page, size: fake.len(), since: None, hops: usual, begun: now, again };
         Ok(Next::Wait(now + 1))
     }
 
@@ -553,7 +562,7 @@ impl Bait {
         Ok((packet, u32::from(!is_quiet)))
     }
 
-    fn throw(&mut self, packet: &[u8], options: &Options) -> Result<()> {
+    fn throw(&self, packet: &[u8], options: &Options) -> Result<()> {
         let send = || -> Result<()> {
             let socket = raw(self.peer)?;
             options.mark(&socket)?;
@@ -563,10 +572,7 @@ impl Bait {
             sys::send_cut(&socket, packet, packet.len(), Some(&place))?.context("there is no room for it")?;
             Ok(())
         };
-        if let Err(error) = send() {
-            self.doubts.push(format!("sending the fake name: {error:#}"));
-        }
-        Ok(())
+        send().context("sending the fake name")
     }
 }
 
@@ -675,7 +681,7 @@ mod tests {
         assert!(hello.len() < 1200, "{}", hello.len());
     }
 
-    /// With the rights of root there is a packet in front of it, without them there is none.
+    /// With the rights of root there is a packet in front of them, without those the real name does not go out.
     #[test]
     fn the_server_only_gets_our_own_words() {
         let ways = ["sequence", "timestamp", "md5", "ack", "checksum"];
@@ -686,19 +692,21 @@ mod tests {
             let plan = Plan::read(&json!({"sni": "a.example.com", "way": way})).unwrap();
             let (options, mut distances) = (Options::default(), Distances::default());
             let mut bait = Bait::new(b"our own words".to_vec(), &socket).unwrap();
-            let words = (0..2000)
-                .find_map(|now| match bait.go_on(&plan, &socket, &options, &mut distances, now).unwrap() {
-                    Next::Go(words) => Some(words),
-                    Next::Wait(_) => {
+            let words = (0..2000).find_map(|now| {
+                let next = bait.go_on(&plan, &socket, &options, &mut distances, now);
+                match next {
+                    Ok(Next::Go(words)) => Some(Ok(words)),
+                    Ok(Next::Wait(_)) => {
                         std::thread::sleep(Duration::from_millis(1));
                         None
                     }
-                })
-                .unwrap();
+                    Err(error) => Some(Err(error)),
+                }
+            });
+            let words = words.unwrap();
             let is_root = unsafe { libc::geteuid() } == 0;
-            assert_eq!(bait.is_open, !is_root, "{place} {way}: {:?}", bait.doubts);
-            assert!(!is_root || bait.doubts.is_empty(), "{place} {way}: {:?}", bait.doubts);
-            assert_eq!(bait.is_seen, (is_root && plan.way.is_answered()).then_some(true), "{place} {way}");
+            assert_eq!(words.is_ok(), is_root, "{place} {way}: {words:?}");
+            let Ok(words) = words else { continue };
             (&socket).write_all(&words).unwrap();
             drop(socket);
             let mut got = Vec::new();
@@ -721,5 +729,22 @@ mod tests {
             assert_eq!(server.recv(&mut data).unwrap(), 4);
             assert_eq!(&data[..4], b"real", "{place}");
         }
+    }
+
+    #[test]
+    fn nobody_has_to_know_how_far_it_is() {
+        let ends = (IpAddr::from([10, 0, 0, 1]), IpAddr::from([10, 0, 0, 2]));
+        let mut distances = Distances::default();
+        distances.put(ends, None, 0);
+        assert_eq!((distances.get(ends, 0), distances.choose(None)), (Some(None), GUESS));
+        // Soon someone asks again.
+        assert_eq!(distances.get(ends, UNKNOWN), None);
+        distances.put(ends, Some(9), 0);
+        assert_eq!((distances.get(ends, UNKNOWN), distances.choose(None)), (Some(Some(9)), 9));
+        // What cannot be right is no example for others, and a guess that went too far is not made again.
+        distances.put(ends, Some(24), 0);
+        assert_eq!(distances.choose(None), 9);
+        distances.is_too_far(ends, 9);
+        assert_eq!((distances.get(ends, 0), distances.choose(None), distances.choose(Some(9))), (None, 8, 8));
     }
 }

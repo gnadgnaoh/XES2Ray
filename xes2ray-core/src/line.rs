@@ -335,7 +335,7 @@ impl Line {
             }
         }
         if !self.is_begun && self.veils.as_ref().is_some_and(|veils| !veils.is_empty()) {
-            if self.at.is_some_and(|at| now < at) || !self.begin(now) {
+            if self.at.is_some_and(|at| now < at) || !self.begin(now)? {
                 return problem.map_or(Ok(false), Err);
             }
             self.is_begun = true;
@@ -362,19 +362,19 @@ impl Line {
         problem.map_or(Ok(true), Err)
     }
 
-    /// Says something else first, if somebody wants that. The connection works without it, too. Returns whether that is
-    /// done.
-    fn begin(&mut self, now: Instant) -> bool {
-        let (Some(veils), Some(lure)) = (&mut self.veils, &mut self.lure) else { return true };
+    /// Says something else first, if somebody wants that. If that is not possible, the rest does not go out either.
+    /// Returns whether that is done.
+    fn begin(&mut self, now: Instant) -> io::Result<bool> {
+        let (Some(veils), Some(lure)) = (&mut self.veils, &mut self.lure) else { return Ok(true) };
         let plan = veils.plan();
-        let Some(fake) = &plan.fake else { return true };
+        let Some(fake) = &plan.fake else { return Ok(true) };
         let (socket, to) = (&self.end.socket, self.end.to.as_ref());
         let place = to.and_then(SockAddr::as_socket).unwrap_or(self.address);
         let nobody = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0);
         let own = socket.local_addr().ok().and_then(|own| own.as_socket()).unwrap_or(nobody);
         let (ends, time) = ((own.ip(), place.ip()), millis(now));
         // Only the network counts hops and sums.
-        let mut way = if self.is_inside { Way::Whole } else { fake.way };
+        let way = if self.is_inside { Way::Whole } else { fake.way };
         let mut hops = None;
         if way == Way::Short {
             let known = fake.hops.map(Some).or_else(|| fake.known.borrow_mut().get(ends, time));
@@ -393,16 +393,16 @@ impl Line {
             });
             let Some(found) = found else {
                 self.at = Some(now + Duration::from_millis(3));
-                return false;
+                return Ok(false);
             };
             lure.search = None;
-            hops = found.filter(|hops| *hops > 0);
-            if hops.is_none() {
-                note!(Debug, "{place} is too near for a fake name that ends before it, or nobody knows how far it is");
-                way = Way::Whole;
+            let found = fake.known.borrow().choose(found);
+            if found == 0 {
+                return Err(io::Error::other(format!("{place} is too near for a fake name by ttl")));
             }
+            hops = Some(found);
         }
-        let mut say = |way| -> Result<()> {
+        let mut say = || -> Result<bool> {
             let [theirs, ours] = [random::<8>()?, random::<8>()?];
             let data = match veils.first().and_then(quic::names) {
                 // The server never sees it, so it can look like the start of our own connection.
@@ -414,30 +414,40 @@ impl Line {
                 }
             };
             for _ in 0..fake.count {
-                match hops {
-                    _ if way == Way::Broken => crate::fake::throw_datagram(own, place, &data, &lure.options)?,
-                    Some(hops) => _ = sys::send_near(socket, &data, hops, place.is_ipv6(), to)?,
-                    None => _ = sys::send_cut(socket, &data, data.len(), to)?,
+                let sent = match hops {
+                    _ if way == Way::Broken => {
+                        crate::fake::throw_datagram(own, place, &data, &lure.options)?;
+                        Some(data.len())
+                    }
+                    Some(hops) => sys::send_near(socket, &data, hops, place.is_ipv6(), to)?,
+                    None => sys::send_cut(socket, &data, data.len(), to)?,
+                };
+                if sent.is_none() {
+                    // There is no room right now.
+                    return Ok(false);
                 }
             }
-            Ok(())
+            Ok(true)
         };
-        let mut result = say(way);
-        if let (Way::Broken, Err(error)) = (way, &result) {
-            note!(Debug, "no packet of our own for {place}: {error:#}");
-            way = Way::Whole;
-            result = say(way);
-        }
-        match result {
-            Ok(()) => {
-                let hops = hops.map(|hops| format!(" {hops}")).unwrap_or_default();
-                note!(Debug, "{place} has heard of {} first, by {}{hops}", fake.name, way.name());
+        match say() {
+            Ok(true) => {}
+            Ok(false) => {
+                self.at = Some(now + Duration::from_millis(3));
+                return Ok(false);
             }
-            Err(error) => note!(Warning, "{place} does not hear of {} first: {error:#}", fake.name),
+            Err(error) => {
+                // The connection may go on after some errors of the network.
+                let code = error.downcast_ref::<io::Error>().and_then(io::Error::raw_os_error);
+                let text =
+                    || io::Error::other(format!("a fake name by {} is not possible here: {error:#}", way.name()));
+                return Err(code.filter(|_| way != Way::Broken).map_or_else(text, io::Error::from_raw_os_error));
+            }
         }
+        let hops = hops.map(|hops| format!(" {hops}")).unwrap_or_default();
+        note!(Debug, "{place} has heard of {} first, by {}{hops}", fake.name, way.name());
         let pause = veils.pause();
         self.at = (pause > 0).then(|| now + Duration::from_millis(pause));
-        true
+        Ok(true)
     }
 
     /// Hands datagrams to the kernel. If it has no room, they are kept.

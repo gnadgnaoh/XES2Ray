@@ -64,8 +64,6 @@ pub fn server(place: &Site, path: &str, is_secret: bool, via: Via, options: &Opt
         veils: None,
         fake: None,
         distances: RefCell::default(),
-        flops: Cell::default(),
-        honest: Cell::default(),
         kcp: None,
         down: None,
         old_web: Cell::new(false),

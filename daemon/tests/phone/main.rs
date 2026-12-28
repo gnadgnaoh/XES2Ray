@@ -929,21 +929,31 @@ fn server_over_quic(daemon: &mut Daemon) -> Vec<Check> {
     checks
 }
 
-/// With root there is a packet with another name, for which the core needs its rights. Without root the server would
-/// have to be farther away. Then it works without.
+/// With root there is a packet with another name, for which the core needs its rights. Without them the real name does
+/// not go out either.
 fn fake_name(daemon: &mut Daemon) -> Vec<Check> {
     let mut config = config(A);
     config["outbounds"][0]["settings"]["port"] = QUIC_PORT.into();
     let sockets = config["outbounds"][0]["streamSettings"]["sockopt"].take();
     config["outbounds"][0]["streamSettings"] = with(with_a_fake_name(), json!({ "sockopt": sockets }));
     let result = daemon.start(with(plan(A), json!({ "config": config })));
-    let mut checks = vec![expect(format!("it works: {result:?}"), result.is_ok()), all_go(BROWSER, A)];
+    let mut checks = vec![expect(format!("it starts: {result:?}"), result.is_ok())];
+    checks.push(if in_vpn() {
+        let answer = BROWSER.asks(HOST, 80, Type::STREAM);
+        expect(format!("nothing gets through: {answer}"), answer != A && answer != DIRECT)
+    } else {
+        all_go(BROWSER, A)
+    });
     let home = Path::new(if in_vpn() { vpn::HOME } else { "/data/adb/xes2ray" });
     let log = || fs::read_to_string(home.join("core.txt")).unwrap_or_default();
-    let words = if in_vpn() { "there is no fake name for".to_owned() } else { format!("was shown as {FAKE_NAME}") };
+    let words = if in_vpn() {
+        "a fake name by sequence is not possible here".to_owned()
+    } else {
+        format!("was shown as {FAKE_NAME}")
+    };
     checks.extend([
         expect(format!("the core says that {words}"), eventually(|| log().contains(&words))),
-        expect("the server has seen it", !log().contains("does not say that it has seen the fake name")),
+        expect("the server has seen it", !log().contains("does not get through this network")),
         expect("back again", daemon.start(plan(A)).is_ok()),
         all_go(BROWSER, A),
     ]);

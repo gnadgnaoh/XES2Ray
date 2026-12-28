@@ -412,8 +412,6 @@ pub struct Server {
     /// gone wrong, and until when nobody tries it again.
     pub fake: Option<fake::Plan>,
     pub distances: RefCell<fake::Distances>,
-    pub flops: Cell<u8>,
-    pub honest: Cell<u64>,
     /// Where answers come from, if that is another server.
     pub down: Option<Rc<Server>>,
     /// The server speaks only HTTP/1.1.
@@ -1028,6 +1026,10 @@ fn server(outbound: &Value) -> Result<Server> {
         Some(fake) => (Some(fake), Rc::default()),
         None => (None, Mask::read(&stream["finalmask"]["tcp"])?),
     };
+    // Otherwise the real name would go out alone.
+    let is_faked = veils.as_ref().is_some_and(|plan| plan.fake.is_some());
+    ensure!(is_tcp || is_faked || fake.is_none(), "with HTTP/3 the fake name has to be fakequic in finalmask.udp");
+    ensure!(!is_tcp || !is_faked || fake.is_some(), "over TCP the fake name has to be fakehello in finalmask.tcp");
     let (fake, masks) = if is_tcp { (fake, masks) } else { (None, Rc::default()) };
     let mut options = options(sockets, "sockopt")?;
     if fake.is_some() {
@@ -1056,8 +1058,6 @@ fn server(outbound: &Value) -> Result<Server> {
         veils,
         fake,
         distances: RefCell::default(),
-        flops: Cell::default(),
-        honest: Cell::default(),
         down,
         old_web: Cell::new(old_web),
         tls: tls.map(Rc::new),

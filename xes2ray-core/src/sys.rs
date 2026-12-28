@@ -412,8 +412,7 @@ pub fn last_sign(socket: &impl AsRawFd) -> Option<u64> {
 /// What the kernel knows about a connection.
 #[derive(Clone, Copy, Debug)]
 pub struct About {
-    /// Packets that the other end has not confirmed yet, and how many of all were sent again.
-    pub flying: u32,
+    /// How many packets were sent again.
     pub again: u32,
     /// The microseconds there and back.
     pub trip: u32,
@@ -435,7 +434,7 @@ impl About {
         if (size as usize) < 37 * size_of::<u32>() {
             return Err(io::ErrorKind::Unsupported.into());
         }
-        Ok(Self { flying: about[6], again: about[25], trip: about[17], came: about[35], unsent: about[36] })
+        Ok(Self { again: about[25], trip: about[17], came: about[35], unsent: about[36] })
     }
 }
 
