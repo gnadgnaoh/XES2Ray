@@ -24,8 +24,10 @@ Lõi này viết mới từ đầu và chỉ làm phần việc của một chi�
 
 - **Đường truyền:** TCP, WebSocket, HTTPUpgrade, gRPC, XHTTP (qua HTTP/1.1, HTTP/2 và HTTP/3, đủ các kiểu, kể cả đường tải xuống riêng), mKCP và Hysteria.
 - **Bảo mật:** TLS 1.3 và 1.2 với lời chào giống trình duyệt thật, ECH, chứng chỉ gốc riêng, REALITY (kể cả ML-DSA-65), XTLS Vision và mã hóa VLESS `mlkem768x25519plus`.
-- **Ngụy trang và tắc nghẽn:** các lớp `finalmask` cho TCP và UDP (`fragment`, `sudoku`, `header-custom`, `salamander`, `noise`, nhảy cổng…), BBR, Reno và Brutal.
+- **Ngụy trang và tắc nghẽn:** các lớp `finalmask` cho TCP và UDP (`fragment`, `sudoku`, `header-custom`, `salamander`, `noise`, nhảy cổng…), fake SNI cho TLS (`fakehello`) và QUIC (`fakequic`), BBR, Reno và Brutal.
 - **Còn lại:** mux và XUDP, máy chủ nối qua máy chủ khác, máy chủ ghi trong bản ghi DNS SRV hoặc TXT, DNS qua UDP, TCP và HTTPS, có nhớ câu trả lời.
+
+Hai cách làm fake SNI cho TLS được viết mới, dựa trên ý tưởng công khai của người khác: gói sai số thứ tự của [zapret](https://github.com/bol-van/zapret), gói hết hạn giữa đường rồi gửi lại nội dung thật của [ByeDPI](https://github.com/hufrea/byedpi) và patterniha.
 
 Vài thứ rất hiếm gặp của Xray không có trong lõi: XDRIVE, ngụy trang Minecraft, đường hầm qua DNS và ICMP, TURN, `realm`, script Lua, giao thức khác VLESS. Máy chủ dùng những thứ đó sẽ được báo rõ khi thêm hoặc khi thử.
 

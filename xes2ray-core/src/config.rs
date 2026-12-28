@@ -32,7 +32,7 @@ use crate::route::{self, Names, Nets, Rule, Rules, Way};
 use crate::security::{protocols, reality, tls};
 use crate::signs::Sign;
 use crate::slab::Token;
-use crate::{crypt, dns, group, handshake, mux};
+use crate::{crypt, dns, fake, group, handshake, mux};
 use crate::{h2, kcp, pace, qpack, sys, veil};
 
 /// Where the settings of QUIC are.
@@ -408,6 +408,12 @@ pub struct Server {
     /// What connections of TCP look like from outside, and what datagrams do.
     pub masks: Rc<[Mask]>,
     pub veils: Option<Rc<veil::Plan>>,
+    /// The name that others get to read instead of the real one, how far addresses are away for that, how often it has
+    /// gone wrong, and until when nobody tries it again.
+    pub fake: Option<fake::Plan>,
+    pub distances: RefCell<fake::Distances>,
+    pub flops: Cell<u8>,
+    pub honest: Cell<u64>,
     /// Where answers come from, if that is another server.
     pub down: Option<Rc<Server>>,
     /// The server speaks only HTTP/1.1.
@@ -1018,9 +1024,17 @@ fn server(outbound: &Value) -> Result<Server> {
     let carrier = transport.http().and_then(|http| http.carrier.as_ref());
     let (is_quic, most) = (carrier.is_some(), carrier.map_or(STREAMS, Carrier::most));
     let is_tcp = !is_quic && kcp.is_none();
-    let masks = Mask::read(&stream["finalmask"]["tcp"])?;
-    let masks = if is_tcp { masks } else { Rc::default() };
+    let (fake, masks) = match fake::Plan::find(&stream["finalmask"]["tcp"])? {
+        Some(fake) => (Some(fake), Rc::default()),
+        None => (None, Mask::read(&stream["finalmask"]["tcp"])?),
+    };
+    let (fake, masks) = if is_tcp { (fake, masks) } else { (None, Rc::default()) };
     let mut options = options(sockets, "sockopt")?;
+    if fake.is_some() {
+        ensure!(tls.is_some(), "fakehello is for TLS or REALITY");
+        // Nothing may go out before it, or another way.
+        (options.fast, options.several) = (false, false);
+    }
     options.from = match text(&outbound["sendThrough"], "") {
         "" => None,
         text => Some(own_addresses(text).with_context(|| format!("sendThrough {text}"))?),
@@ -1040,6 +1054,10 @@ fn server(outbound: &Value) -> Result<Server> {
         kcp: kcp.map(Rc::new),
         masks,
         veils,
+        fake,
+        distances: RefCell::default(),
+        flops: Cell::default(),
+        honest: Cell::default(),
         down,
         old_web: Cell::new(old_web),
         tls: tls.map(Rc::new),

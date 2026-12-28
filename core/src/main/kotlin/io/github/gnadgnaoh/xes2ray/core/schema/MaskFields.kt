@@ -44,6 +44,31 @@ private val tcpLayers = Kind.Layers(
                 add("maxSplit", t("Most pieces", "Số mảnh tối đa"), Kind.Span(0..INT), hint = "0")
             },
         ),
+        Layer(
+            "fakehello", t("Fake SNI (TLS)", "Fake SNI (TLS)"),
+            t(
+                "Shows filters a TLS hello that names another site before the real one. The server never takes it, and needs no change. For TLS and REALITY over TCP. With HTTP/3 use the one for UDP.",
+                "Cho bộ lọc thấy một lời chào TLS mang tên trang khác trước lời chào thật. Máy chủ không nhận gói đó và không phải đổi gì. Dành cho TLS và REALITY qua TCP. Nếu dùng HTTP/3 thì chọn Fake SNI ở phần UDP.",
+            ),
+            fields {
+                add("sni", t("Fake SNI", "SNI giả"), Kind.Line(Checks.domain), t("A site that your network lets through", "Trang mà mạng của bạn cho qua"), basic = true, required = true)
+                add(
+                    "way", t("Way", "Cách làm"),
+                    Kind.Choice(
+                        listOf(
+                            Option(null, t("Whatever works here", "Tự chọn cách chạy được")),
+                            named("sequence", "Wrong sequence number, with root", "Sai số thứ tự gói, cần root"),
+                            named("ttl", "Short TTL, without root", "TTL ngắn, không cần root"),
+                        ),
+                    ),
+                )
+                add(
+                    "ttl", t("TTL", "TTL"), Kind.Whole(1L..255),
+                    t("Only for the way with a short TTL. It is measured if you leave it out.", "Chỉ dùng cho cách TTL ngắn. Bỏ trống thì app tự đo."),
+                    shown = { it.scope.text("way") != "sequence" },
+                )
+            },
+        ),
         Layer("sudoku", t("Sudoku", "Sudoku"), sudokuHelp, sudoku),
         Layer(
             "header-custom", t("Custom header", "Phần đầu tùy chỉnh"), customHelp,
@@ -121,6 +146,22 @@ private val udpLayers = Kind.Layers(
             },
         ),
         Layer(
+            "fakequic", t("Fake SNI (QUIC)", "Fake SNI (QUIC)"),
+            t(
+                "Starts each connection with a QUIC packet that names another site. It only fools filters that trust the first name they see. The server needs no change.",
+                "Mở đầu mỗi kết nối bằng một gói QUIC mang tên trang khác. Chỉ đánh lừa được bộ lọc tin vào tên đầu tiên nó thấy. Máy chủ không phải đổi gì.",
+            ),
+            fields {
+                add("sni", t("Fake SNI", "SNI giả"), Kind.Line(Checks.domain), t("A site that your network lets through", "Trang mà mạng của bạn cho qua"), basic = true, required = true)
+                add("count", t("How many packets", "Số gói giả"), Kind.Whole(1L..16), hint = "1")
+                add(
+                    "ttl", t("TTL", "TTL"), Kind.Whole(1L..255),
+                    t("Lets the fake packet die before it gets to the server. Not needed as a rule.", "Để gói giả hết hạn trước khi tới máy chủ. Thường không cần."),
+                )
+                add("delay", t("Pause after it", "Nghỉ sau khi gửi"), Kind.Span(0L..1000, "ms"), hint = "0")
+            },
+        ),
+        Layer(
             "mkcp-legacy", t("mKCP header", "Phần đầu mKCP"),
             t("The header and seed options of older versions.", "Tùy chọn header và seed của các bản cũ."),
             fields {
@@ -151,7 +192,7 @@ private val udpLayers = Kind.Layers(
 internal val maskFields = fields {
     add(
         "tcp", t("TCP disguise", "Ngụy trang TCP"), tcpLayers,
-        t("The first one is closest to the data. The server needs the same, except for fragment.", "Lớp đầu nằm sát dữ liệu nhất. Máy chủ phải đặt giống vậy, trừ fragment."),
+        t("The first one is closest to the data. The server needs the same, except for fragment and the fake SNI.", "Lớp đầu nằm sát dữ liệu nhất. Máy chủ phải đặt giống vậy, trừ fragment và Fake SNI."),
     )
     add("udp", t("UDP disguise", "Ngụy trang UDP"), udpLayers, t("For mKCP, Hysteria and XHTTP over HTTP/3.", "Dành cho mKCP, Hysteria và XHTTP qua HTTP/3."))
     inside("quicParams.") {

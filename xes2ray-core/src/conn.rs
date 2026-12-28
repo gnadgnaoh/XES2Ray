@@ -14,6 +14,7 @@ use socket2::{Domain, Socket, Type};
 use crate::config::{Carrier, Host, Http, Mode, Server, Transport, Via};
 use crate::core::{self, CONN, Core, FLOW, Timer};
 use crate::crypt::Refused;
+use crate::fake::{Bait, Next};
 use crate::flow::{Answer, Flow, Near, TCP};
 use crate::h1::Web;
 use crate::h3::H3;
@@ -27,7 +28,7 @@ use crate::rescue::stumble;
 use crate::route::Target;
 use crate::side::Side;
 use crate::slab::Token;
-use crate::sys::{self, Epoll, part};
+use crate::sys::{self, About, Epoll, part};
 use crate::tls::{self, Keys};
 use crate::upload::{LEAST_ROOM, RECORDS, STEP};
 use crate::vision::Vision;
@@ -44,6 +45,9 @@ const SETUP: u64 = 15_000;
 const STUCK: u64 = 4_000;
 /// How long that is remembered.
 const SMALL: u64 = 3_600_000;
+/// If the server has not understood us so often after a fake name, there is none for so long.
+const FLOPS: u8 = 3;
+const HONEST: u64 = 600_000;
 /// A connection without requests is closed after that. Nobody on the way remembers one over UDP for long.
 const UNUSED: u64 = 300_000;
 const UNUSED_QUIC: u64 = 30_000;
@@ -223,6 +227,9 @@ pub struct Conn {
     /// What stands between it and the network, as long as there is something.
     masks: Option<Box<Masks>>,
     pub phase: Phase,
+    /// Someone else's name goes first, and whether that was in packets that must not arrive.
+    bait: Option<Box<Bait>>,
+    is_fooling: bool,
     /// Addresses that were not tried yet, how many questions about more of them are open, and the one that
     /// has answered first.
     addresses: VecDeque<IpAddr>,
@@ -305,6 +312,8 @@ impl Conn {
             socket: None,
             masks: None,
             phase: Phase::Naming,
+            bait: None,
+            is_fooling: false,
             addresses: VecDeque::new(),
             questions: 0,
             repeats: 0,
@@ -793,6 +802,19 @@ fn connecting(server: &Server, address: SocketAddr) -> String {
     match server.place() {
         (Host::Name(name), port) if server.is_far => format!("connecting to {name}:{port}"),
         _ => format!("connecting to {address}"),
+    }
+}
+
+impl Server {
+    /// A fake name has got in the way of a connection.
+    fn has_flopped(&self, now: u64) {
+        self.flops.set(self.flops.get() + 1);
+        if self.flops.get() >= FLOPS {
+            let minutes = HONEST / 60_000;
+            note!(Warning, "fake names do not work with {}, so there are none for {minutes} minutes", self.tag);
+            self.flops.set(0);
+            self.honest.set(now + HONEST);
+        }
     }
 }
 
@@ -1618,13 +1640,81 @@ impl Core {
         conn.small |= self.now < server.small.get();
         let mut hello = Vec::new();
         conn.phase = Phase::Handshake(Box::new(Exchange::new(config, conn.small, &mut hello)?));
+        conn.is_fooling = false;
+        // Whoever carries our connection to the server gets to see all of it anyway.
+        if server.fake.is_some() && server.via == Via::Net && self.now >= server.honest.get() {
+            conn.bait = Some(Box::new(Bait::new(hello, conn.socket()?)?));
+            return self.fool(conn);
+        }
         conn.push(&hello);
-        if !conn.small && !config.is_reality() {
+        self.expect(conn);
+        Ok(())
+    }
+
+    /// Goes on with the name that others are to read. Our own first words come after it.
+    fn fool(&mut self, conn: &mut Conn) -> Result<()> {
+        let server = conn.server.clone();
+        let (Some(bait), Some(plan), Some(socket)) = (&mut conn.bait, &server.fake, &conn.socket) else {
+            return Ok(());
+        };
+        let next = bait.go_on(plan, socket, &server.options, &mut server.distances.borrow_mut(), self.now)?;
+        for doubt in bait.doubts.drain(..) {
+            note!(Debug, "a fake name for {}: {doubt}", server.tag);
+        }
+        match next {
+            Next::Wait(at) => {
+                (conn.then, conn.timer.wake) = (at, at);
+                self.arm(&mut conn.timer, CONN, conn.token);
+            }
+            Next::Go(hello) => {
+                conn.is_fooling = bait.is_short;
+                if bait.is_open {
+                    note!(Warning, "there is no fake name for {} here, so others can read the real one", server.tag);
+                } else {
+                    note!(Debug, "{} was shown as {} after {} ms", server.tag, plan.name, self.now - conn.since);
+                }
+                conn.bait = None;
+                conn.push(&hello);
+                self.expect(conn);
+            }
+        }
+        Ok(())
+    }
+
+    /// The server has said something for the first time, or nothing. If our fake name has reached it, that makes no
+    /// sense to anyone, and the next one must not go so far. Returns whether there is another connection for that.
+    fn is_too_far(&mut self, conn: &mut Conn) -> Result<bool> {
+        let server = conn.server.clone();
+        let Some(socket) = &conn.socket else { return Ok(false) };
+        if !conn.is_fooling || conn.heard != 0 || About::of(socket)?.again > 0 {
+            return Ok(false);
+        }
+        let ends = (socket.local_addr()?.as_socket(), socket.peer_addr()?.as_socket());
+        let (Some(own), Some(peer)) = ends else { return Ok(false) };
+        note!(Debug, "{} has got the fake name, so there is another connection", server.tag);
+        server.distances.borrow_mut().forget((own.ip(), peer.ip()));
+        server.has_flopped(self.now);
+        self.start_over(conn)?;
+        Ok(true)
+    }
+
+    /// Takes another connection to the same address.
+    fn start_over(&mut self, conn: &mut Conn) -> Result<()> {
+        (conn.socket, conn.masks, conn.out) = (None, None, Vec::new());
+        conn.addresses.extend(conn.address);
+        conn.phase = Phase::Connecting(Vec::new());
+        self.next_try(conn)
+    }
+
+    /// If the server says nothing to our first words, there will be others.
+    fn expect(&mut self, conn: &mut Conn) {
+        (conn.then, conn.timer.wake) = (0, 0);
+        let is_reality = conn.server.tls.as_ref().is_some_and(|config| config.is_reality());
+        if !conn.small && !is_reality {
             conn.then = self.now + STUCK + conn.masks.as_ref().map_or(0, |masks| masks.time());
             conn.timer.wake = conn.then;
             self.arm(&mut conn.timer, CONN, conn.token);
         }
-        Ok(())
     }
 
     /// Goes on with the handshake of TLS.
@@ -1639,6 +1729,9 @@ impl Core {
         }
         let Phase::Handshake(exchange) = mem::replace(&mut conn.phase, Phase::Ready) else { return Ok(()) };
         let done = exchange.finish()?;
+        if conn.is_fooling {
+            conn.server.flops.set(0);
+        }
         self.agree(conn, done.protocol.as_deref())?;
         ensure!(conn.vision.is_none() || !done.keys.is_old(), "Vision needs TLS 1.3, which the server does not know");
         note!(Debug, "TLS with {} is ready after {} ms", conn.server.tag, self.now - conn.since);
@@ -1802,6 +1895,9 @@ impl Core {
                 conn.readable = false;
                 break;
             };
+            if self.is_too_far(conn)? {
+                break;
+            }
             ensure!(count > 0, "the server has closed the connection during the handshake");
             conn.heard = self.now + self.asleep;
             let Phase::Handshake(exchange) = &mut conn.phase else { break };
@@ -1824,6 +1920,10 @@ impl Core {
     /// The moment has come for which a connection has waited.
     fn is_time(&mut self, conn: &mut Conn) -> Result<()> {
         match conn.phase {
+            Phase::Handshake(_) if conn.bait.is_some() => self.fool(conn),
+            Phase::Handshake(_) if conn.is_fooling && conn.heard == 0 => {
+                bail!("the server says nothing after a fake name")
+            }
             Phase::Handshake(_) if conn.heard == 0 && !conn.small => {
                 note!(
                     Info,
@@ -1832,10 +1932,7 @@ impl Core {
                 );
                 conn.small = true;
                 conn.server.small.set(self.now + SMALL);
-                (conn.socket, conn.masks, conn.out) = (None, None, Vec::new());
-                conn.addresses.extend(conn.address);
-                conn.phase = Phase::Connecting(Vec::new());
-                self.next_try(conn)
+                self.start_over(conn)
             }
             Phase::Open if conn.held => {
                 let server = conn.server.clone();
@@ -1912,6 +2009,9 @@ impl Core {
             }
             if let (Phase::Handshake(_), Some(config)) = (&conn.phase, &conn.server.tls) {
                 config.forget();
+            }
+            if conn.is_fooling {
+                conn.server.has_flopped(self.now);
             }
         }
         conn.say_goodbye();

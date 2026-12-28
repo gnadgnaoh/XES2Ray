@@ -85,6 +85,28 @@ class VlessLinkTest {
     }
 
     @Test
+    fun `a fake SNI of other apps becomes finalmask`() {
+        fun masks(query: String): Any? {
+            val server = VlessLink.read("vless://$ID@a.example.com:443?type=xhttp&security=tls&sni=b.example.com&$query")
+            assertEquals(emptyMap<String, String>(), server.extras)
+            assertEquals(emptyList<Any>(), problemsOf(server.outbound))
+            return server.outbound.getValue("streamSettings").jsonObject["finalmask"]
+        }
+        assertEquals(
+            jsonOf("""{"tcp":[{"type":"fakehello","settings":{"sni":"c.example.com","way":"ttl","ttl":5}}]}"""),
+            masks("alpn=h2&spoof=c.example.com&spoofMethod=decoy222&spoofCount=1&spoofTTL=5"),
+        )
+        assertEquals(
+            jsonOf("""{"tcp":[{"type":"fakehello","settings":{"sni":"c.example.com"}}]}"""),
+            masks("alpn=h2&spoof=c.example.com&spoofMethod=wrong-sequence"),
+        )
+        assertEquals(
+            jsonOf("""{"udp":[{"type":"fakequic","settings":{"sni":"c.example.com"}}]}"""),
+            masks("alpn=h3&spoof=c.example.com&spoofMethod=decoy222&spoofCount=1&spoofTTL=5"),
+        )
+    }
+
+    @Test
     fun `allowInsecure is dropped with a note`() {
         val server = VlessLink.read("vless://$ID@a.example.com:443?type=tcp&security=tls&allowInsecure=1&foo=bar")
         assertEquals(1, server.notes.size)

@@ -141,6 +141,22 @@ private fun conflicts(outbound: JsonObject): List<Problem> = buildList {
             "brutal is for Hysteria. With XHTTP choose force-brutal, bbr or reno", "brutal chỉ dành cho Hysteria. Với XHTTP hãy chọn force-brutal, bbr hoặc reno",
         )
     }
+    val tcpLayers = (stream.at("finalmask.tcp") as? JsonArray).orEmpty().map { (it as? JsonObject)?.text("type") }
+    if ("fakehello" in tcpLayers) {
+        if (tcpLayers.size > 1) {
+            bad("mask", "streamSettings.finalmask.tcp", "The fake SNI cannot be together with other layers", "Fake SNI không dùng chung với lớp khác")
+        }
+        if (security == "none" && network !in setOf("kcp", "hysteria")) {
+            bad("mask", "streamSettings.finalmask.tcp", "The fake SNI needs TLS or REALITY", "Fake SNI cần có TLS hoặc REALITY")
+        }
+    }
+    val udpLayers = (stream.at("finalmask.udp") as? JsonArray).orEmpty().map { (it as? JsonObject)?.text("type") }
+    if ("fakequic" in udpLayers && udpLayers.dropWhile { it != "fakequic" }.drop(1).any { it != "udphop" }) {
+        bad(
+            "mask", "streamSettings.finalmask.udp", "Only port hopping can come after the fake SNI",
+            "Sau Fake SNI chỉ có thể là Nhảy cổng, các lớp khác phải đứng trước",
+        )
+    }
     if (stream.at("sockopt.happyEyeballs.tryDelayMs") != null && stream.text("sockopt.domainStrategy") == null) {
         bad(
             "socket", "streamSettings.sockopt.domainStrategy", "Racing addresses needs a resolving choice other than AsIs",

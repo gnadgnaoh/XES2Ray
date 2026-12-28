@@ -18,6 +18,7 @@ mod dns;
 mod doh;
 mod download;
 mod ech;
+mod fake;
 mod flow;
 mod group;
 mod grpc;

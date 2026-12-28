@@ -71,6 +71,8 @@ class UpstreamFieldsTest {
     @Test
     fun `every field is an option of Xray`() {
         val unknown = editor.keys.filterNot { path ->
+            // Only our core has these.
+            path.startsWith("streamSettings.finalmask.udp.fakequic.") || path.startsWith("streamSettings.finalmask.tcp.fakehello.") ||
             path in upstream || upstream.any { path.startsWith("$it.") } || (path in whole && upstream.any { it.startsWith("$path.") })
         }
         assertEquals(emptyList<String>(), unknown)

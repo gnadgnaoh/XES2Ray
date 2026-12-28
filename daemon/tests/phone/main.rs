@@ -34,9 +34,9 @@ use socket2::Type;
 use app::{ADDRESS, App, Line, Sniffer, TEXT, closing, fresh_name, meanwhile};
 use daemon::{Daemon, processes};
 use world::{
-    Groups, Permissions, Phone, QUESTION, QUIC_PORT, SERVER, default_network, families, freeze_server, has_ipv6,
-    inside, is_since, kernel, leave_network, netd_starts, offers_bbr, output, over_quic, packages, renumber, run,
-    share_network, traces,
+    FAKE_NAME, Groups, Permissions, Phone, QUESTION, QUIC_PORT, SERVER, default_network, families, freeze_server,
+    has_ipv6, inside, is_since, kernel, leave_network, netd_starts, offers_bbr, output, over_quic, packages, renumber,
+    run, share_network, traces, with_a_fake_name,
 };
 
 /// Addresses the proxy server connects from, for the two servers a and b.
@@ -212,6 +212,7 @@ fn everything(test: &mut Test) {
     test.section("a config that the core does not know", bad_config);
     test.section("a plan of an older version", old_plan);
     test.section("a server over QUIC", server_over_quic);
+    test.section("a fake name", fake_name);
     test.section("another config", another_config);
     test.section("another network", another_network);
     if !in_vpn() {
@@ -925,6 +926,27 @@ fn server_over_quic(daemon: &mut Daemon) -> Vec<Check> {
     move_to(daemon, "rmnet0");
     daemon.wait_for(|daemon| daemon.status()["interface"] == "rmnet0");
     checks.extend([all_go(BROWSER, A), expect("back again", daemon.start(plan(A)).is_ok()), all_go(BROWSER, A)]);
+    checks
+}
+
+/// With root there is a packet with another name, for which the core needs its rights. Without root the server would
+/// have to be farther away. Then it works without.
+fn fake_name(daemon: &mut Daemon) -> Vec<Check> {
+    let mut config = config(A);
+    config["outbounds"][0]["settings"]["port"] = QUIC_PORT.into();
+    let sockets = config["outbounds"][0]["streamSettings"]["sockopt"].take();
+    config["outbounds"][0]["streamSettings"] = with(with_a_fake_name(), json!({ "sockopt": sockets }));
+    let result = daemon.start(with(plan(A), json!({ "config": config })));
+    let mut checks = vec![expect(format!("it works: {result:?}"), result.is_ok()), all_go(BROWSER, A)];
+    let home = Path::new(if in_vpn() { vpn::HOME } else { "/data/adb/xes2ray" });
+    let log = || fs::read_to_string(home.join("core.txt")).unwrap_or_default();
+    let words = if in_vpn() { "there is no fake name for".to_owned() } else { format!("was shown as {FAKE_NAME}") };
+    checks.extend([
+        expect(format!("the core says that {words}"), eventually(|| log().contains(&words))),
+        expect("the server has seen it", !log().contains("does not say that it has seen the fake name")),
+        expect("back again", daemon.start(plan(A)).is_ok()),
+        all_go(BROWSER, A),
+    ]);
     checks
 }
 

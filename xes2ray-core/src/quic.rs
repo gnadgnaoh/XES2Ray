@@ -24,8 +24,10 @@ use ring::aead::quic::{AES_128, AES_256, CHACHA20, HeaderProtectionKey};
 use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::hmac::{self, HMAC_SHA256};
 
+use crate::browsers;
 use crate::config::Carrier;
-use crate::handshake::{self, Handshake, Progress};
+use crate::handshake::{self, Handshake, Progress, random};
+use crate::hello::{Hello, Wish};
 use crate::line::{self, Line};
 use crate::pace::Pace;
 use crate::sniff::{self, Reader};
@@ -161,6 +163,45 @@ fn first_keys(id: &[u8], news: &Rc<News>) -> Keys {
     let suite = Suite::find(0x1301).expect("a way that every server knows");
     let secret = suite.extract(&Secret::new(&sniff::SALT), id);
     keys(&suite, &suite.derive(&secret, "client in", &[]), &suite.derive(&secret, "server in", &[]), news)
+}
+
+/// The shortest datagram in which a server takes the first packet of a connection.
+const LEAST_FIRST: usize = 1200;
+
+/// The first packet of a connection that nobody goes on with, to a server with this name. Whoever looks for names
+/// on the way finds this one. All of it is in one packet, as not everyone puts several together.
+pub fn fake(name: &str) -> Result<Vec<u8>> {
+    let [theirs, ours] = [random::<8>()?, random::<8>()?];
+    // What Chrome says, but for our number. That one is not empty, so that an answer is not taken for one to the
+    // real connection.
+    let mut parameters = vec![0x0f, ours.len() as u8];
+    parameters.extend_from_slice(&ours);
+    parameters.extend_from_slice(
+        b"\x01\x04\x80\x00\x75\x30\x03\x02\x45\xc0\x04\x04\x80\xf0\x00\x00\x05\x04\x80\x60\x00\x00\x06\x04\x80\x60\x00\x00\
+          \x07\x04\x80\x60\x00\x00\x08\x02\x40\x64\x09\x02\x40\x67\x20\x04\x80\x01\x00\x00",
+    );
+    let wish = Wish { name: Some(name), protocols: &["h3".to_owned()], is_small: true, is_modest: true };
+    let hello = Hello::new(&browsers::quic(), wish, Some(parameters))?.0.write(None)?;
+
+    let mut packet = vec![0xc0, 0, 0, 0, 1, theirs.len() as u8];
+    packet.extend_from_slice(&theirs);
+    packet.push(ours.len() as u8);
+    packet.extend_from_slice(&ours);
+    // There is no token. The length has two bytes, and the number of the packet, which is 0, one.
+    let start = packet.len() + 3;
+    packet.push(0);
+    packet.extend_from_slice(&(0x4000 | (LEAST_FIRST - start) as u16).to_be_bytes());
+    packet.push(0);
+    let head = packet.len();
+    packet.extend_from_slice(&[6, 0]);
+    packet.extend_from_slice(&(0x4000 | hello.len() as u16).to_be_bytes());
+    packet.extend_from_slice(&hello);
+    ensure!(packet.len() + TAG <= LEAST_FIRST, "the name is too long for one packet");
+    packet.resize(LEAST_FIRST, 0);
+    let keys = first_keys(&theirs, &Rc::default());
+    keys.packet.local.encrypt(0, &mut packet, head);
+    keys.header.local.encrypt(start, &mut packet);
+    Ok(packet)
 }
 
 /// Whether a server asks us to begin again, and has seen `id` in what we have sent. `packet` ends with the proof.
@@ -791,6 +832,19 @@ mod tests {
         let head = hex("c300000001088394c8f03e5157080000449e00000002");
         let packet = close(&*keys.header.local, &*keys.packet.local, (2, 18), &head, &body[..1162]);
         assert_eq!(packet[..38], hex("c000000001088394c8f03e5157080000449e7b9aec34d1b1c98dd7689fb8ec11d242b123dc9b"));
+    }
+
+    #[test]
+    fn a_fake_tells_its_name() {
+        let packet = fake("www.example.com").unwrap();
+        assert_eq!(packet.len(), LEAST_FIRST);
+        assert!(sniff::is_quic(&packet));
+        let found = sniff::Quic::default().add(&packet);
+        assert!(matches!(found, sniff::Found::Name(name) if *name == *"www.example.com"));
+        assert_ne!(packet, fake("www.example.com").unwrap());
+        // The longest name that there is.
+        let longest = format!("{0}.{0}.{0}.{1}", "a".repeat(63), "a".repeat(61));
+        assert_eq!((longest.len(), fake(&longest).unwrap().len()), (253, LEAST_FIRST));
     }
 
     #[test]

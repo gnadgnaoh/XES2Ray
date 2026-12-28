@@ -136,6 +136,13 @@ pub fn set_bytes(socket: &impl AsRawFd, level: i32, name: i32, value: &[u8]) -> 
     if result < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
+/// Reads an option of a socket that is a number.
+pub fn get(socket: &impl AsRawFd, level: i32, name: i32) -> io::Result<i32> {
+    let (mut value, mut size) = (0i32, size_of::<i32>() as libc::socklen_t);
+    let result = unsafe { libc::getsockopt(socket.as_raw_fd(), level, name, (&raw mut value).cast(), &mut size) };
+    if result < 0 { Err(io::Error::last_os_error()) } else { Ok(value) }
+}
+
 /// Wakes us only when at least this much has come in.
 pub fn least(socket: &impl AsRawFd, count: i32) {
     let _ = set(socket, libc::SOL_SOCKET, libc::SO_RCVLOWAT, &count);
@@ -351,6 +358,33 @@ pub fn send_cut(
     check(|| unsafe { libc::sendmsg(to.as_raw_fd(), &message, libc::MSG_NOSIGNAL) })
 }
 
+/// Sends a datagram that no more than `hops` routers hand on.
+pub fn send_near(
+    to: &impl AsRawFd,
+    data: &[u8],
+    hops: u8,
+    is_v6: bool,
+    place: Option<&socket2::SockAddr>,
+) -> io::Result<Option<usize>> {
+    let mut parts = [part(data)];
+    let mut control = [0u64; 4];
+    let mut message: libc::msghdr = unsafe { mem::zeroed() };
+    (message.msg_iov, message.msg_iovlen) = (parts.as_mut_ptr(), 1);
+    if let Some(place) = place {
+        (message.msg_name, message.msg_namelen) = (place.as_ptr().cast_mut().cast(), place.len());
+    }
+    message.msg_control = control.as_mut_ptr().cast();
+    message.msg_controllen = unsafe { libc::CMSG_SPACE(size_of::<i32>() as u32) } as _;
+    unsafe {
+        let head = &mut *libc::CMSG_FIRSTHDR(&message);
+        (head.cmsg_level, head.cmsg_type) =
+            if is_v6 { (libc::SOL_IPV6, libc::IPV6_HOPLIMIT) } else { (libc::SOL_IP, libc::IP_TTL) };
+        head.cmsg_len = libc::CMSG_LEN(size_of::<i32>() as u32) as _;
+        libc::CMSG_DATA(head).cast::<i32>().write_unaligned(hops.into());
+    }
+    check(|| unsafe { libc::sendmsg(to.as_raw_fd(), &message, libc::MSG_NOSIGNAL) })
+}
+
 /// How much has come in that nobody has read yet.
 pub fn available(socket: &impl AsRawFd) -> usize {
     let mut count: libc::c_int = 0;
@@ -373,6 +407,68 @@ pub fn last_sign(socket: &impl AsRawFd) -> Option<u64> {
         libc::getsockopt(socket.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_INFO, about.as_mut_ptr().cast(), &mut size)
     };
     (result == 0 && size as usize >= 15 * size_of::<u32>()).then(|| about[14].into())
+}
+
+/// What the kernel knows about a connection.
+#[derive(Clone, Copy, Debug)]
+pub struct About {
+    /// Packets that the other end has not confirmed yet, and how many of all were sent again.
+    pub flying: u32,
+    pub again: u32,
+    /// The microseconds there and back.
+    pub trip: u32,
+    /// How many packets have come in.
+    pub came: u32,
+    /// Bytes that were not sent yet.
+    pub unsent: u32,
+}
+
+impl About {
+    pub fn of(socket: &impl AsRawFd) -> io::Result<Self> {
+        let mut about = [0u32; 40];
+        let mut size = size_of_val(&about) as libc::socklen_t;
+        let (level, name) = (libc::IPPROTO_TCP, libc::TCP_INFO);
+        let result = unsafe { libc::getsockopt(socket.as_raw_fd(), level, name, about.as_mut_ptr().cast(), &mut size) };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (size as usize) < 37 * size_of::<u32>() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        Ok(Self { flying: about[6], again: about[25], trip: about[17], came: about[35], unsent: about[36] })
+    }
+}
+
+/// How much memory packets have that the network card is not done with.
+pub fn on_the_way(socket: &impl AsRawFd) -> u32 {
+    const SO_MEMINFO: i32 = 55;
+    let mut about = [0u32; 9];
+    let mut size = size_of_val(&about) as libc::socklen_t;
+    let at = about.as_mut_ptr().cast();
+    // An older kernel does not say it.
+    unsafe { libc::getsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, SO_MEMINFO, at, &mut size) };
+    about[2]
+}
+
+/// The numbers of the next byte in both directions of a connection, first the one that we send. Only root may know
+/// them. Also returns whether nothing was sent for that: older kernels ask the other end for an answer.
+pub fn places(socket: &impl AsRawFd) -> io::Result<(u32, u32, bool)> {
+    const TCP_REPAIR: i32 = 19;
+    const TCP_REPAIR_QUEUE: i32 = 20;
+    const TCP_QUEUE_SEQ: i32 = 21;
+    let tell = |name, value: i32| set(socket, libc::IPPROTO_TCP, name, &value);
+    tell(TCP_REPAIR, 1)?;
+    let place = |queue| -> io::Result<u32> {
+        tell(TCP_REPAIR_QUEUE, queue)?;
+        Ok(get(socket, libc::IPPROTO_TCP, TCP_QUEUE_SEQ)? as u32)
+    };
+    let places = place(2).and_then(|sent| Ok((sent, place(1)?)));
+    // It must not stay like this, or nothing would ever be sent again.
+    let is_quiet = tell(TCP_REPAIR, -1).is_ok();
+    if !is_quiet {
+        tell(TCP_REPAIR, 0)?;
+    }
+    places.map(|(sent, heard)| (sent, heard, is_quiet))
 }
 
 /// Gives memory back to the kernel. After that there are zeros in it.

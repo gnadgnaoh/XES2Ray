@@ -107,7 +107,12 @@ object VlessLink {
                 "security" to security,
                 transport,
                 secured ?: ("" to null),
-                "finalmask" to (masks ?: if (type.endsWith("kcp")) oldKcpMasks(of("headerType"), of("seed"), webHost) else null),
+                "finalmask" to when {
+                    masks != null -> masks
+                    type.endsWith("kcp") -> oldKcpMasks(of("headerType"), of("seed"), webHost)
+                    secured != null -> of("spoof")?.let { fakeName(it, of("spoofMethod"), of("spoofCount"), of("spoofTTL"), query["alpn"]?.trim() == "h3") }
+                    else -> null
+                },
             ),
         )
         val tidied = tidy(outbound)
@@ -195,6 +200,17 @@ object VlessLink {
             kind?.let { json("type" to "mkcp-legacy", "settings" to json("header" to it, "value" to host.takeIf { kind == "dns" })) },
         )
         return json("udp" to masks)
+    }
+
+    /** The fake SNI of other apps. Over QUIC there is another way for it, which only takes the name. */
+    private fun fakeName(name: String, method: String?, count: String?, ttl: String?, isQuic: Boolean): JsonObject {
+        if (isQuic) {
+            val more = count?.toIntOrNull()?.takeIf { it in 2..16 }
+            return json("udp" to listOf(json("type" to "fakequic", "settings" to json("sni" to name, "count" to more))))
+        }
+        val isShort = method == "decoy222" || method == "low-ttl"
+        val settings = json("sni" to name, "way" to "ttl".takeIf { isShort }, "ttl" to ttl?.toIntOrNull()?.takeIf { isShort && it > 0 })
+        return json("tcp" to listOf(json("type" to "fakehello", "settings" to settings)))
     }
 
     private fun hostAndPort(text: String): Pair<String, Int> {

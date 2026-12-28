@@ -13,10 +13,11 @@ use ring::digest::{SHA256, digest};
 use serde_json::Value;
 
 use crate::blake2;
-use crate::config::{hex, list, only, range, text};
+use crate::config::{hex, list, number, only, range, text};
 use crate::handshake::random;
 use crate::line::Hop;
 use crate::mask::{Dice, Piece};
+use crate::sniff;
 use crate::sudoku::Sudoku;
 use crate::tls::TAG;
 use crate::words::{self, Item, Memory, bytes};
@@ -230,9 +231,35 @@ enum Veil {
     Noise(Vec<Noise>, (u64, u64)),
 }
 
+/// First packets of QUIC with another name, for those on the way who only look at the first one.
+pub struct Fake {
+    pub name: String,
+    pub count: u64,
+    /// How many routers hand them on, if they should not get as far as the server.
+    pub hops: Option<u8>,
+    /// The milliseconds between them and the first real datagram.
+    pub pause: (u64, u64),
+}
+
+impl Fake {
+    fn read(settings: &Value) -> Result<Self> {
+        only(settings, "fakequic", &["sni", "count", "ttl", "delay"])?;
+        let name = text(&settings["sni"], "").trim_end_matches('.').to_ascii_lowercase();
+        ensure!(sniff::is_name(&name), "fakequic.sni must be the name of a site");
+        let (count, hops) = (number(&settings["count"], 1)?, number(&settings["ttl"], 0)?);
+        ensure!((1..=16).contains(&count), "fakequic.count must be between 1 and 16");
+        let hops = u8::try_from(hops).ok().context("fakequic.ttl must be between 1 and 255")?;
+        let (from, to) = range(&settings["delay"], (0, 0))?;
+        ensure!(from <= to && to <= 1000, "fakequic.delay must be at most 1000");
+        Ok(Self { name, count, hops: (hops > 0).then_some(hops), pause: (from, to) })
+    }
+}
+
 /// All masks of a server. The first one is closest to the data.
 pub struct Plan {
     veils: Vec<Veil>,
+    /// What is said before everything else. No mask changes that.
+    pub fake: Option<Fake>,
     /// Where the datagrams go, if that changes.
     pub hop: Option<Hop>,
 }
@@ -240,17 +267,19 @@ pub struct Plan {
 impl Plan {
     /// None if they look like what they are.
     pub fn read(value: &Value) -> Result<Option<Rc<Self>>> {
-        let mut made = Self { veils: Vec::new(), hop: None };
+        let mut made = Self { veils: Vec::new(), fake: None, hop: None };
         for one in list(value) {
             only(one, "finalmask.udp", &["type", "settings"])?;
             ensure!(made.hop.is_none(), "finalmask.udp: udphop must be the last one");
             let settings = &one["settings"];
             match one["type"].as_str().unwrap_or_default().to_lowercase().as_str() {
                 "udphop" => made.hop = Some(Hop::read(settings)?),
+                _ if made.fake.is_some() => bail!("finalmask.udp: only udphop can come after fakequic"),
+                "fakequic" => made.fake = Some(Fake::read(settings)?),
                 name => made.veils.push(Veil::read(name, settings)?),
             }
         }
-        Ok((!made.veils.is_empty() || made.hop.is_some()).then(|| Rc::new(made)))
+        Ok((!made.veils.is_empty() || made.fake.is_some() || made.hop.is_some()).then(|| Rc::new(made)))
     }
 
     /// How much longer a datagram gets. None if that is not always the same.
@@ -660,6 +689,12 @@ impl Veils {
         Some((data, each, pause))
     }
 
+    /// What to say before everything else, and how long to wait after that.
+    pub fn fake(&mut self) -> Option<(&Fake, u64)> {
+        let fake = self.plan.fake.as_ref()?;
+        Some((fake, self.dice.between(fake.pause)))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.queue.is_empty()
     }
@@ -870,6 +905,30 @@ mod tests {
     }
 
     #[test]
+    fn a_fake_is_outside_of_everything() {
+        let fake = json!({"type": "fakequic", "settings": {"sni": "Www.Example.com."}});
+        let other = json!({"type": "noise"});
+        let hop = json!({"type": "udphop", "settings": {"mode": "intervalLocal"}});
+        let plan = Plan::read(&json!([other, fake, hop])).unwrap().unwrap();
+        let made = plan.fake.as_ref().unwrap();
+        assert_eq!((&made.name[..], made.count, made.hops, made.pause), ("www.example.com", 1, None, (0, 0)));
+        assert_eq!(plan.growth(), Some(0));
+        assert!(Plan::read(&json!([fake, other])).is_err() && Plan::read(&json!([fake, fake])).is_err());
+        for wrong in [
+            json!({}),
+            json!({"sni": "1.2.3.4"}),
+            json!({"sni": "a b"}),
+            json!({"sni": "a.b", "count": 0}),
+            json!({"sni": "a.b", "count": 17}),
+            json!({"sni": "a.b", "ttl": 256}),
+            json!({"sni": "a.b", "delay": 1001}),
+            json!({"sni": "a.b", "name": "a.b"}),
+        ] {
+            assert!(Plan::read(&mask("fakequic", wrong.clone())).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
     fn nonsense_is_no_problem() {
         let greeting =
             json!({"mode": "standalone", "client": [{"packet": [1, 2]}], "server": [{"rand": 3, "capture": "id"}]});
@@ -909,6 +968,7 @@ mod tests {
             ("sudoku", sudoku),
             ("salamander", json!({"password": "a password", "packetSize": "512-1200"})),
             ("mkcp-legacy", json!({"header": "dns", "value": "a.b"})),
+            ("fakequic", json!({"sni": "a.b", "count": 2, "ttl": 5, "delay": "1-9"})),
         ];
         let kinds: Vec<_> = kinds.into_iter().map(|(kind, settings)| mask(kind, settings)).collect();
         for kind in &kinds {

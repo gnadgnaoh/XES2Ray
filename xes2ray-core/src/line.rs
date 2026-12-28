@@ -17,6 +17,7 @@ use crate::config::{Options, any_of, list, only, range, text};
 use crate::core::datagram_socket;
 use crate::mask::Dice;
 use crate::note;
+use crate::quic;
 use crate::route;
 use crate::sys::{self, BATCH, Batch, Epoll, SLOT};
 use crate::veil::{Plan, Veils};
@@ -160,6 +161,8 @@ pub struct Line {
     /// What it had no room for, and how large each datagram of it is.
     kept: VecDeque<(Vec<u8>, usize)>,
     veils: Option<Veils>,
+    /// Whether somebody on the way who only looks at the start has seen it already.
+    is_begun: bool,
     /// When the next ones may go.
     at: Option<Instant>,
     hops: Option<Box<Hopping>>,
@@ -192,6 +195,7 @@ impl Line {
             is_whole,
             kept: VecDeque::new(),
             veils: plan.map(|plan| Veils::new(plan, own, to, dice.roll())),
+            is_begun: false,
             at: None,
             hops: hop.zip(plan).map(|(hop, plan)| {
                 let next = now + Duration::from_secs(dice.between(hop.every));
@@ -212,6 +216,7 @@ impl Line {
             is_whole: false,
             kept: VecDeque::new(),
             veils: plan.map(|plan| Veils::new(plan, nobody, address, seed)),
+            is_begun: false,
             at: None,
             hops: None,
         }
@@ -262,6 +267,7 @@ impl Line {
         if hop.is_own || to.is_ipv6() != old.is_ipv6() {
             let end = End::open(to, &hops.options, true, self.is_whole)?;
             self.before = Some(mem::replace(&mut self.end, end));
+            self.is_begun = false;
         } else {
             self.end.to = Some(to.into());
         }
@@ -297,6 +303,10 @@ impl Line {
                 Err(error) => problem = problem.or(Some(error)),
             }
         }
+        if !self.is_begun && self.veils.as_ref().is_some_and(|veils| !veils.is_empty()) {
+            self.is_begun = true;
+            self.begin(now);
+        }
         let most = if self.cuts { CUT } else { 1 };
         while let Some(veils) = self.veils.as_mut().filter(|veils| !veils.is_empty()) {
             if self.at.is_some_and(|at| now < at) {
@@ -317,6 +327,31 @@ impl Line {
             }
         }
         problem.map_or(Ok(true), Err)
+    }
+
+    /// Says something else first, if somebody wants that. The connection works without it, too.
+    fn begin(&mut self, now: Instant) {
+        let Some((fake, pause)) = self.veils.as_mut().and_then(Veils::fake) else { return };
+        let (socket, to) = (&self.end.socket, self.end.to.as_ref());
+        let place = to.and_then(SockAddr::as_socket).unwrap_or(self.address);
+        let say = || -> Result<()> {
+            let data = quic::fake(&fake.name)?;
+            for _ in 0..fake.count {
+                match fake.hops {
+                    Some(_) if self.is_inside => bail!("only the network counts hops"),
+                    Some(hops) => sys::send_near(socket, &data, hops, place.is_ipv6(), to)?,
+                    None => sys::send_cut(socket, &data, data.len(), to)?,
+                };
+            }
+            Ok(())
+        };
+        match say() {
+            Ok(()) => note!(Debug, "{place} has heard of {} first", fake.name),
+            Err(error) => note!(Warning, "{place} does not hear of {} first: {error:#}", fake.name),
+        }
+        if pause > 0 {
+            self.at = Some(now + Duration::from_millis(pause));
+        }
     }
 
     /// Hands datagrams to the kernel. If it has no room, they are kept.
@@ -425,6 +460,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::net::UdpSocket;
+    use std::os::fd::AsRawFd;
 
     fn plan(settings: Value) -> Rc<Plan> {
         Plan::read(&json!([{"type": "udphop", "settings": settings}])).unwrap().unwrap()
@@ -459,6 +495,60 @@ mod tests {
         }
         assert_eq!(places.len(), 20);
         assert!(found[0] > 2 && found[1] > 2, "{found:?}");
+    }
+
+    #[test]
+    fn a_fake_goes_first() {
+        for (place, level, name) in
+            [("127.0.0.1:0", libc::SOL_IP, libc::IP_RECVTTL), ("[::1]:0", libc::SOL_IPV6, libc::IPV6_RECVHOPLIMIT)]
+        {
+            let server = match UdpSocket::bind(place) {
+                // Not every machine has IPv6.
+                Err(_) if place.starts_with('[') => continue,
+                server => server.unwrap(),
+            };
+            server.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            sys::set(&server, level, name, &1i32).unwrap();
+            let plan = json!([
+                {"type": "fakequic", "settings": {"sni": "www.example.com", "count": 2, "ttl": 5, "delay": 20}},
+                {"type": "udphop", "settings": {"mode": "intervalLocal", "interval": 5}},
+            ]);
+            let plan = Plan::read(&plan).unwrap().unwrap();
+            let mut now = Instant::now();
+            let address = server.local_addr().unwrap();
+            let mut line = Line::open(address, &Options::default(), Some(&plan), true, 3, now).unwrap();
+            // It is said again when everything comes from elsewhere, as that looks like a new connection.
+            for _ in 0..2 {
+                assert!(!line.send(b"data", 4, now).unwrap());
+                assert_eq!(line.deadline(), Some(now + Duration::from_millis(20)));
+                assert!(line.flush(now + Duration::from_millis(20)).unwrap());
+                assert!(line.send(b"more", 4, now + Duration::from_millis(20)).unwrap());
+                let heard = || hear(&server);
+                let (fake, hops) = heard();
+                assert!((fake.len(), hops) == (1200, 5) && crate::sniff::is_quic(&fake));
+                assert_eq!(heard(), (fake, 5));
+                let (data, usual) = heard();
+                assert!(data == b"data" && usual > 5);
+                assert_eq!(heard(), (b"more".to_vec(), usual));
+                now = line.deadline().unwrap();
+                line.tick(now);
+            }
+        }
+    }
+
+    /// The next datagram, and how many routers might still have handed it on.
+    fn hear(server: &UdpSocket) -> (Vec<u8>, i32) {
+        let (mut data, mut control) = (vec![0u8; 2000], [0u64; 8]);
+        let mut part = libc::iovec { iov_base: data.as_mut_ptr().cast(), iov_len: data.len() };
+        let mut message: libc::msghdr = unsafe { mem::zeroed() };
+        (message.msg_iov, message.msg_iovlen) = (&raw mut part, 1);
+        (message.msg_control, message.msg_controllen) = (control.as_mut_ptr().cast(), size_of_val(&control) as _);
+        let size = unsafe { libc::recvmsg(server.as_raw_fd(), &raw mut message, 0) };
+        assert!(size >= 0, "{}", io::Error::last_os_error());
+        data.truncate(size as usize);
+        let head = unsafe { libc::CMSG_FIRSTHDR(&raw const message) };
+        assert!(!head.is_null());
+        (data, unsafe { libc::CMSG_DATA(head).cast::<i32>().read_unaligned() })
     }
 
     #[test]

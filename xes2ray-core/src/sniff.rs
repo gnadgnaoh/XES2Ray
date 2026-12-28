@@ -34,6 +34,11 @@ pub fn is_front(name: &str) -> bool {
     FRONTS.contains(&name)
 }
 
+/// Whether TLS can say this name.
+pub fn is_name(text: &str) -> bool {
+    matches!(name(text.as_bytes()), Found::Name(_))
+}
+
 fn name(text: &[u8]) -> Found {
     let is_letter = |byte: &u8| byte.is_ascii_alphanumeric() || b"-_.".contains(byte);
     match std::str::from_utf8(text).map(|name| name.trim_end_matches('.')) {

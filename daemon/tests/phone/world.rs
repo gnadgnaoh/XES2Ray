@@ -27,6 +27,8 @@ pub const SERVER_NAME: &str = "server.lab.internal";
 pub const ID: &str = "00000000-0000-4000-8000-000000000001";
 /// Where server a speaks HTTP/3, too. Apps cannot reach anybody there with QUIC.
 pub const QUIC_PORT: u16 = 443;
+/// What others believe the server to be.
+pub const FAKE_NAME: &str = "fake.lab";
 
 /// A proxy server. Its connections to the internet come from addresses that end with `exit`.
 pub fn server_config(port: u16, exit: u16) -> Value {
@@ -53,7 +55,7 @@ pub fn server_config(port: u16, exit: u16) -> Value {
     })
 }
 
-/// Has the server also speak HTTP/3.
+/// Has the server also speak HTTP/3, and HTTP/2 with TLS.
 fn speak_quic(config: &mut Value) {
     let made = output(&format!("{} tls cert -domain=quic.lab -json", xray().display()));
     let certificate: Value = serde_json::from_str(&made).unwrap();
@@ -68,7 +70,9 @@ fn speak_quic(config: &mut Value) {
         "security": "tls",
         "tlsSettings": { "alpn": ["h3"], "certificates": [certificate] },
     });
-    inbounds.push(quic);
+    let mut web = quic.clone();
+    web["streamSettings"]["tlsSettings"]["alpn"] = json!(["h2"]);
+    inbounds.extend([quic, web]);
 }
 
 /// What a client needs to know for that.
@@ -81,6 +85,14 @@ pub fn over_quic() -> Value {
         "security": "tls",
         "tlsSettings": { "serverName": "quic.lab", "alpn": ["h3"], "pinnedPeerCertSha256": hash },
     })
+}
+
+/// The same over TCP, where others get to read another name first.
+pub fn with_a_fake_name() -> Value {
+    let mut settings = over_quic();
+    settings["tlsSettings"]["alpn"] = json!(["h2"]);
+    settings["finalmask"] = json!({ "tcp": [{ "type": "fakehello", "settings": { "sni": FAKE_NAME } }] });
+    settings
 }
 
 /// Processes of the proxy servers a and b.

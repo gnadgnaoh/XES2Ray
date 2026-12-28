@@ -8,6 +8,7 @@ typealias Check = (String) -> Text?
 
 object Checks {
     private val hostName = Regex("[\\p{L}\\p{N}_]([\\p{L}\\p{N}_-]*[\\p{L}\\p{N}_])?(\\.[\\p{L}\\p{N}_]([\\p{L}\\p{N}_-]*[\\p{L}\\p{N}_])?)*\\.?")
+    private val siteName = Regex("[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*\\.?")
     private val hex = Regex("[0-9a-fA-F]*")
     private val uuidForm = Regex("[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}")
     private val bandwidth = Regex("(\\d+(?:\\.\\d+)?)\\s*(b|bps|k|kb|kbps|m|mb|mbps|g|gb|gbps|t|tb|tbps)?", RegexOption.IGNORE_CASE)
@@ -19,6 +20,11 @@ object Checks {
         } else {
             Text("Must be a domain name or an IP address", "Phải là tên miền hoặc địa chỉ IP")
         }
+    }
+
+    /** The name of a site, as TLS says it. */
+    val domain: Check = {
+        if (!isIp(it) && it.length <= 253 && siteName.matches(it)) null else Text("Must be a domain name", "Phải là tên miền")
     }
 
     val uuid: Check = { if (uuidForm.matches(it)) null else Text("Must be a UUID", "Phải là UUID") }
