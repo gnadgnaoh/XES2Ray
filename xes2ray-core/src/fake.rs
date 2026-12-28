@@ -2,8 +2,8 @@
 //! ours, in a way that the server never makes anything of it:
 //!
 //! - With the rights of root, as a packet of its own that the server throws away. It repeats a place in the connection
-//!   which is already over, or it is older than what came before. Then the server says so, and we know that it has gone
-//!   all the way. Or it has a signature that nobody has asked for, confirms what was never sent, or has a wrong sum.
+//!   which is already over, is older than what came before, or confirms something from long ago. Then the server says
+//!   so, and we know that it has gone all the way. Or it has a signature that nobody has asked for, or a wrong sum.
 //!   Nobody says anything about those.
 //! - Without them, as the first bytes of the connection itself, in a packet that ends its way before the server. For
 //!   the kernel these are lost, so it sends them again, and by then our own words stand in the same memory.
@@ -63,8 +63,8 @@ pub enum Way {
     Stale,
     /// With one that has a signature.
     Signed,
-    /// With one that confirms too much.
-    Eager,
+    /// With one that confirms something from before the connection. RFC 5961 wants an answer to that.
+    Behind,
     /// With one that has a wrong sum.
     Broken,
     /// With a connection of its own that the server gets to see. Only QUIC can do that.
@@ -76,7 +76,7 @@ const WAYS: [(&str, Way); 7] = [
     ("ttl", Way::Short),
     ("timestamp", Way::Stale),
     ("md5", Way::Signed),
-    ("ack", Way::Eager),
+    ("ack", Way::Behind),
     ("checksum", Way::Broken),
     ("full", Way::Whole),
 ];
@@ -93,7 +93,7 @@ impl Way {
 
     /// Whether the server says that it has got such a packet.
     fn is_answered(self) -> bool {
-        matches!(self, Self::Past | Self::Stale)
+        matches!(self, Self::Past | Self::Stale | Self::Behind)
     }
 }
 
@@ -120,7 +120,7 @@ impl Plan {
         let name = text(&value["sni"], "").trim_end_matches('.');
         ensure!(crate::sniff::is_name(name), "fakehello.sni must be the name of a site");
         let wanted = text(&value["way"], "ttl");
-        let possible = [Way::Past, Way::Short, Way::Stale, Way::Signed, Way::Eager, Way::Broken];
+        let possible = [Way::Past, Way::Short, Way::Stale, Way::Signed, Way::Behind, Way::Broken];
         let way = Way::read(wanted, &possible).with_context(|| format!("fakehello.way {wanted} does not exist"))?;
         let hops = number(&value["ttl"], 0)?;
         ensure!(hops < 256, "fakehello.ttl is at most 255");
@@ -516,31 +516,33 @@ impl Bait {
         // Whoever may not do this gets to know it here, when nothing has happened yet.
         drop(raw(self.peer)?);
         let (sent, heard, is_quiet) = sys::places(socket)?;
+        let time = sys::time_of(socket)?;
+        ensure!(way != Way::Stale || time.is_some(), "the server does not look at the time");
         let mut extras = Vec::new();
-        match way {
-            Way::Stale => {
-                // It is ten minutes old, for a server that remembers how old the last one was.
-                let time = sys::time_of(socket)?.context("the server does not look at the time")?;
-                extras.extend_from_slice(&[1, 1, 8, 10]);
-                extras.extend_from_slice(&time.wrapping_sub(600_000).to_be_bytes());
-                extras.extend_from_slice(&[0; 4]);
-            }
-            Way::Signed => {
-                extras.extend_from_slice(&[1, 1, 19, 18]);
-                extras.extend_from_slice(&handshake::random::<16>()?);
-            }
-            _ => {}
+        if way == Way::Signed {
+            extras.extend_from_slice(&[1, 1, 19, 18]);
+            extras.extend_from_slice(&handshake::random::<16>()?);
+        }
+        if let Some(time) = time {
+            // Once both ends have agreed on it, every packet has to say the time, or nobody looks at it. An old one is
+            // ten minutes old, for a server that remembers how old the last one was.
+            let time = if way == Way::Stale { time.wrapping_sub(600_000) } else { time };
+            extras.extend_from_slice(&[1, 1, 8, 10]);
+            extras.extend_from_slice(&time.to_be_bytes());
+            extras.extend_from_slice(&[0; 4]);
         }
         // Whoever keeps track of the connection takes all but the first of them for its next bytes.
         let place = if way == Way::Past { sent.wrapping_sub(hello.len() as u32) } else { sent };
-        let confirmed = if way == Way::Eager { heard.wrapping_add(1 << 24) } else { heard };
+        // No server has a window that is this large at the start, so it does not take this for a late packet.
+        let confirmed = if way == Way::Behind { heard.wrapping_sub(1 << 24) } else { heard };
         let mut segment = Vec::with_capacity(20 + extras.len() + hello.len());
         segment.extend_from_slice(&self.own.port().to_be_bytes());
         segment.extend_from_slice(&self.peer.port().to_be_bytes());
         segment.extend_from_slice(&place.to_be_bytes());
         segment.extend_from_slice(&confirmed.to_be_bytes());
-        // It has data and confirms what has come.
-        segment.extend_from_slice(&[((20 + extras.len()) as u8 / 4) << 4, 0x18, 0xff, 0xff, 0, 0, 0, 0]);
+        // It has data and confirms what has come. A server may take data without a look at the rest if the window is
+        // the same as before, and this one hardly ever is.
+        segment.extend_from_slice(&[((20 + extras.len()) as u8 / 4) << 4, 0x18, 0xff, 0xfe, 0, 0, 0, 0]);
         segment.extend_from_slice(&extras);
         segment.extend_from_slice(hello);
         let (from, to) = self.ends();
