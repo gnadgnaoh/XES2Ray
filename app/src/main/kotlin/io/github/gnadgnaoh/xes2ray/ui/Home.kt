@@ -175,10 +175,16 @@ private fun Headline(state: ProxyState, on: Boolean, library: Library) = Column(
             listOfNotNull(nameOf(settings.mode), network, time).joinToString(" · "),
             color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyLarge,
         )
-        if (status.otherVpn != null) {
-            val way = nameOf(if (settings.mode == Mode.Bpf2socks) OtherVpn.Before else settings.otherVpn)
+        val way = nameOf(if (settings.mode == Mode.Bpf2socks) OtherVpn.Before else settings.otherVpn)
+        val together = when (status.state) {
+            Status.State.On -> t("Together with another VPN: $way", "Đang chạy cùng VPN khác: $way")
+            // Then it is as if there were no proxy.
+            Status.State.Paused -> t("The other VPN connects directly", "VPN khác đang đi thẳng, không qua XES2Ray")
+            else -> null
+        }
+        if (status.otherVpn != null && together != null) {
             Text(
-                t("Together with another VPN: $way", "Đang chạy cùng VPN khác: $way"),
+                together,
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
             )
         }

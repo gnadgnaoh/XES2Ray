@@ -352,6 +352,16 @@ class ScreensTest {
     }
 
     @Test
+    fun `another VPN is on its own while the proxy pauses`() {
+        daemon.example = Status(Status.State.Paused, device = "wlan0", kind = Status.Kind.Wifi, otherVpn = "tun0")
+        show { it.withServers() }
+        compose.runOnUiThread { model.proxy.enter(); model.proxy.switch(true) }
+        until { compose.onAllNodesWithText("VPN khác đang đi thẳng, không qua XES2Ray").fetchSemanticsNodes().isNotEmpty() }
+        assertTrue(compose.onAllNodesWithText("Đang chạy cùng VPN khác", substring = true).fetchSemanticsNodes().isEmpty())
+        picture("home-other-vpn-paused")
+    }
+
+    @Test
     fun `some networks do without the proxy`() {
         daemon.example = Status(Status.State.On, device = "wlan0", kind = Status.Kind.Wifi, wifi = "Nhà")
         show { it.withServers().copy(settings = Settings(directWifi = setOf("Quán cà phê"))) }
