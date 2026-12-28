@@ -1133,7 +1133,8 @@ fn other_vpn(daemon: &mut Daemon, kind: other::Kind) -> Vec<Check> {
     };
     // Networks without the proxy are as if there were none, and a VPN may already be there before it goes on.
     let paused = || with(plan(A), json!({ "networks": "wifi" }));
-    let result = daemon.start(paused());
+    // With bpf2socks, that VPN would connect directly until it opens another socket.
+    let result = daemon.start(if bridge() { together(A, "through") } else { paused() });
     let other = other::Vpn::open(kind);
     let status = daemon.wait_for(|daemon| daemon.status()["otherVpn"] == other::NAME);
     let mut checks = vec![
@@ -1155,7 +1156,9 @@ fn other_vpn(daemon: &mut Daemon, kind: other::Kind) -> Vec<Check> {
     // Bpf2socks takes the connections of apps before they get to the VPN, and does not see those of the kernel.
     let sent = if bridge() && kind == other::Kind::App { A } else { DIRECT };
     let (app, through, yielded) = if bridge() { (A, sent, sent) } else { (VPN, A, DIRECT) };
-    all("paused", VPN, VPN, DIRECT);
+    if !bridge() {
+        all("paused", VPN, VPN, DIRECT);
+    }
     let _ = daemon.start(together(A, "through"));
     greets();
     all("through the proxy", app, VPN, through);
@@ -1168,16 +1171,18 @@ fn other_vpn(daemon: &mut Daemon, kind: other::Kind) -> Vec<Check> {
     all("a server with a name", app, VPN, through);
     let _ = daemon.start(together(A, "yield"));
     all("past the proxy", app, VPN, yielded);
-    // Nobody remembers what applied before the pause.
-    let _ = daemon.start(paused());
-    all("paused again", VPN, VPN, DIRECT);
-    move_to(daemon, "wlan0");
-    daemon.wait_for(|daemon| daemon.status()["state"] == "on");
-    greets();
-    all("on again", app, VPN, through);
-    move_to(daemon, "rmnet0");
-    daemon.wait_for(|daemon| daemon.status()["state"] == "paused");
-    all("paused on the way", VPN, VPN, DIRECT);
+    if !bridge() {
+        // Nobody remembers what applied before the pause.
+        let _ = daemon.start(paused());
+        all("paused again", VPN, VPN, DIRECT);
+        move_to(daemon, "wlan0");
+        daemon.wait_for(|daemon| daemon.status()["state"] == "on");
+        greets();
+        all("on again", app, VPN, through);
+        move_to(daemon, "rmnet0");
+        daemon.wait_for(|daemon| daemon.status()["state"] == "paused");
+        all("paused on the way", VPN, VPN, DIRECT);
+    }
     let _ = daemon.start(together(A, "before"));
     all("the proxy comes first", A, VPN, sent);
     if !bridge() {

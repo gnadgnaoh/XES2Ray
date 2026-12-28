@@ -115,7 +115,7 @@ Muốn đăng bằng tay thì tải `packages-…` trong kết quả của `Buil
 ## Giới hạn đã biết
 
 - Chế độ VPN không chia sẻ được proxy cho máy khác qua điểm phát sóng, vì Android không cho kết nối của chúng vào VPN của app. Chế độ này cũng không biết tên Wi-Fi.
-- Khi có VPN khác, cách "VPN đi qua XES2Ray" cần máy chủ cho UDP đi qua, và chậm hơn vì mã hóa hai lần. BPF2SOCKS luôn đi trước VPN và không thấy gói tin của WireGuard trong nhân, nên không chọn cách được và WireGuard đó đi thẳng.
+- Khi có VPN khác, cách "VPN đi qua XES2Ray" cần máy chủ cho UDP đi qua, và chậm hơn vì mã hóa hai lần. BPF2SOCKS luôn đi trước VPN và không thấy gói tin của WireGuard trong nhân, nên không chọn cách được và WireGuard đó đi thẳng. App VPN đã nối từ trước khi BPF2SOCKS chạy cũng đi thẳng tới lần nối sau, vì BPF2SOCKS chỉ đổi hướng lúc app mở kết nối.
 - App tải gói đăng ký và thử máy chủ bằng kết nối thẳng. SIM hết dung lượng thì cần Wi-Fi để cập nhật gói đăng ký.
 - Wi-Fi có trang đăng nhập: hãy đăng nhập trước. Android tự kiểm tra Wi-Fi bằng kết nối thẳng, nên trang đó vẫn hiện ra được.
 - Từ Android 17, muốn dùng máy chủ nằm trong mạng nội bộ thì phải cho app quyền “Thiết bị ở gần”. App tự hỏi khi cần. Ở các chế độ dùng root, chỉ nút Thử cần quyền này.
