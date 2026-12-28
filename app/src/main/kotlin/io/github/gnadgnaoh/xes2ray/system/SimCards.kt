@@ -29,8 +29,8 @@ fun Context.simCards(): List<SimCard> {
 /** The carrier of the SIM card that a network with these [capabilities] uses, or null if it is not a mobile one. */
 fun Context.carrierOf(capabilities: NetworkCapabilities): String? {
     if (!capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return null
-    val specifier = if (Build.VERSION.SDK_INT >= 30) capabilities.networkSpecifier as? TelephonyNetworkSpecifier else null
-    return simCard(specifier?.subscriptionId ?: SubscriptionManager.getDefaultDataSubscriptionId())?.carrier
+    val id = if (Build.VERSION.SDK_INT >= 30) (capabilities.networkSpecifier as? TelephonyNetworkSpecifier)?.subscriptionId else null
+    return simCard(id ?: SubscriptionManager.getDefaultDataSubscriptionId())?.carrier
 }
 
 private fun Context.simCard(id: Int): SimCard? {
