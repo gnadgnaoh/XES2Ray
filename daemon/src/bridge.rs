@@ -135,6 +135,8 @@ pub fn clean_up(program: &Program) -> Result<()> {
     }
     sys::run(&mut command(program, "--stop"), &[], LIMIT)?;
     let _ = fs::remove_dir(PINS);
+    // Since version 1.2.8 it keeps the file by which it knows that no other one runs.
+    let _ = fs::remove_file(state::path("bpf2socks.pid.lock"));
     fs::remove_file(config_file())?;
     Ok(())
 }
