@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
@@ -142,7 +143,7 @@ private fun PowerButton(state: ProxyState, on: Boolean, onClick: () -> Unit) {
                 stateDescription = now
             },
             shape = RoundedCornerShape(corner), color = container, contentColor = content,
-        ) { Box(contentAlignment = Alignment.Center) { Icon(R.drawable.ic_power, modifier = Modifier.size(64.dp)) } }
+        ) { Box(contentAlignment = Alignment.Center) { Icon(R.drawable.ic_launcher_foreground, modifier = Modifier.requiredSize(168.dp)) } }
         AnimatedVisibility(state.wanted != null, enter = fadeIn(), exit = fadeOut()) { CircularWavyProgressIndicator(Modifier.size(192.dp)) }
     }
 }

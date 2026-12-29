@@ -3,6 +3,7 @@
 ## 1.2.1
 
 - **Biểu tượng đổi màu theo hệ thống:** nền biểu tượng ứng dụng trên Android 12+ tự đồng bộ theo màu giao diện máy (Material You).
+- **Nút bật/tắt trang chính:** dùng biểu tượng XES2Ray theo màu Material 3 đồng bộ với XESPosed.
 
 ## 1.2.0
 
