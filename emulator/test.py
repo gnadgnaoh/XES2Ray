@@ -848,6 +848,34 @@ def with_laptop(mode, laptop):
     step("the laptop notices that", GREETING not in laptop.fetch("tcp", ADDRESS))
 
 
+def removes_an_app():
+    """Since Android 17 that is when it looks at what everyone may do in the network. All of it ends if there is
+    something that it does not expect."""
+    sdk = pathlib.Path(os.environ["ANDROID_HOME"])
+    tools = max(sdk.glob("build-tools/*/aapt2")).parent
+    android = max(sdk.glob("platforms/android-*/android.jar"))
+    with tempfile.TemporaryDirectory() as work:
+        manifest, package, key = (f"{work}/{name}" for name in ("AndroidManifest.xml", "package.apk", "key"))
+        pathlib.Path(manifest).write_text(
+            '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="alt.guest">'
+            '<uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34"/>'
+            '<uses-permission android:name="android.permission.INTERNET"/>'
+            '<application android:hasCode="false"/></manifest>'
+        )
+        subprocess.run([tools / "aapt2", "link", "--manifest", manifest, "-I", android, "-o", package], check=True)
+        subprocess.run([
+            "keytool", "-genkeypair", "-keystore", key, "-storepass", "android", "-keypass", "android",
+            "-alias", "guest", "-dname", "CN=guest", "-keyalg", "RSA", "-validity", "100",
+        ], check=True)
+        subprocess.run([tools / "apksigner", "sign", "--ks", key, "--ks-pass", "pass:android", package], check=True)
+        step("another app can be installed", "Success" in adb("install", package, limit=180))
+    before = root("pidof system_server").strip()
+    print(adb("uninstall", "alt.guest", limit=60).strip())
+    time.sleep(5)
+    step("Android goes on when it is removed", before and root("pidof system_server").strip() == before, situation)
+    step("the proxy goes on, too", until(is_proxied), situation)
+
+
 def with_server_nearby(link):
     """To the phone 10.0.2.2 is this machine."""
     open_app()
@@ -863,6 +891,7 @@ def with_server_nearby(link):
     choose("Mode", "TPROXY")
     tap("Proxy")
     if step("a server nearby can be used", until(is_proxied), situation):
+        removes_an_app()
         restart_android()
         step("also when Android has started again", until(is_proxied, 90), situation)
         open_app()

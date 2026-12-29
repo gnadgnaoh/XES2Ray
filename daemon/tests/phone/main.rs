@@ -84,7 +84,7 @@ const WIFI: u32 = 101;
 const LATER: u32 = 102;
 
 /// The user that the core is.
-const CORE_USER: u32 = 8642;
+const CORE_USER: u32 = 1842;
 
 /// How connections get from the apps to the core. There is a phone for each.
 const MODES: [&str; 5] = ["tproxy", "redirect", "tun", "bpf2socks", "vpn"];
@@ -659,10 +659,14 @@ fn hotspot(daemon: &mut Daemon) -> Vec<Check> {
     ]);
     if let Some(permissions) = Permissions::open() {
         // Since Android 17 it needs the first one for that. The others are for loopback since Android 18.
-        let ours = permissions.of(8642);
+        let ours = permissions.of(CORE_USER);
         checks.push(expect(format!("the core may talk with neighbours: {ours:#b}"), ours == 0b011_0001));
         let others = permissions.of(Permissions::NEIGHBOUR);
         checks.push(expect("nobody else may do more or less than before", others == Permissions::FEW));
+        // Android ends when it finds one that is not its own.
+        let keys = permissions.keys();
+        checks.push(expect(format!("there are only Android's keys: {keys:?}"), keys == [Permissions::SHARED]));
+        permissions.forget();
     }
     if has_ipv6() {
         checks.extend([
@@ -680,8 +684,17 @@ fn hotspot(daemon: &mut Daemon) -> Vec<Check> {
         expect("with a network of its own the laptop asks the phone for a name", eventually(|| name() == PROXY_DNS)),
         laptop(A),
     ]);
+    if let Some(permissions) = Permissions::open() {
+        let keys = permissions.keys();
+        checks.push(expect(format!("no key comes back that Android has removed: {keys:?}"), keys.is_empty()));
+        permissions.remember();
+    }
     move_to(daemon, "rmnet0");
     daemon.wait_for(|daemon| daemon.status()["interface"] == "rmnet0");
+    if let Some(permissions) = Permissions::open() {
+        let may = eventually(|| permissions.of(CORE_USER) == 0b011_0001);
+        checks.push(expect("the core may talk with neighbours when Android has the key again", may));
+    }
 
     let result = daemon.start(shared(CAREFUL));
     checks.extend([

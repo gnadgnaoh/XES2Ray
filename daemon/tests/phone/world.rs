@@ -280,8 +280,10 @@ impl Permissions {
     const TABLE: &str = "/sys/fs/bpf/netd_shared/map_netd_uid_permission_chunk_map";
 
     /// Someone who has a few of them, and shares a word with the core.
-    pub const NEIGHBOUR: u32 = 8640;
+    pub const NEIGHBOUR: u32 = 1840;
     pub const FEW: u64 = 0b10;
+    /// The key of both.
+    pub const SHARED: u32 = 1;
 
     /// Everything that the kernel is told here are numbers with 64 bits, sometimes two in one.
     fn bpf(command: libc::c_int, attributes: &[u64]) -> io::Result<libc::c_int> {
@@ -298,11 +300,39 @@ impl Permissions {
         let table = unsafe { OwnedFd::from_raw_fd(Self::bpf(0, &CREATE).unwrap()) };
         let path = CString::new(Self::TABLE).unwrap();
         Self::bpf(6, &[path.as_ptr() as u64, table.as_raw_fd() as u64]).unwrap();
+        let table = Self(table);
+        table.remember();
+        // Older versions of the daemon have left this.
+        table.write(8642, 0b011_0001);
+    }
+
+    /// The value has nothing for anyone else.
+    fn write(&self, user: u32, permissions: u64) {
         let mut words = [0_u64; 128];
-        words[Self::NEIGHBOUR as usize / 9 % 128] = Self::FEW << (Self::NEIGHBOUR % 9 * 7);
-        let key = Self::NEIGHBOUR / 1152;
-        let value = [table.as_raw_fd() as u64, &raw const key as u64, words.as_ptr() as u64, 0];
-        Self::bpf(2, &value).unwrap();
+        words[user as usize / 9 % 128] = permissions << (user % 9 * 7);
+        let key = user / 1152;
+        Self::bpf(2, &[self.0.as_raw_fd() as u64, &raw const key as u64, words.as_ptr() as u64, 0]).unwrap();
+    }
+
+    pub fn remember(&self) {
+        self.write(Self::NEIGHBOUR, Self::FEW);
+    }
+
+    pub fn forget(&self) {
+        let key = Self::SHARED;
+        Self::bpf(3, &[self.0.as_raw_fd() as u64, &raw const key as u64]).unwrap();
+    }
+
+    pub fn keys(&self) -> Vec<u32> {
+        let mut keys: Vec<u32> = Vec::new();
+        let mut next = 0_u32;
+        loop {
+            let last = keys.last().map_or(0, |key| &raw const *key as u64);
+            if Self::bpf(4, &[self.0.as_raw_fd() as u64, last, &raw mut next as u64]).is_err() {
+                return keys;
+            }
+            keys.push(next);
+        }
     }
 
     /// None if the kernel is too old for that.

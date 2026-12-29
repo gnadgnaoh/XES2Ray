@@ -14,6 +14,9 @@ const BPF_MAP_DELETE_ELEM: libc::c_int = 3;
 const BPF_PROG_LOAD: libc::c_int = 5;
 const BPF_OBJ_GET: libc::c_int = 7;
 
+/// Only change what is there.
+const BPF_EXIST: u64 = 2;
+
 /// What the kernel asks a program when there is a packet.
 pub enum Question {
     /// Which of the sockets at a port gets it.
@@ -98,6 +101,13 @@ fn sizes(table: &OwnedFd) -> io::Result<[usize; 2]> {
 
 pub fn insert(table: &OwnedFd, key: &[u8], value: &[u8]) -> io::Result<()> {
     let element = Element { table: file(table), key: key.as_ptr() as u64, value: value.as_ptr() as u64, flags: 0 };
+    sys::check(call(BPF_MAP_UPDATE_ELEM, &element)).map(drop)
+}
+
+/// Changes the value of a key that is there. It never adds one.
+pub fn replace(table: &OwnedFd, key: &[u8], value: &[u8]) -> io::Result<()> {
+    let flags = BPF_EXIST;
+    let element = Element { table: file(table), key: key.as_ptr() as u64, value: value.as_ptr() as u64, flags };
     sys::check(call(BPF_MAP_UPDATE_ELEM, &element)).map(drop)
 }
 

@@ -65,6 +65,10 @@ impl Kernel {
         let gone = |rules: &[Rule]| !rules.iter().any(Rule::is_ours);
         self.stale |= self.current.is_some() && (gone(&rules) || self.without_ipv6.is_none() && gone(&rules6));
         rules.extend(rules6);
+        if self.current.is_some() {
+            // Android may have written its own again. If this does not work, `follow` has already said so.
+            let _ = permission::grant(USER);
+        }
         let mut network = Network::look(&mut self.netlink, USER, &rules)?;
         self.owners.retain(|name, _| network.vpns.iter().any(|vpn| vpn.interface == *name));
         for vpn in network.vpns.iter_mut().filter(|vpn| !vpn.in_kernel) {

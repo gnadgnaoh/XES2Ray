@@ -1,5 +1,9 @@
 # Thay đổi
 
+## 1.2.2
+
+- **Gỡ app làm máy khởi động lại giao diện, trên Android 17 có root:** XES2Ray thêm một dòng vào bảng quyền mạng của Android để lõi nói chuyện được với máy ở gần. Android không biết dòng đó, nên khi gỡ bất kỳ app nào thì hệ thống bị sập. App giờ không thêm dòng nào nữa, và tự xóa dòng mà bản cũ để lại khi bạn bật proxy.
+
 ## 1.2.1
 
 - **Biểu tượng đổi màu theo hệ thống:** nền biểu tượng ứng dụng trên Android 12+ tự đồng bộ theo màu giao diện máy (Material You).

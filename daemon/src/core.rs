@@ -29,8 +29,8 @@ use crate::tun::Packets;
 use crate::{probe, sys};
 
 /// User of the process. Android keeps no firewall rules for it because it is below 10000, and
-/// does not count it as part of an app.
-pub const USER: u32 = GROUP;
+/// does not count it as part of an app. It gives this number to nobody. `permission` needs one near that of the shell.
+pub const USER: u32 = 1842;
 
 /// Binding to the original port, transparent sockets, socket marks.
 const CAPABILITIES: [u32; 3] = [10, 12, 13];
