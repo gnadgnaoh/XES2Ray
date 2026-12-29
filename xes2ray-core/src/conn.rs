@@ -1676,12 +1676,9 @@ impl Core {
         let server = conn.server.clone();
         let Some(socket) = &conn.socket else { return Ok(false) };
         // A server that is near answers before our own words are on their way, and then it can only mean the fake name.
-        let hops = match &conn.bait {
-            Some(bait) => bait.hops.unwrap_or(0),
-            None if About::of(socket)?.again > 0 => 0,
-            None => conn.fooled,
-        };
-        if hops == 0 || conn.heard != 0 {
+        let hops = conn.bait.as_ref().map_or(conn.fooled, |bait| bait.hops.unwrap_or(0));
+        // Kernels before 4.6 do not tell enough about a connection, so nobody may ask who has no fake name.
+        if hops == 0 || conn.heard != 0 || conn.bait.is_none() && About::of(socket)?.again > 0 {
             return Ok(false);
         }
         let Some(ends) = ends_of(socket) else { return Ok(false) };

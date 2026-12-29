@@ -432,7 +432,8 @@ impl About {
             return Err(io::Error::last_os_error());
         }
         if (size as usize) < 37 * size_of::<u32>() {
-            return Err(io::ErrorKind::Unsupported.into());
+            let text = "this kernel is too old, it does not tell enough about a connection";
+            return Err(io::Error::new(io::ErrorKind::Unsupported, text));
         }
         Ok(Self { again: about[25], trip: about[17], came: about[35], unsent: about[36] })
     }
