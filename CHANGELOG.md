@@ -1,5 +1,9 @@
 # Thay đổi
 
+## 1.2.1
+
+- **Biểu tượng đổi màu theo hệ thống:** nền biểu tượng ứng dụng trên Android 12+ tự đồng bộ theo màu giao diện máy (Material You).
+
 ## 1.2.0
 
 - **Chạy cùng app VPN khác, ở các chế độ root:** có ba cách trong Cài đặt → Khi có VPN khác. "VPN đi qua XES2Ray" (mặc định): app dùng VPN, còn VPN nối tới máy chủ của nó qua XES2Ray. "Nhường VPN": app dùng VPN, VPN đi thẳng. "XES2Ray trước": app dùng XES2Ray, chỉ app bạn cho đi thẳng mới dùng VPN. Dùng được cả với WireGuard chạy trong nhân. Trang chính báo khi có VPN khác, và nói rõ khi VPN đang đi thẳng vì app tạm nghỉ ở mạng này.
