@@ -3,9 +3,11 @@
 
 use std::collections::HashMap;
 use std::process::Command;
-use std::time::Duration;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use log::{info, warn};
 
 use crate::android::{property, setting};
@@ -18,58 +20,164 @@ const CARRIERS: &str = "gsm.sim.operator.numeric";
 /// Android is slow while it starts or moves to another network.
 const PATIENCE: Duration = Duration::from_secs(5);
 
-#[derive(Default)]
+/// But nothing else can wait that long. After this the answer is looked for from time to time.
+const MOMENT: Duration = Duration::from_secs(1);
+const NEXT_LOOK: Duration = Duration::from_millis(300);
+
+/// Nobody can tell yet when Android has just started, so it is asked again after longer and longer breaks.
+const FIRST_BREAK: Duration = Duration::from_secs(2);
+const LONGEST_BREAK: Duration = Duration::from_secs(60);
+
+/// Carriers by the number that Android has for a SIM card. A card keeps it for good.
+type Cards = HashMap<u32, String>;
+
+/// Android's number for a network, and its interface.
+type Which = (Option<u32>, Option<String>);
+
+/// The carrier, or none if this is no mobile network after all. That only happens if nobody is sure.
+type Answer = Result<Option<String>>;
+
+/// How to find the carrier of the network with this number, if it has one. The flag tells whether it surely is mobile.
+type Find = fn(Option<u32>, bool, &mut Cards) -> Answer;
+
 pub struct Sims {
-    /// Android's number for the network that was looked at last, and its carrier.
-    last: Option<(u32, String)>,
-    /// Carriers by the number that Android has for a SIM card. A card keeps it for good.
-    known: HashMap<u32, String>,
+    find: Find,
+    known: Cards,
+    /// The network that all of this is about.
+    which: Which,
+    /// What Android has said about it.
+    answer: Option<Option<String>>,
+    /// Who waits for Android.
+    question: Option<Receiver<(Answer, Cards)>>,
+    failures: u32,
+    /// When to look again.
+    due: Option<Instant>,
+}
+
+impl Default for Sims {
+    fn default() -> Self {
+        Self::by(find)
+    }
 }
 
 impl Sims {
-    /// The code of the country and of the carrier who has sold the SIM card for `network`. None if it is not a mobile
-    /// one, or if nobody can tell.
-    pub fn carrier(&mut self, network: &Network) -> Option<String> {
+    fn by(find: Find) -> Self {
+        let known = Cards::new();
+        Self { find, known, which: Which::default(), answer: None, question: None, failures: 0, due: None }
+    }
+
+    /// Adds the code of the country and of the carrier who has sold the SIM card for `network`, if it is a mobile one.
+    /// If nobody can tell yet, it says that, and it takes another look when it is [`due`](Self::due).
+    pub fn tell(&mut self, network: &mut Network) {
+        (network.carrier, network.unsure) = (None, false);
         // Some modems look just like a cable.
         let is_sure = match network.kind {
             Some(Kind::Mobile) => true,
             Some(Kind::Wired) => false,
-            _ => return None,
+            _ => return self.rest(),
         };
-        if let Some((_, carrier)) = self.last.as_ref().filter(|last| Some(last.0) == network.id) {
-            return Some(carrier.clone());
+        let which = (network.id, network.interface.clone());
+        // Without a number it may be another one each time.
+        if self.which != which || self.answer.is_some() && network.id.is_none() {
+            self.rest();
+            self.which = which;
         }
-        match self.find(network.id, is_sure) {
-            Ok(carrier) => {
-                info!("the network {:?} belongs to the carrier {carrier:?}", network.id);
-                self.last = network.id.zip(carrier.clone());
-                carrier
-            }
-            Err(e) => {
-                warn!("nobody can tell whose mobile network this is: {e:#}");
-                None
-            }
+        if self.answer.is_none() {
+            self.ask(network.id, is_sure);
+        }
+        match &self.answer {
+            Some(carrier) => network.carrier.clone_from(carrier),
+            None => network.unsure = true,
         }
     }
 
-    /// None if this is no mobile network after all, which only happens if nobody `is_sure`.
-    fn find(&mut self, network: Option<u32>, is_sure: bool) -> Result<Option<String>> {
-        let slots = property(CARRIERS)?;
-        // Without its SIM card there would be no network.
-        if let Some(carrier) = only(&slots).filter(|_| is_sure) {
-            return Ok(Some(carrier.to_owned()));
-        }
-        let card = match network.and_then(|id| card_of(&agents(id)?)) {
-            Some(card) => card,
-            None if is_sure => usual_card()?,
-            None => return Ok(None),
-        };
-        if !self.known.contains_key(&card) {
-            self.known.extend(cards(&rows()?, &slots));
-        }
-        let carrier = self.known.get(&card).with_context(|| format!("SIM card {card} is not in {slots:?}"))?;
-        Ok(Some(carrier.clone()))
+    /// When there may be an answer.
+    pub fn due(&self) -> Option<Instant> {
+        self.due
     }
+
+    /// The next look need not be at once if this one has come to nothing.
+    pub fn postpone(&mut self) {
+        if let Some(due) = &mut self.due {
+            *due = (*due).max(Instant::now() + NEXT_LOOK);
+        }
+    }
+
+    /// Nobody wants to know any more.
+    pub fn rest(&mut self) {
+        *self = Self { known: std::mem::take(&mut self.known), ..Self::by(self.find) };
+    }
+
+    fn ask(&mut self, id: Option<u32>, is_sure: bool) {
+        let (question, moment) = match self.question.take() {
+            Some(question) => (question, Duration::ZERO),
+            None if self.due.is_some_and(|due| due > Instant::now()) => return,
+            None => {
+                let (sender, question) = mpsc::channel();
+                let (find, mut known) = (self.find, self.known.clone());
+                thread::spawn(move || {
+                    let answer = find(id, is_sure, &mut known);
+                    // The phone may be somewhere else by now.
+                    let _ = sender.send((answer, known));
+                });
+                (question, MOMENT)
+            }
+        };
+        match question.recv_timeout(moment) {
+            Ok((answer, known)) => {
+                self.known = known;
+                match answer {
+                    Ok(carrier) => {
+                        info!("the network {id:?} belongs to the carrier {carrier:?}");
+                        (self.answer, self.failures, self.due) = (Some(carrier), 0, None);
+                    }
+                    Err(e) => self.fail(&format!("{e:#}")),
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if !moment.is_zero() {
+                    warn!("Android takes long to tell whose mobile network this is");
+                }
+                self.question = Some(question);
+                self.due = Some(Instant::now() + NEXT_LOOK);
+            }
+            Err(RecvTimeoutError::Disconnected) => self.fail("the question got lost"),
+        }
+    }
+
+    fn fail(&mut self, why: &str) {
+        let pause = FIRST_BREAK.saturating_mul(2u32.saturating_pow(self.failures)).min(LONGEST_BREAK);
+        self.failures += 1;
+        warn!("nobody can tell whose mobile network this is, so Android is asked again in {pause:?}: {why}");
+        self.due = Some(Instant::now() + pause);
+    }
+}
+
+fn find(network: Option<u32>, is_sure: bool, known: &mut Cards) -> Answer {
+    let slots = property(CARRIERS)?;
+    // Without its SIM card there would be no network.
+    if let Some(carrier) = only(&slots).filter(|_| is_sure) {
+        return Ok(Some(carrier.to_owned()));
+    }
+    let agent = match network {
+        Some(id) => agent(id),
+        None => Err(anyhow!("it has no number")),
+    };
+    let card = match agent {
+        Ok(agent) => card_of(&agent),
+        Err(_) if is_sure => None,
+        Err(e) => return Err(e),
+    };
+    let card = match card {
+        Some(card) => card,
+        None if is_sure => usual_card()?,
+        None => return Ok(None),
+    };
+    if !known.contains_key(&card) {
+        known.extend(cards(&rows()?, &slots));
+    }
+    let carrier = known.get(&card).with_context(|| format!("SIM card {card} is not in {slots:?}"))?;
+    Ok(Some(carrier.clone()))
 }
 
 /// The carrier, if all SIM cards are from the same one.
@@ -79,17 +187,18 @@ fn only(slots: &str) -> Option<&str> {
     carriers.all(|carrier| carrier == first).then_some(first)
 }
 
-/// What Android has to say about the network with this number. All of it together is too much.
-fn agents(network: u32) -> Option<String> {
+/// What Android has to say about the network with this number. All of its networks together are too much.
+fn agent(network: u32) -> Result<String> {
     let question = format!("dumpsys -t 4 connectivity | grep -F 'network{{{network}}}'");
-    let output = sys::run(Command::new("sh").args(["-c", &question]), &[], PATIENCE).ok()?;
-    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    let output = sys::run(Command::new("sh").args(["-c", &question]), &[], PATIENCE)?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let agent = text.lines().find(|line| line.trim_start().starts_with("NetworkAgentInfo"));
+    agent.map(str::to_owned).with_context(|| format!("Android does not know the network {network}"))
 }
 
 /// The number of the SIM card that a network is for: `Specifier: <TelephonyNetworkSpecifier [mSubId = 2]>`, or only
 /// `Specifier: <2>` in old versions of Android.
-fn card_of(agents: &str) -> Option<u32> {
-    let agent = agents.lines().find(|line| line.trim_start().starts_with("NetworkAgentInfo"))?;
+fn card_of(agent: &str) -> Option<u32> {
     let specifier = agent.split_once("Specifier: <")?.1.split_once('>')?.0;
     let number = specifier.rsplit(|c: char| !c.is_ascii_digit()).find(|number| !number.is_empty())?;
     number.parse().ok()
@@ -138,7 +247,7 @@ mod tests {
     fn a_network_tells_its_sim_card() {
         let agent = |specifier| {
             format!(
-                "Active default network: 100\n  NetworkAgentInfo{{network{{100}}  handle{{432902426637}}  \
+                "  NetworkAgentInfo{{network{{100}}  handle{{432902426637}}  \
                  ni{{MOBILE[LTE] CONNECTED extra: v-internet}} nc{{[ Transports: CELLULAR Specifier: <{specifier}> \
                  SubscriptionIds: {{2}}]}}}}"
             )
@@ -146,7 +255,80 @@ mod tests {
         assert_eq!(card_of(&agent("TelephonyNetworkSpecifier [mSubId = 2]")), Some(2));
         assert_eq!(card_of(&agent("12")), Some(12));
         assert_eq!(card_of(&agent("android.net.Something")), None);
-        assert_eq!(card_of("    NetworkRequest [ REQUEST id=5, [ Specifier: <2>] ] network{100}"), None);
+        assert_eq!(card_of("  NetworkAgentInfo{network{100}  nc{[ Transports: ETHERNET ]}}"), None);
+    }
+
+    fn mobile(id: Option<u32>) -> Network {
+        Network { kind: Some(Kind::Mobile), interface: Some("rmnet0".into()), id, ..Network::default() }
+    }
+
+    /// What `sims` tell about `network`, and whether nobody can tell yet.
+    fn ask(sims: &mut Sims, mut network: Network) -> (Option<String>, bool) {
+        sims.tell(&mut network);
+        (network.carrier, network.unsure)
+    }
+
+    #[test]
+    fn an_answer_holds_as_long_as_the_network() {
+        let mut sims = Sims::by(|id, is_sure, known| {
+            known.insert(known.len() as u32, String::new());
+            Ok(is_sure.then(|| format!("{id:?} {}", known.len())))
+        });
+        assert_eq!(ask(&mut sims, mobile(Some(7))), (Some("Some(7) 1".into()), false));
+        assert_eq!(ask(&mut sims, mobile(Some(7))), (Some("Some(7) 1".into()), false));
+        assert_eq!(ask(&mut sims, mobile(Some(8))), (Some("Some(8) 2".into()), false));
+        assert_eq!(ask(&mut sims, mobile(None)), (Some("None 3".into()), false));
+        assert_eq!(ask(&mut sims, mobile(None)), (Some("None 4".into()), false));
+        // Neither of these is mobile, and the first one is only known to be so by now.
+        let cable = Network { kind: Some(Kind::Wired), ..mobile(Some(9)) };
+        assert_eq!(ask(&mut sims, cable.clone()), (None, false));
+        assert_eq!((ask(&mut sims, cable), sims.known.len()), ((None, false), 5));
+        assert_eq!(ask(&mut sims, Network { kind: Some(Kind::Wifi), ..mobile(Some(9)) }), (None, false));
+        assert_eq!((sims.due(), sims.known.len()), (None, 5));
+    }
+
+    #[test]
+    fn android_is_asked_again_if_it_cannot_tell() {
+        let mut sims = Sims::by(|_, _, known| {
+            let is_ready = known.insert(1, String::new()).is_some();
+            if is_ready { Ok(Some("45204".into())) } else { Err(anyhow!("not yet")) }
+        });
+        assert_eq!(ask(&mut sims, mobile(Some(7))), (None, true));
+        // Until then nobody asks, however often the network changes.
+        assert_eq!(ask(&mut sims, mobile(Some(7))), (None, true));
+        let pause = sims.due().unwrap() - Instant::now();
+        assert!(pause > FIRST_BREAK / 2 && pause <= FIRST_BREAK, "{pause:?}");
+        sims.due = Some(Instant::now());
+        assert_eq!(ask(&mut sims, mobile(Some(7))), (Some("45204".into()), false));
+        assert_eq!(sims.due(), None);
+        for _ in 0..40 {
+            sims.fail("no");
+        }
+        assert!(sims.due().unwrap() - Instant::now() <= LONGEST_BREAK);
+        // Another network is another question.
+        assert_eq!(ask(&mut sims, mobile(Some(8))), (Some("45204".into()), false));
+        // And so is one that nobody wants to know about any more.
+        sims.fail("no");
+        assert_eq!(ask(&mut sims, Network::default()), (None, false));
+        assert_eq!(sims.due(), None);
+    }
+
+    #[test]
+    fn nobody_waits_long_for_android() {
+        let mut sims = Sims::by(|_, _, _| {
+            thread::sleep(MOMENT * 2);
+            Ok(Some("45204".into()))
+        });
+        let start = Instant::now();
+        assert_eq!(ask(&mut sims, mobile(Some(7))), (None, true));
+        assert!(start.elapsed() < MOMENT * 3 / 2, "{:?}", start.elapsed());
+        // Another look takes no time, and does not ask twice.
+        assert_eq!(ask(&mut sims, mobile(Some(7))), (None, true));
+        assert!(start.elapsed() < MOMENT * 3 / 2 && sims.due().unwrap() <= Instant::now() + NEXT_LOOK);
+        while ask(&mut sims, mobile(Some(7))) != (Some("45204".into()), false) {
+            assert!(start.elapsed() < MOMENT * 3, "{:?}", start.elapsed());
+            thread::sleep(NEXT_LOOK / 3);
+        }
     }
 
     #[test]

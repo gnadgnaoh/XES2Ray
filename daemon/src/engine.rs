@@ -42,6 +42,9 @@ const STABLE: Duration = Duration::from_secs(60);
 /// After this many failures in a row apps are no longer kept waiting for the next attempt.
 const PATIENCE: u32 = 3;
 
+/// Why nothing goes anywhere if a SIM card must only use its own server. The app knows these words.
+const UNKNOWN_SIM: &str = "Android does not tell yet which SIM card this network belongs to";
+
 /// It remembers so many places where the phone has been.
 const PLACES: usize = 20;
 
@@ -190,8 +193,14 @@ impl Engine {
         info!("before, the proxy was on: {}, and something is left of it: {dirty}", self.state.on);
         if self.state.resumes() {
             let plan = self.state.plan.clone().unwrap();
-            if let Err(e) = self.enter(plan) {
-                self.failures = PATIENCE;
+            if let Err(e) = self.enter(plan.clone()) {
+                if self.here.is_none() {
+                    // It is still what the user wants, so it is tried again. Until then the rules are as strict as usual.
+                    let here = plan.at(&self.network);
+                    self.adopt(plan, here);
+                }
+                // Apps do not wait for that, but the user gets to know it.
+                self.failures = PATIENCE - 1;
                 self.fail(format!("{e:#}"));
             }
         } else if self.state.on || dirty {
@@ -224,12 +233,12 @@ impl Engine {
             // The user wants another server.
             self.habits.clear();
         }
-        if let Way::Root(root) = &mut self.way {
-            if self.core.is_none() {
-                self.network = root.network()?;
-            }
-            self.network.carrier = if plan.needs_carrier() { self.sims.carrier(&self.network) } else { None };
+        if let Way::Root(root) = &mut self.way
+            && self.core.is_none()
+        {
+            self.network = root.network()?;
         }
+        self.look_at_sim(&plan);
         let here = plan.at(&self.network);
         if self.needs_core(&here) {
             self.open_way(&here)?;
@@ -238,6 +247,18 @@ impl Engine {
         self.failures = 0;
         self.retry = None;
         self.problem = None;
+        self.adopt(plan, here);
+        self.lead()?;
+        if let Some((old, until)) = &mut self.old {
+            // Only from now on it gets no new ones.
+            *until = old.end();
+        }
+        self.fine = Some(Instant::now());
+        Ok(())
+    }
+
+    /// From now on `plan` is what the user wants, and `here` what it comes down to.
+    fn adopt(&mut self, plan: Plan, here: Plan) {
         self.since.get_or_insert_with(uptime);
         if let Way::Root(root) = &mut self.way {
             root.prepare(&plan, &mut self.state);
@@ -246,14 +267,20 @@ impl Engine {
         self.here = Some(here);
         self.state.on = true;
         self.save();
+    }
 
-        self.lead()?;
-        if let Some((old, until)) = &mut self.old {
-            // Only from now on it gets no new ones.
-            *until = old.end();
+    /// Finds out whose mobile network the phone is in, if that makes a difference for `plan`. An app that has a VPN tells
+    /// that by itself.
+    fn look_at_sim(&mut self, plan: &Plan) {
+        if matches!(self.way, Way::Vpn(_)) {
+            return;
         }
-        self.fine = Some(Instant::now());
-        Ok(())
+        if plan.needs_carrier() {
+            self.sims.tell(&mut self.network);
+        } else {
+            self.sims.rest();
+            (self.network.carrier, self.network.unsure) = (None, false);
+        }
     }
 
     pub fn stop(&mut self) {
@@ -282,6 +309,7 @@ impl Engine {
             Way::Vpn(vpn) => vpn.close(),
         }
         self.end_core();
+        self.sims.rest();
         self.since = None;
         self.retry = None;
         self.problem = None;
@@ -517,15 +545,18 @@ impl Engine {
         if !self.state.on {
             return Ok(());
         }
-        let mut network = root.network()?;
+        let mut network = root.network().inspect_err(|_| self.sims.postpone())?;
         if self.state.plan.as_ref().is_some_and(Plan::needs_carrier) {
-            network.carrier = self.sims.carrier(&network);
+            self.sims.tell(&mut network);
         }
         let before = self.here.clone();
         let Some(old) = self.move_to(network) else { return Ok(()) };
         if self.here != before {
             info!("the user wants something else in this network: {:?}", self.here);
-            return self.restart();
+            let config = |plan: &Option<Plan>| plan.as_ref().map(|plan| plan.config.clone());
+            if config(&self.here) != config(&before) {
+                return self.restart();
+            }
         }
         let best = self.here.as_ref().and_then(|plan| core::best(&plan.config));
         if old.place() != self.network.place()
@@ -619,13 +650,14 @@ impl Engine {
     /// When there is something to do again.
     pub fn deadline(&self) -> Option<Instant> {
         let grace = self.old.as_ref().map(|(_, until)| *until);
-        self.look.map(|(at, _)| at).into_iter().chain(self.retry).chain(grace).min()
+        let look = self.look.map(|(at, _)| at).into_iter().chain(self.sims.due().filter(|_| self.state.on)).min();
+        look.into_iter().chain(self.retry).chain(grace).min()
     }
 
     /// Does what is due.
     pub fn work(&mut self) {
         let due = |at: Option<Instant>| at.is_some_and(|at| at <= Instant::now());
-        if due(self.look.map(|(at, _)| at))
+        if (due(self.look.map(|(at, _)| at)) || self.state.on && due(self.sims.due()))
             && let Err(e) = self.look_around()
         {
             self.fail(format!("{e:#}"));
@@ -644,7 +676,7 @@ impl Engine {
             state: match plan {
                 None => "off",
                 Some(plan) if !self.way.is_for(&self.network, plan) => "paused",
-                Some(_) if self.core.is_none() || self.problem.is_some() => "down",
+                Some(plan) if self.core.is_none() || self.problem.is_some() || plan.waits => "down",
                 Some(_) => "on",
             },
             plan: plan.map(|plan| plan.id.as_str()),
@@ -656,7 +688,7 @@ impl Engine {
             wifi: self.network.wifi.as_deref(),
             tethered: &self.network.tethered,
             mistake: self.core.as_ref().and_then(|core| core.process.mistake.as_deref()),
-            problem: self.problem.as_deref(),
+            problem: self.problem.as_deref().or(plan.filter(|plan| plan.waits).map(|_| UNKNOWN_SIM)),
             without_ipv6: if let Way::Root(root) = &self.way { root.without_ipv6() } else { None },
             silent_provider: match &self.way {
                 Way::Root(root) => root.silent_provider(),
@@ -705,9 +737,10 @@ fn situation<'a>(
     core: &'a Option<Core>,
     retry: Option<Instant>,
 ) -> Situation<'a> {
+    let waits = plan.is_some_and(|plan| plan.waits);
     Situation {
         plan: plan.filter(|plan| way.is_for(network, plan)),
-        core: core.as_ref().filter(|_| retry.is_none()),
+        core: core.as_ref().filter(|_| retry.is_none() && !waits),
         network,
     }
 }

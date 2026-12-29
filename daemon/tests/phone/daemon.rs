@@ -217,6 +217,12 @@ fn program(name: &str, path: PathBuf) -> PathBuf {
     program
 }
 
+/// Whether nobody can start the core, also if they have its file open.
+pub fn breaks_core(broken: bool) {
+    let how = if broken { "noexec" } else { "exec" };
+    run(&format!("mount -o remount,bind,{how} /data/app/lib/libxes2ray-core.so"));
+}
+
 pub fn daemon() -> PathBuf {
     std::env::var_os("XES2RAYD").map_or_else(|| env!("CARGO_BIN_EXE_xes2rayd").into(), PathBuf::from)
 }

@@ -20,7 +20,7 @@ use socket2::{Domain, Socket, Type};
 
 use crate::bpf::{self, Question};
 use crate::diag::{self, Connection};
-use crate::firewall::{CORE, FROM_PROXY};
+use crate::firewall::CORE;
 use crate::journal;
 use crate::plan::Plan;
 use crate::process::{self, GROUP, Process, Program, Rights, free_port, listeners};
@@ -375,7 +375,7 @@ fn prepare_ports(config: &mut Value, port: u16, ipv6: bool) {
             }
             _ => continue,
         }
-        choose(&mut inbound["streamSettings"], "mark", FROM_PROXY);
+        choose(&mut inbound["streamSettings"], "mark", CORE);
     }
 }
 
@@ -651,7 +651,7 @@ mod tests {
         prepare_outbounds(&mut config, true, None);
         assert_eq!(config["inbounds"][0]["port"], 12345);
         assert_eq!(config["inbounds"][1]["port"], 12346);
-        assert_eq!(config["inbounds"][2]["streamSettings"]["sockopt"]["mark"], FROM_PROXY);
+        assert_eq!(config["inbounds"][2]["streamSettings"]["sockopt"]["mark"], CORE);
         assert_eq!(config["inbounds"][3], json!({ "tag": "metrics" }));
         let stream = &config["outbounds"][0]["streamSettings"];
         assert_eq!(stream["sockopt"]["mark"], CORE);

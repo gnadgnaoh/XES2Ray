@@ -28,11 +28,12 @@ const TABLE: u32 = 1019;
 /// The usual one is among those that the kernel hands out, so the proxy server may already have it.
 const PORT: u16 = 5182;
 
-/// The app with the VPN. Its process does not know which ports the others have taken.
-const APP: App = App { mark: PROTECTED, port: 900, ..App::of(10300) };
+/// The apps with a VPN. Their processes do not know which ports the others have taken.
+const APPS: [App; 2] =
+    [App { mark: PROTECTED, port: 900, ..App::of(10300) }, App { mark: PROTECTED, port: 910, ..App::of(10301) }];
 
-/// Its process finds the name of its device here.
-pub const DEVICE: &str = "PHONE_DEVICE";
+/// Its process finds here which of them it is.
+pub const APP: &str = "PHONE_APP";
 
 static THERE: AtomicBool = AtomicBool::new(false);
 
@@ -44,6 +45,8 @@ pub fn is_there() -> bool {
 pub enum Kind {
     /// An app gets the packets from Android, and has them sent.
     App,
+    /// Another one does the same, and its device has the same name.
+    OtherApp,
     /// The kernel does that, and a tool with the rights of root has told it to.
     Kernel,
 }
@@ -57,8 +60,12 @@ pub fn has_wireguard() -> bool {
         && Command::new("ip").args(["link", "del", "try9"]).status().is_ok()
 }
 
+/// The users that a VPN is for if it is for everyone.
+pub const EVERYONE: (u32, u32) = (0, 99999);
+
 pub struct Vpn {
     kind: Kind,
+    users: (u32, u32),
     process: Option<Child>,
     /// Who has sent the last packet to the server.
     from: Arc<Mutex<Option<SocketAddr>>>,
@@ -69,9 +76,15 @@ pub struct Vpn {
 
 impl Vpn {
     pub fn open(kind: Kind) -> Self {
-        let mut vpn = Self { kind, process: None, from: Arc::default(), ends: Arc::default(), server: Vec::new() };
+        Self::open_for(kind, EVERYONE)
+    }
+
+    pub fn open_for(kind: Kind, users: (u32, u32)) -> Self {
+        let (from, ends) = (Arc::default(), Arc::default());
+        let mut vpn = Self { kind, users, process: None, from, ends, server: Vec::new() };
         match kind {
-            Kind::App => vpn.open_app(),
+            Kind::App => vpn.open_app(0),
+            Kind::OtherApp => vpn.open_app(1),
             Kind::Kernel => open_wireguard(),
         }
         run(&format!("ip addr add 10.200.0.103/32 dev {NAME}"));
@@ -87,7 +100,7 @@ impl Vpn {
         // What netd does for a VPN.
         for family in families() {
             run(&format!("ip {family} route add default dev {NAME} table {TABLE}"));
-            for rule in rules() {
+            for rule in rules(vpn.users) {
                 run(&format!("ip {family} rule add {rule}"));
             }
         }
@@ -95,7 +108,7 @@ impl Vpn {
         vpn
     }
 
-    fn open_app(&mut self) {
+    fn open_app(&mut self, app: usize) {
         let (from, ends) = (self.from.clone(), self.ends.clone());
         self.server = inside("internet", || {
             let device = tunnel(FAR).unwrap();
@@ -123,7 +136,7 @@ impl Vpn {
             });
             vec![answers, questions]
         });
-        self.process = Some(Command::new(env::current_exe().unwrap()).env(DEVICE, NAME).spawn().unwrap());
+        self.process = Some(Command::new(env::current_exe().unwrap()).env(APP, app.to_string()).spawn().unwrap());
         while !exists(NAME) {
             thread::sleep(Duration::from_millis(5));
         }
@@ -132,7 +145,7 @@ impl Vpn {
     /// Which way the last packets have come to the server.
     pub fn comes_from(&self) -> String {
         let from = match self.kind {
-            Kind::App => self.from.lock().unwrap().map(|from| from.ip()),
+            Kind::App | Kind::OtherApp => self.from.lock().unwrap().map(|from| from.ip()),
             Kind::Kernel => inside("internet", || {
                 let list = output(&format!("wg show {FAR} endpoints"));
                 list.split_whitespace().nth(1).and_then(|from| from.parse().ok()).map(|from: SocketAddr| from.ip())
@@ -146,7 +159,7 @@ impl Drop for Vpn {
     fn drop(&mut self) {
         THERE.store(false, Ordering::Relaxed);
         for family in families() {
-            for rule in rules() {
+            for rule in rules(self.users) {
                 run(&format!("ip {family} rule del {rule}"));
             }
         }
@@ -169,22 +182,23 @@ fn exists(name: &str) -> bool {
     Path::new("/sys/class/net").join(name).exists()
 }
 
-fn rules() -> [String; 3] {
+fn rules((first, last): (u32, u32)) -> [String; 3] {
     [
-        format!("pref 13000 fwmark 0x0/0x20000 iif lo uidrange 0-99999 lookup {TABLE}"),
+        format!("pref 13000 fwmark 0x0/0x20000 iif lo uidrange {first}-{last} lookup {TABLE}"),
         format!("pref 16000 fwmark {:#x}/0x1ffff iif lo lookup {TABLE}", EXPLICIT | NETWORK),
-        format!("pref 17000 iif lo oif {NAME} uidrange 0-99999 lookup {TABLE}"),
+        format!("pref 17000 iif lo oif {NAME} uidrange {first}-{last} lookup {TABLE}"),
     ]
 }
 
-/// The process of the app. It opens a device, and exchanges its packets with the server.
-pub fn carry(name: &str) -> ! {
+/// The process of an app. It opens a device, and exchanges its packets with the server.
+pub fn carry(app: &str) -> ! {
+    let app = APPS[app.parse::<usize>().unwrap()];
     unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
-    let mut device = tunnel(name).unwrap();
+    let mut device = tunnel(NAME).unwrap();
     let server = SocketAddr::new(HOST.parse().unwrap(), PORT);
-    let mut socket = App { patience: Duration::from_secs(3600), ..APP }.socket(server, Type::DGRAM).unwrap();
+    let mut socket = App { patience: Duration::from_secs(3600), ..app }.socket(server, Type::DGRAM).unwrap();
     unsafe {
-        assert_eq!(libc::setresuid(APP.uid, APP.uid, APP.uid), 0);
+        assert_eq!(libc::setresuid(app.uid, app.uid, app.uid), 0);
         // That one is lost with the rights of root.
         libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
     }

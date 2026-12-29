@@ -10,11 +10,11 @@ use crate::core::USER;
 use crate::firewall::{self, Entrance, Policy};
 use crate::netlink::Netlink;
 use crate::network::Network;
-use crate::other_vpn::OtherVpn;
+use crate::other_vpn::{Openers, OtherVpn};
 use crate::permission;
 use crate::route::{self, Family, Rule};
 use crate::tun::DEVICE;
-use crate::{names, other_vpn, sys, tether};
+use crate::{names, sys, tether};
 
 pub struct Kernel {
     netlink: Netlink,
@@ -29,8 +29,7 @@ pub struct Kernel {
     generation: u8,
     /// What the kernel has judged connections by. It remembers that even while there are no rules.
     judged: Option<(Policy, Vec<OtherVpn>)>,
-    /// The apps that have the devices of other VPNs open. It takes a while to find out.
-    owners: BTreeMap<String, u32>,
+    openers: Openers,
     /// Why IPv6 cannot go through the proxy, if there is a reason.
     pub without_ipv6: Option<String>,
 }
@@ -46,7 +45,7 @@ impl Kernel {
             device: None,
             generation: 0,
             judged: None,
-            owners: BTreeMap::new(),
+            openers: Openers::default(),
             without_ipv6: None,
         })
     }
@@ -70,13 +69,7 @@ impl Kernel {
             let _ = permission::grant(USER);
         }
         let mut network = Network::look(&mut self.netlink, USER, &rules)?;
-        self.owners.retain(|name, _| network.vpns.iter().any(|vpn| vpn.interface == *name));
-        for vpn in network.vpns.iter_mut().filter(|vpn| !vpn.in_kernel) {
-            vpn.owner = self.owners.get(&vpn.interface).copied().or_else(|| other_vpn::owner(&vpn.interface));
-            if let Some(owner) = vpn.owner {
-                self.owners.insert(vpn.interface.clone(), owner);
-            }
-        }
+        self.openers.tell(&mut network.vpns);
         // Otherwise the names that the core needs would be asked for in the VPN, which may need the core.
         names::use_network(network.id.filter(|_| !network.vpns.is_empty()));
         Ok(network)

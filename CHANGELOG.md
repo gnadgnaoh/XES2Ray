@@ -1,5 +1,14 @@
 # Thay đổi
 
+## 1.2.3
+
+- **Bật máy lên mà proxy chưa chạy được ngay:** app giờ vẫn coi là đang bật và tự thử lại. Trước đây app coi như đã tắt. Nếu bạn chọn chặn mạng khi không có proxy thì mạng vẫn bị chặn cho tới lúc chạy lại, không đi thẳng nữa. App bạn cho đi thẳng thì vẫn đi thẳng.
+- **Máy chủ theo SIM lúc vừa bật máy:** Android chưa kịp cho biết đang dùng SIM nào thì app tự hỏi lại, trước đây app có thể dùng nhầm máy chủ thường. Nếu SIM có bật "Chỉ đi qua máy chủ này", mạng chờ tới khi biết chắc SIM, và trang chính nói rõ là đang chờ.
+- **Android trả lời chậm:** app không còn đứng chờ, nên bật, tắt và đổi mạng vẫn nhanh.
+- **Hotspot khi có VPN khác:** máy bắt hotspot không còn mất mạng ở chế độ TPROXY và REDIRECT khi điện thoại đang bật thêm một app VPN.
+- **Đổi mạng khi hai mạng dùng chung một máy chủ:** kết nối của mạng cũ được đóng ngay, không còn treo.
+- **Tốn ít pin hơn khi có VPN khác:** app không còn dò lại mọi tiến trình mỗi lần mạng thay đổi.
+
 ## 1.2.2
 
 - **Gỡ app làm máy khởi động lại giao diện, trên Android 17 có root:** XES2Ray thêm một dòng vào bảng quyền mạng của Android để lõi nói chuyện được với máy ở gần. Android không biết dòng đó, nên khi gỡ bất kỳ app nào thì hệ thống bị sập. App giờ không thêm dòng nào nữa, và tự xóa dòng mà bản cũ để lại khi bạn bật proxy.

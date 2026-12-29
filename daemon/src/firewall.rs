@@ -23,7 +23,7 @@ use crate::tun::DEVICE;
 
 /// Mark of every packet the core sends. Its sockets carry it until the very last packet, also after
 /// the core has closed them and nothing else tells whose they are.
-pub const FROM_PROXY: u32 = 1 << 22;
+const FROM_PROXY: u32 = 1 << 22;
 
 /// Mark of packets that are turned away so that apps try something else at once.
 const REFUSED: u32 = 1 << 23;
@@ -41,7 +41,8 @@ pub const PROTECTED: u32 = 1 << 17;
 /// Who tests whether a network leads to the internet: the system, and since Android 10 a module of its own.
 const TESTERS: [u32; 2] = [1000, 1073];
 
-/// Mark of what the core opens itself. A VPN of someone else must not get it, as that one may need the proxy.
+/// The whole mark of the core. A VPN of someone else must get neither what it opens itself, as that one may need the
+/// proxy, nor its answers to clients of the hotspot.
 pub const CORE: u32 = FROM_PROXY | PROTECTED;
 
 /// The bits of a connection's mark that hold the verdict. Android keeps its data below them.

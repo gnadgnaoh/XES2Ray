@@ -122,6 +122,9 @@ pub struct Plan {
     /// Whether this is one of them where nothing gets past the server.
     #[serde(skip)]
     pub only: bool,
+    /// Whether nothing goes anywhere yet, as this may be one of those networks.
+    #[serde(skip)]
+    pub waits: bool,
 }
 
 impl Plan {
@@ -131,6 +134,8 @@ impl Plan {
         if let Some(special) = self.specials.iter().find(|special| special.is_for(network)) {
             let Special { name, config, ipv6, quic, strict, only, .. } = special.clone();
             plan = Self { name, config, ipv6, quic, strict, only, ..plan };
+        } else if network.unsure && self.specials.iter().any(|special| special.carrier.is_some() && special.only) {
+            plan = Self { strict: true, only: true, waits: true, ..plan };
         }
         plan
     }
@@ -163,6 +168,7 @@ impl fmt::Debug for Plan {
             .field("autostart", &self.autostart)
             .field("together", &self.together)
             .field("only", &self.only)
+            .field("waits", &self.waits)
             .field("specials", &self.specials)
             .finish_non_exhaustive()
     }
@@ -211,6 +217,29 @@ mod tests {
         assert_eq!(name(None, Some("Home")), "two");
         assert_eq!(name(None, Some("Work")), "usual");
         assert_eq!(name(None, None), "usual");
+    }
+
+    #[test]
+    fn nothing_gets_past_the_server_of_a_sim_card_that_nobody_knows_yet() {
+        let plan = |only| -> Plan {
+            let special = json!({ "carrier": "45204", "name": "one", "config": {}, "ipv6": false, "quic": false,
+                "strict": only, "only": only });
+            let home = json!({ "wifi": "Home", "name": "two", "config": {}, "ipv6": false, "quic": false });
+            let plan =
+                json!({ "name": "usual", "config": {}, "ipv6": true, "quic": true, "specials": [special, home] });
+            serde_json::from_value(plan).unwrap()
+        };
+        let unsure = Network { unsure: true, ..Network::default() };
+        let here = plan(true).at(&unsure);
+        assert_eq!((&*here.name, here.strict, here.only, here.waits), ("usual", true, true, true));
+        // Nobody has asked for that here.
+        let here = plan(false).at(&unsure);
+        assert_eq!((&*here.name, here.strict, here.only, here.waits), ("usual", false, false, false));
+        // And here everything is clear.
+        let other = Network { carrier: Some("45202".into()), ..Network::default() };
+        assert!(!plan(true).at(&other).waits && !plan(true).at(&Network::default()).waits);
+        let home = Network { wifi: Some("Home".into()), ..unsure };
+        assert_eq!((plan(true).at(&home).waits, plan(true).at(&home).name), (false, "two".into()));
     }
 
     #[test]

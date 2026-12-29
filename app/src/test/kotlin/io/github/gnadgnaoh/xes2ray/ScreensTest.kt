@@ -179,6 +179,20 @@ class ScreensTest {
     }
 
     @Test
+    fun `home tells that it waits for the sim card`() {
+        val words = "Android does not tell yet which SIM card this network belongs to"
+        daemon.example = Status(Status.State.Down, device = "rmnet0", kind = Status.Kind.Mobile, problem = words)
+        show { it.withServers() }
+        compose.runOnUiThread { model.proxy.enter(); model.proxy.switch(true) }
+        until { model.proxy.state.value.run { status?.problem != null && wanted == null } }
+        picture("home-waits-for-sim")
+        compose.onNodeWithText("Đang chờ nhận SIM").assertExists()
+        compose.onNodeWithText("Proxy đã dừng").assertDoesNotExist()
+        open("Mở nhật ký")
+        compose.onNodeWithText("Báo cáo lỗi").assertExists()
+    }
+
+    @Test
     fun `home tells that the core has made a mistake`() {
         daemon.example = Status(Status.State.On, mistake = "src/flow.rs:12: index out of bounds")
         show { it.withServers() }

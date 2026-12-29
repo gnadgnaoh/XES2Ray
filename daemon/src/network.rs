@@ -87,6 +87,9 @@ pub struct Network {
     pub wifi: Option<String>,
     /// Who has sold the SIM card, by the codes of the country and the carrier, if somebody wants to know that.
     pub carrier: Option<String>,
+    /// Whether that may still turn out to be another one, as Android has not told yet.
+    #[serde(skip)]
+    pub unsure: bool,
     /// Android's number for this network.
     pub id: Option<u32>,
     /// Interfaces whose clients share the connection: hotspot, USB, Bluetooth.

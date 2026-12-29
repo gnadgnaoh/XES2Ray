@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 use socket2::Type;
 
 use app::{ADDRESS, App, Line, Sniffer, TEXT, closing, fresh_name, meanwhile};
-use daemon::{Daemon, processes};
+use daemon::{Daemon, breaks_core, processes};
 use world::{
     FAKE_NAME, Groups, Permissions, Phone, QUESTION, QUIC_PORT, SERVER, default_network, families, freeze_server,
     has_ipv6, inside, is_since, kernel, leave_network, netd_starts, offers_bbr, output, over_quic, packages, renumber,
@@ -123,8 +123,8 @@ fn helper_is_right() -> bool {
 }
 
 fn main() -> ExitCode {
-    if let Ok(device) = env::var(other::DEVICE) {
-        other::carry(&device);
+    if let Ok(app) = env::var(other::APP) {
+        other::carry(&app);
     }
     if unsafe { libc::geteuid() } != 0 {
         println!("skipped: only root can build a phone");
@@ -226,20 +226,33 @@ fn everything(test: &mut Test) {
     }
     test.section("only on Wi-Fi", only_on_wifi);
     test.section("another server for a SIM card", server_for_sim_card);
+    if !in_vpn() {
+        test.section("Android does not know the SIM card yet", sim_card_is_unknown);
+        test.section("another SIM card", another_sim_card);
+        test.section("the server of a SIM card is dead", server_of_sim_card_is_dead);
+        test.section("hotspot with another server for a SIM card", hotspot_of_sim_card);
+        test.section("the same server with another rule", same_server_elsewhere);
+    }
     test.section("the core crashes", core_crashes);
     if bridge() {
         test.section(&format!("{HELPER} crashes"), helper_crashes);
     }
     if !in_vpn() {
         test.section("the VPN of another app", |daemon| other_vpn(daemon, other::Kind::App));
+        let mut kinds = vec![other::Kind::App, other::Kind::OtherApp];
         if other::has_wireguard() {
             test.section("WireGuard in the kernel", |daemon| other_vpn(daemon, other::Kind::Kernel));
+            kinds.push(other::Kind::Kernel);
         } else {
             println!("skipped: this machine has no WireGuard");
         }
+        test.section("VPNs come and go", |daemon| vpns_come_and_go(daemon, &kinds));
         test.section("other modes", other_modes);
     }
     test.section("the daemon crashes", daemon_crashes);
+    if !in_vpn() {
+        test.section("the daemon comes back without a core", core_does_not_come_back);
+    }
     if in_vpn() {
         test.section("the app ends", service_ends);
     }
@@ -1136,6 +1149,146 @@ fn server_for_sim_card(daemon: &mut Daemon) -> Vec<Check> {
     checks
 }
 
+/// Server b is for the SIM card. Maybe nothing may get past it there.
+fn for_sim_card(only: bool) -> Value {
+    let mut special = plan("special");
+    for name in ["only", "strict"] {
+        special["specials"][0][name] = only.into();
+    }
+    special
+}
+
+/// This is how it is when the phone has just started.
+fn sim_card_is_unknown(daemon: &mut Daemon) -> Vec<Check> {
+    daemon.wait_for(|daemon| daemon.status()["interface"] == "rmnet0");
+    let mut checks = Vec::new();
+    for (plan, server, way) in [(for_sim_card(true), "none", REFUSED), (for_sim_card(false), "a", A)] {
+        daemon.call("stop", Value::Null).unwrap();
+        netd::knows_cards(false);
+        // The one from before remembers the cards.
+        run(&format!("kill -9 {}", processes(worker())[0]));
+        let _ = daemon.process.wait();
+        *daemon = Daemon::connect();
+        let result = daemon.start(plan);
+        let status = daemon.status();
+        let waits = status["state"] == "down" && status["problem"].as_str().is_some_and(|why| why.contains("SIM card"));
+        checks.extend([
+            expect(format!("it starts: {result:?}"), result.is_ok()),
+            expect(format!("the app hears about it: {status}"), waits == (way == REFUSED)),
+            expect(format!("until then {server} is used"), waits || status["server"] == server),
+            all_go(BROWSER, way),
+            all_go(BANK, DIRECT),
+        ]);
+        netd::knows_cards(true);
+        let began = Instant::now();
+        let status = daemon.wait_for(|daemon| daemon.status()["server"] == "b" && daemon.status()["state"] == "on");
+        checks.extend([
+            expect(format!("it finds out after {:?}: {status}", began.elapsed()), status["server"] == "b"),
+            expect("nothing is wrong any more", status["state"] == "on" && status["problem"].is_null()),
+            all_go(BROWSER, B),
+        ]);
+    }
+    checks.extend([expect("back again", daemon.start(plan(A)).is_ok()), all_go(BROWSER, A)]);
+    checks
+}
+
+/// The user chooses the other SIM card for mobile data, and later this one again.
+fn another_sim_card(daemon: &mut Daemon) -> Vec<Check> {
+    let result = daemon.start(for_sim_card(true));
+    let mut checks = vec![expect(format!("it changes: {result:?}"), result.is_ok()), all_go(BROWSER, B)];
+    let steps = [(netd::FIRST_CARD, "a", A, 0), (netd::SECOND_CARD, "b", B, 0), (netd::FIRST_CARD, "a", A, 3)];
+    let mut numbers = [MOBILE, LATER];
+    for (card, server, way, delay) in steps.into_iter().chain([(netd::SECOND_CARD, "b", B, 3)]) {
+        netd::is_slow(delay);
+        netd::use_card(card);
+        renumber("rmnet0", numbers[0], numbers[1]);
+        numbers.reverse();
+        let began = Instant::now();
+        if delay > 0 {
+            // It neither waits for Android nor lets anyone take the wrong way.
+            let status = daemon.wait_for(|daemon| daemon.status()["state"] == "down");
+            let took = began.elapsed();
+            checks.push(expect(format!("after {took:?}: {status}"), took < Duration::from_millis(2500)));
+            checks.push(all_go(BROWSER, REFUSED));
+        }
+        let status = daemon.wait_for(|daemon| {
+            let status = daemon.status();
+            status["state"] == "on" && status["server"] == server
+        });
+        checks.push(expect(format!("{server} after {:?}: {status}", began.elapsed()), status["server"] == server));
+        checks.push(all_go(BROWSER, way));
+        checks.push(expect("one core", eventually(|| processes(CORE).len() == 1)));
+    }
+    netd::is_slow(0);
+    checks.extend([expect("back again", daemon.start(plan(A)).is_ok()), all_go(BROWSER, A)]);
+    checks
+}
+
+/// Neither the usual server nor the direct way takes its place.
+fn server_of_sim_card_is_dead(daemon: &mut Daemon) -> Vec<Check> {
+    let mut special = with(plan(B), json!({ "specials": for_sim_card(true)["specials"].clone() }));
+    special["specials"][0] = with(special["specials"][0].take(), json!({ "name": "a", "config": config(A) }));
+    let result = daemon.start(special);
+    let mut checks = vec![expect(format!("it changes: {result:?}"), result.is_ok()), all_go(BROWSER, A)];
+    freeze_server(true);
+    checks.extend([
+        arrives("nobody answers", BROWSER.asks(HOST, 80, Type::STREAM), LOST),
+        arrives("nor over UDP", BROWSER.asks(HOST, 4000, Type::DGRAM), LOST),
+        all_go(BANK, DIRECT),
+    ]);
+    move_to(daemon, "wlan0");
+    daemon.wait_for(|daemon| daemon.status()["server"] == "b");
+    checks.push(all_go(BROWSER, B));
+    freeze_server(false);
+    move_to(daemon, "rmnet0");
+    daemon.wait_for(|daemon| daemon.status()["server"] == "a");
+    checks.extend([all_go(BROWSER, A), expect("back again", daemon.start(plan(A)).is_ok()), all_go(BROWSER, A)]);
+    checks
+}
+
+fn hotspot_of_sim_card(daemon: &mut Daemon) -> Vec<Check> {
+    let laptop = |way: &str| {
+        let (text, holds) = inside("laptop", || all_go(SYSTEM, way));
+        (format!("laptop, {text}"), holds)
+    };
+    let mut special = shared("special");
+    // What the hotspot needs is the same for both.
+    for name in ["only", "strict"] {
+        special["specials"][0][name] = true.into();
+    }
+    special["specials"][0]["config"] = shared(B)["config"].take();
+    let result = daemon.start(special);
+    let mut checks = vec![expect(format!("it changes: {result:?}"), result.is_ok()), laptop(B), all_go(BROWSER, B)];
+    for (network, server, way) in [("wlan0", "a", A), ("rmnet0", "b", B)] {
+        move_to(daemon, network);
+        daemon.wait_for(|daemon| daemon.status()["server"] == server);
+        checks.extend([laptop(way), all_go(BROWSER, way)]);
+    }
+    checks.extend([expect("back again", daemon.start(plan(A)).is_ok()), laptop(DIRECT), all_go(BROWSER, A)]);
+    checks
+}
+
+/// Only a detail is different in the network of the SIM card. Still nothing may stay in the old network.
+fn same_server_elsewhere(daemon: &mut Daemon) -> Vec<Check> {
+    let mut special = for_sim_card(true);
+    special["specials"][0]["config"] = config(A);
+    let result = daemon.start(special);
+    let mut checks = vec![expect(format!("it changes: {result:?}"), result.is_ok()), all_go(BROWSER, A)];
+    let core = processes(CORE);
+    for network in ["wlan0", "rmnet0"] {
+        let mut old = Line::open(BROWSER, 80, Type::STREAM);
+        checks.push(arrives("a connection", old.ask(), A));
+        move_to(daemon, network);
+        daemon.wait_for(|daemon| daemon.status()["interface"] == network);
+        checks.push(expect(format!("on {network} connections to the server do not stay behind"), old.ends()));
+        checks.push(all_go(BROWSER, A));
+    }
+    // Older kernels cannot end connections, so there the core starts again.
+    checks.push(expect("the core goes on", !is_since(4, 9) || processes(CORE) == core));
+    checks.extend([expect("back again", daemon.start(plan(A)).is_ok()), all_go(BROWSER, A)]);
+    checks
+}
+
 /// Someone else has a VPN for all apps.
 fn other_vpn(daemon: &mut Daemon, kind: other::Kind) -> Vec<Check> {
     daemon.wait_for(|daemon| daemon.status()["interface"] == "rmnet0");
@@ -1160,6 +1313,7 @@ fn other_vpn(daemon: &mut Daemon, kind: other::Kind) -> Vec<Check> {
     let greets = || assert!(eventually(|| BANK.asks(HOST, 4000, Type::DGRAM) == VPN), "the VPN does not work");
     greets();
     let system = App { mark: EXPLICIT | PROTECTED | other::NETWORK, ..SYSTEM };
+    let begins = |result: Result<Value, String>| assert!(result.is_ok(), "it does not change: {result:?}");
     let mut all = |what: &str, app, excluded, way: &str| {
         // Nobody remembers for long which way a connection went before.
         checks.push(all_go(BROWSER, app));
@@ -1172,7 +1326,7 @@ fn other_vpn(daemon: &mut Daemon, kind: other::Kind) -> Vec<Check> {
     if !bridge() {
         all("paused", VPN, VPN, DIRECT);
     }
-    let _ = daemon.start(together(A, "through"));
+    begins(daemon.start(together(A, "through")));
     greets();
     all("through the proxy", app, VPN, through);
     for network in ["wlan0", "rmnet0"] {
@@ -1180,13 +1334,13 @@ fn other_vpn(daemon: &mut Daemon, kind: other::Kind) -> Vec<Check> {
         daemon.wait_for(|daemon| daemon.status()["interface"] == network);
         all(network, app, VPN, through);
     }
-    let _ = daemon.start(together("named", "through"));
+    begins(daemon.start(together("named", "through")));
     all("a server with a name", app, VPN, through);
-    let _ = daemon.start(together(A, "yield"));
+    begins(daemon.start(together(A, "yield")));
     all("past the proxy", app, VPN, yielded);
     if !bridge() {
         // Nobody remembers what applied before the pause.
-        let _ = daemon.start(paused());
+        begins(daemon.start(paused()));
         all("paused again", VPN, VPN, DIRECT);
         move_to(daemon, "wlan0");
         daemon.wait_for(|daemon| daemon.status()["state"] == "on");
@@ -1196,11 +1350,11 @@ fn other_vpn(daemon: &mut Daemon, kind: other::Kind) -> Vec<Check> {
         daemon.wait_for(|daemon| daemon.status()["state"] == "paused");
         all("paused on the way", VPN, VPN, DIRECT);
     }
-    let _ = daemon.start(together(A, "before"));
+    begins(daemon.start(together(A, "before")));
     all("the proxy comes first", A, VPN, sent);
     if !bridge() {
         checks.push(arrives("the system asks for names", system.looks_up(&fresh_name(), ADDRESS, HOST), A));
-        let _ = daemon.start(together(A, "through"));
+        begins(daemon.start(together(A, "through")));
         checks.push(arrives("then in the VPN", system.looks_up(&fresh_name(), ADDRESS, HOST), VPN));
     }
 
@@ -1214,7 +1368,7 @@ fn other_vpn(daemon: &mut Daemon, kind: other::Kind) -> Vec<Check> {
     if !bridge() {
         checks.push(arrives("nothing gets past its server", BROWSER.asks(HOST, 80, Type::STREAM), LOST));
     }
-    let _ = daemon.start(together(A, "through"));
+    begins(daemon.start(together(A, "through")));
     drop(other);
     let status = daemon.wait_for(|daemon| daemon.status()["otherVpn"].is_null());
     checks.extend([
@@ -1224,6 +1378,62 @@ fn other_vpn(daemon: &mut Daemon, kind: other::Kind) -> Vec<Check> {
         expect("back again", daemon.start(plan(A)).is_ok()),
         all_go(BROWSER, A),
     ]);
+    checks
+}
+
+/// Other VPNs are there now and then, and also when the daemon starts.
+fn vpns_come_and_go(daemon: &mut Daemon, kinds: &[other::Kind]) -> Vec<Check> {
+    daemon.wait_for(|daemon| daemon.status()["interface"] == "rmnet0");
+    let through = |plan| if bridge() { with(plan, json!({ "together": "through" })) } else { plan };
+    let mut checks = vec![expect("it changes", daemon.start(through(shared(A))).is_ok())];
+    // Like someone who is not in the VPN.
+    let game = App::of(10150);
+    let laptop = || {
+        let (text, holds) = inside("laptop", || all_go(SYSTEM, A));
+        (format!("laptop, {text}"), holds)
+    };
+    for (round, &kind) in kinds.iter().chain(kinds).enumerate() {
+        // The second time it is only for one app.
+        let few = round >= kinds.len();
+        let users = if few { (BROWSER.uid, BROWSER.uid) } else { other::EVERYONE };
+        let other = other::Vpn::open_for(kind, users);
+        let status = daemon.wait_for(|daemon| daemon.status()["otherVpn"] == other::NAME);
+        checks.push(expect(format!("number {round}, for {users:?}: {status}"), status["otherVpn"] == other::NAME));
+        let in_kernel = kind == other::Kind::Kernel;
+        // Bpf2socks takes the connections of apps before they get to the VPN, and does not see those of the kernel.
+        let app = if bridge() { A } else { VPN };
+        let sent = if bridge() && in_kernel { DIRECT } else { A };
+        let checks_all = |checks: &mut Vec<Check>| {
+            // The first packet may get lost.
+            let greets = eventually(|| BROWSER.asks(HOST, 4000, Type::DGRAM) == app);
+            checks.extend([
+                expect("there is an answer", greets),
+                all_go(BROWSER, app),
+                all_go(BANK, if few { DIRECT } else { VPN }),
+                all_go(game, if few { A } else { app }),
+                laptop(),
+            ]);
+            if app == VPN {
+                checks.push(arrives("what the VPN sends", other.comes_from(), sent));
+            }
+        };
+        checks_all(&mut checks);
+        run(&format!("kill -9 {}", processes(worker())[0]));
+        let _ = daemon.process.wait();
+        *daemon = Daemon::connect();
+        let status = daemon.wait_for(|daemon| daemon.status()["state"] == "on");
+        checks.push(expect(format!("the next daemon finds it, too: {status}"), status["otherVpn"] == other::NAME));
+        checks_all(&mut checks);
+        drop(other);
+        let status = daemon.wait_for(|daemon| daemon.status()["otherVpn"].is_null());
+        checks.extend([
+            expect("it is gone", status["otherVpn"].is_null()),
+            all_go(BROWSER, A),
+            all_go(BANK, DIRECT),
+            laptop(),
+        ]);
+    }
+    checks.extend([expect("back again", daemon.start(plan(A)).is_ok()), all_go(BROWSER, A)]);
     checks
 }
 
@@ -1363,6 +1573,38 @@ fn daemon_crashes(daemon: &mut Daemon) -> Vec<Check> {
         expect("private DNS is what it was before", netd::is_automatic() && !netd::is_kept()),
         all_go(BROWSER, A),
     ]
+}
+
+/// The proxy was on, but nothing works when the next daemon starts. It is still what the user wants.
+fn core_does_not_come_back(daemon: &mut Daemon) -> Vec<Check> {
+    let mut checks = Vec::new();
+    for strict in [true, false] {
+        let plan = with(plan(A), json!({ "strict": strict }));
+        let result = daemon.start(plan.clone());
+        checks.push(expect(format!("without the proxy there is no network: {strict}, {result:?}"), result.is_ok()));
+        breaks_core(true);
+        run(&format!("kill -9 {}", processes(worker())[0]));
+        let _ = daemon.process.wait();
+        *daemon = Daemon::connect();
+        let status = daemon.status();
+        checks.extend([
+            expect(format!("the app hears about it: {status}"), status["state"] == "down"),
+            expect("it hears why", status["problem"].is_string() && status["plan"] == plan["id"]),
+            all_go(BROWSER, if strict { REFUSED } else { DIRECT }),
+            all_go(BANK, DIRECT),
+        ]);
+        breaks_core(false);
+        let began = Instant::now();
+        let status = daemon.wait_for(|daemon| daemon.status()["state"] == "on");
+        checks.extend([
+            expect(format!("it goes on after {:?}: {status}", began.elapsed()), status["state"] == "on"),
+            expect("nothing is wrong any more", status["problem"].is_null() && status["since"].is_u64()),
+            all_go(BROWSER, A),
+            all_go(BANK, DIRECT),
+        ]);
+    }
+    checks.extend([expect("back again", daemon.start(plan(A)).is_ok()), all_go(BROWSER, A)]);
+    checks
 }
 
 /// With all details it is also in files, which are still there after a crash.

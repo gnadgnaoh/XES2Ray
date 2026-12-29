@@ -5,14 +5,17 @@
 //! server must not go into it again, so it carries the mark [`PROTECTED`]. The sockets of an app do, and all
 //! packets of WireGuard, which belong to nobody or to the app whose packet is inside.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::firewall::PROTECTED;
 use crate::route::{NET_ID, Rule};
+use crate::sys;
 
 /// How the proxy gets along with them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -71,8 +74,51 @@ fn leads_users(rule: &Rule) -> Option<(u32, (u32, u32))> {
         .map(|users| (rule.table, users))
 }
 
+/// An app has its device open before Android leads anyone there. If nobody is found for this long, it belongs to a
+/// program that is no app.
+const SEARCH: Duration = Duration::from_secs(20);
+
+/// Which apps have the devices of VPNs open. All processes have to be looked at to find out, so it remembers that.
+#[derive(Default)]
+pub struct Openers(BTreeMap<String, Opener>);
+
+struct Opener {
+    /// The kernel's number for the device. The next one with the same name may belong to another app.
+    index: Option<u32>,
+    user: Option<u32>,
+    since: Instant,
+}
+
+impl Openers {
+    /// Adds the owners to `vpns`, which are all there are.
+    pub fn tell(&mut self, vpns: &mut [OtherVpn]) {
+        self.look(vpns, |name| sys::index_of(name).ok().flatten(), owner);
+    }
+
+    fn look(
+        &mut self,
+        vpns: &mut [OtherVpn],
+        index: impl Fn(&str) -> Option<u32>,
+        mut owner: impl FnMut(&str) -> Option<u32>,
+    ) {
+        self.0.retain(|name, _| vpns.iter().any(|vpn| vpn.interface == *name));
+        for vpn in vpns.iter_mut().filter(|vpn| !vpn.in_kernel) {
+            let index = index(&vpn.interface);
+            let new = || Opener { index, user: None, since: Instant::now() };
+            let opener = self.0.entry(vpn.interface.clone()).or_insert_with(new);
+            if opener.index != index {
+                *opener = new();
+            }
+            if opener.user.is_none() && opener.since.elapsed() < SEARCH {
+                opener.user = owner(&vpn.interface);
+            }
+            vpn.owner = opener.user;
+        }
+    }
+}
+
 /// The app that has the device `interface` open.
-pub fn owner(interface: &str) -> Option<u32> {
+fn owner(interface: &str) -> Option<u32> {
     /// The first user that is an app.
     const FIRST_APP: u32 = 10000;
     let processes = fs::read_dir("/proc").ok()?.flatten();
@@ -121,5 +167,42 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert!(found[0].interface == "tun9" && found[0].is_wide && found[0].in_kernel);
         assert!(!find(&rules[..3])[0].is_wide);
+    }
+
+    #[test]
+    fn owners_are_not_looked_for_forever() {
+        let mut openers = Openers::default();
+        let vpn = |interface: &str, in_kernel| OtherVpn {
+            interface: interface.into(),
+            is_wide: true,
+            in_kernel,
+            owner: None,
+        };
+        let vpns = [vpn("ipsec0", false), vpn("tun0", false), vpn("wg0", true)];
+        // Returns the owners, and for which devices it has looked.
+        let look = |openers: &mut Openers, index: u32, user: Option<u32>, vpns: &[OtherVpn]| {
+            let (mut vpns, mut looked) = (vpns.to_vec(), Vec::new());
+            openers.look(
+                &mut vpns,
+                |_| Some(index),
+                |name| {
+                    looked.push(name.to_owned());
+                    user.filter(|_| name == "tun0")
+                },
+            );
+            (vpns.iter().map(|vpn| vpn.owner).collect::<Vec<_>>(), looked.join(" "))
+        };
+        assert_eq!(look(&mut openers, 5, None, &vpns), (vec![None; 3], "ipsec0 tun0".into()));
+        assert_eq!(look(&mut openers, 5, Some(10123), &vpns), (vec![None, Some(10123), None], "ipsec0 tun0".into()));
+        // One of them is known, and the other one has none.
+        assert_eq!(look(&mut openers, 5, None, &vpns), (vec![None, Some(10123), None], "ipsec0".into()));
+        for opener in openers.0.values_mut() {
+            opener.since -= SEARCH;
+        }
+        assert_eq!(look(&mut openers, 5, None, &vpns), (vec![None, Some(10123), None], String::new()));
+        // Another device by the same name, right away or after a while.
+        assert_eq!(look(&mut openers, 6, Some(10200), &vpns), (vec![None, Some(10200), None], "ipsec0 tun0".into()));
+        assert_eq!(look(&mut openers, 6, None, &[]), (vec![], String::new()));
+        assert_eq!(look(&mut openers, 6, None, &vpns[1..2]), (vec![None], "tun0".into()));
     }
 }

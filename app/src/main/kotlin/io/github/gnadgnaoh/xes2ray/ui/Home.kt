@@ -213,6 +213,9 @@ private val ticks = flow {
 /** Some kernels only do so until the next start. */
 private fun isIgnored(problem: String) = "ignores bpf2socks" in problem
 
+/** Nothing is wrong then, but nothing may go past the server of a SIM card either. */
+private fun waitsForSim(problem: String) = "which SIM card" in problem
+
 /** What to do about a [problem] with this [mode] in the words of xes2rayd, if that is known. */
 @Composable
 private fun adviceOn(problem: String, mode: Mode): String? = when {
@@ -270,6 +273,14 @@ private fun Problems(model: Model, library: Library, state: ProxyState, go: (Pla
                 model.proxy::forget,
             )
         }
+        status?.problem?.let(::waitsForSim) == true -> ProblemCard(
+            t("Waiting for the SIM card", "Đang chờ nhận SIM"),
+            t(
+                "Android does not tell yet which SIM card is in use. One of them must only go through its own server, so apps have no network until then.",
+                "Android chưa cho biết đang dùng SIM nào. Có SIM chỉ được đi qua máy chủ riêng, nên app chưa cho mạng chạy để không đi nhầm. Nhận được SIM là tự chạy tiếp.",
+            ),
+            status.problem, showLog, serious = false,
+        )
         status?.problem != null -> {
             val why = status.problem!!
             val simpler = mode.simpler?.takeIf { kernelLacks(why) }

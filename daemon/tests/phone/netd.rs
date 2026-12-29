@@ -18,8 +18,8 @@ use socket2::{Socket, Type};
 use crate::app::{ADDRESS, App, describe_address, question_about};
 use crate::daemon::processes;
 use crate::other;
-use crate::world::{NETWORKS, SERVER_NAME, current_network, find, name_of, run};
-use crate::{DIRECT, EXPLICIT, HOST, PROTECTED};
+use crate::world::{SERVER_NAME, current_network, find, name_of, run};
+use crate::{DIRECT, EXPLICIT, HOST, LATER, MOBILE, PROTECTED, WIFI};
 
 /// Programs that only Android has.
 pub const PROGRAMS: &str = "/data/bin";
@@ -47,22 +47,49 @@ const PM: &str = "#!/bin/sh
 const GETPROP: &str = "#!/bin/sh
 case \"$*\" in
     ro.build.version.sdk) echo 28 ;;
-    gsm.sim.operator.numeric) echo 45202,45204 ;;
+    gsm.sim.operator.numeric) [ -e /data/sim/unready ] && echo , || echo 45202,45204 ;;
 esac
 ";
 
-/// Only one of the two SIM cards is for data, and it is not in the first slot.
+/// Only one of the two SIM cards is for data, and at first it is not the one in the first slot. The mobile network may
+/// get another number.
 const DUMPSYS: &str = "#!/bin/sh
+sleep $(cat /data/sim/delay)
+[ -e /data/sim/unready ] && echo \"Can't find service: connectivity\" >&2 && exit 20
 echo '  NetworkRequest [ LISTEN id=3, [ Capabilities: INTERNET Specifier: <TelephonyNetworkSpecifier [mSubId = 1]>] ]'
-echo '  NetworkAgentInfo{network{NUMBER}  ni{MOBILE[LTE]}  nc{[ Transports: CELLULAR Specifier: <TelephonyNetworkSpecifier [mSubId = 7]> ]}}'
+for number in MOBILE LATER; do
+    echo \"  NetworkAgentInfo{network{$number}  ni{MOBILE[LTE]}  nc{[ Transports: CELLULAR Specifier: <TelephonyNetworkSpecifier [mSubId = $(cat /data/sim/card)]> ]}}\"
+done
+echo '  NetworkAgentInfo{network{WIFI}  ni{ETHERNET}  nc{[ Transports: ETHERNET Capabilities: INTERNET ]}}'
 ";
 
 /// Knows where the SIM cards are.
 const CONTENT: &str = "#!/bin/sh
+[ -e /data/sim/unready ] && echo 'No result found.' && exit
 echo 'Row: 0 _id=1, sim_id=0'
 echo 'Row: 1 _id=3, sim_id=-1'
 echo 'Row: 2 _id=7, sim_id=1'
 ";
+
+/// Android's number for the SIM card in the first slot, which is of another carrier, and for the other one.
+pub const FIRST_CARD: u32 = 1;
+pub const SECOND_CARD: u32 = 7;
+
+/// The user chooses this one for mobile data.
+pub fn use_card(card: u32) {
+    fs::write("/data/sim/card", card.to_string()).unwrap();
+}
+
+/// So many seconds pass until Android tells something about networks.
+pub fn is_slow(seconds: u32) {
+    fs::write("/data/sim/delay", seconds.to_string()).unwrap();
+}
+
+/// Whether Android has started so far that it knows its SIM cards.
+pub fn knows_cards(ready: bool) {
+    let file = "/data/sim/unready";
+    if ready { fs::remove_file(file).unwrap() } else { fs::write(file, "").unwrap() }
+}
 
 /// The program in our app claims that the network works, and maybe also the opposite. Then it crashes, about
 /// which the shell complains.
@@ -177,10 +204,15 @@ pub fn use_provider(provider: Option<&str>) {
 
 /// Starts what Android has for names.
 pub fn serve() {
-    for directory in [PROGRAMS, SETTINGS, "/dev/socket"] {
+    for directory in [PROGRAMS, SETTINGS, "/data/sim", "/dev/socket"] {
         fs::create_dir_all(directory).unwrap();
     }
-    let dumpsys = DUMPSYS.replace("NUMBER", &NETWORKS[0].1.to_string());
+    use_card(SECOND_CARD);
+    is_slow(0);
+    let mut dumpsys = DUMPSYS.to_owned();
+    for (name, number) in [("MOBILE LATER", format!("{MOBILE} {LATER}")), ("{WIFI}", format!("{{{WIFI}}}"))] {
+        dumpsys = dumpsys.replace(name, &number);
+    }
     let programs = [("cmd", CMD), ("pm", PM), ("getprop", GETPROP), ("app_process", APP_PROCESS)];
     for (name, script) in programs.into_iter().chain([("dumpsys", &*dumpsys), ("content", CONTENT)]) {
         let program = format!("{PROGRAMS}/{name}");

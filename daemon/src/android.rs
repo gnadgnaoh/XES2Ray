@@ -8,6 +8,7 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
+use std::thread;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -158,7 +159,9 @@ fn mounts<'a>(table: &'a str, kind: &str) -> impl Iterator<Item = &'a str> {
 
 /// Has the app show a notification. It may not be running, and then Android starts it.
 pub fn tell_app(problem: &str) {
-    broadcast(".ProblemReceiver", &["--es", "problem", problem]);
+    let problem = problem.to_owned();
+    // Until Android has done that, apps may be without a network.
+    thread::spawn(move || broadcast(".ProblemReceiver", &["--es", "problem", &problem]));
 }
 
 /// Has the app look again whether the proxy is on, for its button in the quick settings.
