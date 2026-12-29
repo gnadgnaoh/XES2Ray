@@ -238,15 +238,19 @@ fn everything(test: &mut Test) {
         test.section(&format!("{HELPER} crashes"), helper_crashes);
     }
     if !in_vpn() {
-        test.section("the VPN of another app", |daemon| other_vpn(daemon, other::Kind::App));
-        let mut kinds = vec![other::Kind::App, other::Kind::OtherApp];
-        if other::has_wireguard() {
-            test.section("WireGuard in the kernel", |daemon| other_vpn(daemon, other::Kind::Kernel));
-            kinds.push(other::Kind::Kernel);
+        if vpn::is_possible() {
+            test.section("the VPN of another app", |daemon| other_vpn(daemon, other::Kind::App));
+            let mut kinds = vec![other::Kind::App, other::Kind::OtherApp];
+            if other::has_wireguard() {
+                test.section("WireGuard in the kernel", |daemon| other_vpn(daemon, other::Kind::Kernel));
+                kinds.push(other::Kind::Kernel);
+            } else {
+                println!("skipped: this machine has no WireGuard");
+            }
+            test.section("VPNs come and go", |daemon| vpns_come_and_go(daemon, &kinds));
         } else {
-            println!("skipped: this machine has no WireGuard");
+            println!("skipped: on this kernel nobody can have a VPN for some of the apps");
         }
-        test.section("VPNs come and go", |daemon| vpns_come_and_go(daemon, &kinds));
         test.section("other modes", other_modes);
     }
     test.section("the daemon crashes", daemon_crashes);
@@ -1000,7 +1004,8 @@ fn fake_name(daemon: &mut Daemon) -> Vec<Check> {
 fn one_fake_name(daemon: &mut Daemon, is_quic: bool, way: &str, more: &Value) -> Vec<Check> {
     // Without the rights of root nobody can make a whole packet, and then the real name does not go out either. For one
     // of TCP the kernel also has to tell the numbers in it.
-    let is_possible = matches!(way, "ttl" | "full") || !in_vpn() && (is_quic || tells_numbers());
+    let is_too_old = !is_quic && !is_since(4, 6);
+    let is_possible = !is_too_old && (matches!(way, "ttl" | "full") || !in_vpn() && (is_quic || tells_numbers()));
     let hops = more["ttl"].as_u64().map(|hops| hops as u8);
     let is_too_far = hops.is_some_and(|hops| hops >= DISTANCE);
     let title = format!("{} by {way} {more}", if is_quic { "QUIC" } else { "TLS" });
@@ -1026,11 +1031,12 @@ fn one_fake_name(daemon: &mut Daemon, is_quic: bool, way: &str, more: &Value) ->
         });
 
         let mut words = vec![match (is_possible, is_quic) {
+            (false, _) if is_too_old => "this kernel is too old, it does not tell enough about a connection".to_owned(),
             (false, _) => format!("a fake name by {way} is not possible here"),
             (true, false) => format!("was shown as {FAKE_NAME} after "),
             (true, true) => format!("has heard of {FAKE_NAME} first, by {way}"),
         }];
-        if is_too_far {
+        if is_too_far && is_possible {
             words.push("has got the fake name, so there is another connection".to_owned());
         }
         if way == "full" {

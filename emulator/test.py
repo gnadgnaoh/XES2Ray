@@ -200,6 +200,18 @@ def turn_to(page, *entries):
     until(is_open)
 
 
+def turn_to_networks():
+    """The list may still move when it is touched, and then something else opens or nothing at all."""
+    def is_open():
+        turn_to("Settings", "Mode", "QUIC in apps", "About")
+        tap("For each network")
+        if find("When the phone moves to one of these networks", 5):
+            return True
+        back()
+        return False
+    until(is_open, 60)
+
+
 def choose(setting, value):
     turn_to("Settings", "Mode", "QUIC in apps", "About")
     tap(setting)
@@ -933,9 +945,10 @@ def with_sim_card(mode, link):
     open_app()
     tap("Servers")
     tap("Dead one")
+    tap("Home")
+    step("the dead server is chosen", find("Dead one", 10) is not None)
     choose("Mode", mode)
-    turn_to("Settings", "Mode", "QUIC in apps", "About")
-    tap("For each network")
+    turn_to_networks()
     picture("networks")
     tap("Server")
     tap("Test server")
@@ -957,8 +970,7 @@ def with_sim_card(mode, link):
     picture("sim-card")
     root(f"setprop gsm.sim.operator.numeric {carrier}")
     # The next one starts like this one.
-    turn_to("Settings", "Mode", "QUIC in apps", "About")
-    tap("For each network")
+    turn_to_networks()
     tap("Server")
     tap("The chosen one")
     # The dialog takes a moment to go.
