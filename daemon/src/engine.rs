@@ -195,7 +195,7 @@ impl Engine {
             let plan = self.state.plan.clone().unwrap();
             if let Err(e) = self.enter(plan.clone()) {
                 if self.here.is_none() {
-                    // It is still what the user wants, so it is tried again. Until then the rules are as strict as usual.
+                    // It is still what the user wants, so it is tried again. The rules are as strict as ever.
                     let here = plan.at(&self.network);
                     self.adopt(plan, here);
                 }
@@ -269,8 +269,8 @@ impl Engine {
         self.save();
     }
 
-    /// Finds out whose mobile network the phone is in, if that makes a difference for `plan`. An app that has a VPN tells
-    /// that by itself.
+    /// Finds out whose mobile network the phone is in, if that makes a difference for `plan`. An app that has a VPN
+    /// tells that by itself.
     fn look_at_sim(&mut self, plan: &Plan) {
         if matches!(self.way, Way::Vpn(_)) {
             return;

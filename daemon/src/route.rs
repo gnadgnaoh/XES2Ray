@@ -17,6 +17,9 @@ pub const TO_PROXY: u32 = 1 << 21;
 const PRIORITY: u32 = 9000;
 const TABLE: u32 = 100;
 
+/// Where Android has the ways to clients of the hotspot. The number has never changed.
+const CLIENTS: u32 = 97;
+
 /// Tells our rules and routes from those of others.
 const PROTOCOL: u8 = 86;
 
@@ -79,6 +82,16 @@ fn proxy_rule(kind: u16, flags: i32, family: Family) -> Request {
         .attribute(FRA_PROTOCOL, &[PROTOCOL])
 }
 
+/// What bpf2socks, a program of root, answers clients of the hotspot. It has no mark, so it would go to the VPN of
+/// someone else.
+fn answer_rule(kind: u16, flags: i32, family: Family) -> Request {
+    Request::new(kind, flags, &header(family, 0, CLIENTS, 0, 0, FR_ACT_TO_TBL, 0))
+        .number(FRA_PRIORITY, PRIORITY + 1)
+        .number(FRA_TABLE, CLIENTS)
+        .attribute(FRA_UID_RANGE, &[0; 8])
+        .attribute(FRA_PROTOCOL, &[PROTOCOL])
+}
+
 /// Everything counts as an address of the phone, so marked packets come back in through loopback.
 /// The way to the core: back into the phone, or out through a device.
 fn proxy_route(kind: u16, flags: i32, family: Family, device: Option<u32>) -> Request {
@@ -127,6 +140,19 @@ pub fn add(netlink: &mut Netlink, family: Family, device: Option<u32>) -> io::Re
     if has_rule(netlink, family)? { Ok(()) } else { Err(io::Error::other("the kernel changed the routing rule")) }
 }
 
+/// Has the answers of bpf2socks find clients of the hotspot, or no longer.
+pub fn lead_answers(netlink: &mut Netlink, family: Family, wanted: bool) -> io::Result<()> {
+    let is_there = |netlink: &mut Netlink| Ok::<_, io::Error>(rules(netlink, family)?.iter().any(Rule::is_for_answers));
+    if wanted {
+        let rule = answer_rule(libc::RTM_NEWRULE, CREATE, family);
+        return if is_there(netlink)? { Ok(()) } else { create(netlink, rule) };
+    }
+    while is_there(netlink)? {
+        netlink.change(answer_rule(libc::RTM_DELRULE, 0, family))?;
+    }
+    Ok(())
+}
+
 fn has_rule(netlink: &mut Netlink, family: Family) -> io::Result<bool> {
     Ok(rules(netlink, family)?.iter().any(Rule::is_ours))
 }
@@ -135,6 +161,7 @@ pub fn remove(netlink: &mut Netlink, family: Family) -> io::Result<()> {
     while has_rule(netlink, family)? {
         netlink.change(proxy_rule(libc::RTM_DELRULE, 0, family))?;
     }
+    lead_answers(netlink, family, false)?;
     remove_ways(netlink, family)?;
     if family == Family::V6 {
         remove_route(netlink, token_route(libc::RTM_DELROUTE, 0))?;
@@ -192,6 +219,10 @@ impl Rule {
 
     pub fn is_ours(&self) -> bool {
         (self.priority, self.mark, self.mask, self.table) == (PRIORITY, TO_PROXY, TO_PROXY, TABLE)
+    }
+
+    fn is_for_answers(&self) -> bool {
+        (self.priority, self.table) == (PRIORITY + 1, CLIENTS)
     }
 
     /// Interface whose clients share a connection of the phone, and the routing table of that one, if netd

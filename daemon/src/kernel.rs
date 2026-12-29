@@ -145,6 +145,8 @@ impl Kernel {
         if family == Family::V6 && policy.uses_bridge() {
             route::add_tokens(&mut self.netlink).context("cannot set up routing for bpf2socks")?;
         }
+        route::lead_answers(&mut self.netlink, family, policy.uses_bridge() && policy.hotspot)
+            .context("cannot set up routing for the hotspot")?;
         firewall::apply(family, Some((policy, network, self.generation))).with_context(|| match policy.entrance {
             Entrance::Tproxy { .. } | Entrance::Redirect { .. } => {
                 "the kernel refuses the rules, maybe because it lacks TPROXY"

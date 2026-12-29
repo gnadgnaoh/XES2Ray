@@ -5,8 +5,11 @@
 - **Bật máy lên mà proxy chưa chạy được ngay:** app giờ vẫn coi là đang bật và tự thử lại. Trước đây app coi như đã tắt. Nếu bạn chọn chặn mạng khi không có proxy thì mạng vẫn bị chặn cho tới lúc chạy lại, không đi thẳng nữa. App bạn cho đi thẳng thì vẫn đi thẳng.
 - **Máy chủ theo SIM lúc vừa bật máy:** Android chưa kịp cho biết đang dùng SIM nào thì app tự hỏi lại, trước đây app có thể dùng nhầm máy chủ thường. Nếu SIM có bật "Chỉ đi qua máy chủ này", mạng chờ tới khi biết chắc SIM, và trang chính nói rõ là đang chờ.
 - **Android trả lời chậm:** app không còn đứng chờ, nên bật, tắt và đổi mạng vẫn nhanh.
-- **Hotspot khi có VPN khác:** máy bắt hotspot không còn mất mạng ở chế độ TPROXY và REDIRECT khi điện thoại đang bật thêm một app VPN.
+- **Hotspot khi có VPN khác:** máy bắt hotspot không còn mất mạng ở các chế độ root khi điện thoại đang bật thêm một app VPN.
 - **Đổi mạng khi hai mạng dùng chung một máy chủ:** kết nối của mạng cũ được đóng ngay, không còn treo.
+- **Fake SNI hết hạn giữa đường:** nếu số chặng đặt quá xa nên gói giả tới tận máy chủ, app nhận ra ngay và tự tìm số chặng đúng. Trước đây với máy chủ ở gần, app cứ lỗi mãi và không có mạng.
+- **Fake SNI bằng số xác nhận sai (root):** dùng được trên kernel cũ như 4.14. Trước đây kiểu này luôn lỗi trên các máy đó.
+- **Fake SNI trên kernel bỏ qua tùy chọn TCP:** một số kernel tự biên dịch không cho app đặt tùy chọn TCP, nên chỉ kiểu hết hạn giữa đường và các kiểu của QUIC chạy được. Nhật ký giờ nói rõ lý do.
 - **Tốn ít pin hơn khi có VPN khác:** app không còn dò lại mọi tiến trình mỗi lần mạng thay đổi.
 
 ## 1.2.2

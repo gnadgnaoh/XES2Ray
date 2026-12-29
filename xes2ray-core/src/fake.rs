@@ -44,6 +44,8 @@ const LONGEST: u64 = 1_500;
 const PROBES: u8 = 6;
 /// How often a packet of its own goes out if nobody says that it has arrived.
 const TRIES: u8 = 3;
+/// For so many milliseconds a server says no second time that something is from long ago.
+const QUOTA: u64 = 520;
 /// How often one goes out about which nobody says anything, and the milliseconds after each of them.
 const COPIES: u8 = 2;
 const PAUSE: u64 = 5;
@@ -417,7 +419,12 @@ impl Bait {
                 if now < *until {
                     return Ok(Next::Wait(if enough.is_some() { now + 2 } else { *until }));
                 }
-                let (most, pause) = if enough.is_some() { (TRIES, patience) } else { (COPIES, PAUSE) };
+                let (most, pause) = match enough {
+                    // If only the answer got lost, there is no other one before.
+                    Some(_) if plan.way == Way::Behind => (TRIES, patience.max(QUOTA)),
+                    Some(_) => (TRIES, patience),
+                    None => (COPIES, PAUSE),
+                };
                 if *tries < most {
                     (*until, *tries) = (now + pause, *tries + 1);
                     let packet = packet.clone();
@@ -469,9 +476,19 @@ impl Bait {
         let about = About::of(socket)?;
         let trip = u64::from(about.trip / 1000);
         let way = plan.way.name();
-        let packet = self.packet(plan.way, &plan.hello()?, socket);
-        let (packet, extra) = packet.with_context(|| format!("a fake name by {way} is not possible here"))?;
+        let hello = plan.hello()?;
+        let make = || -> Result<_> {
+            // Whoever may not do this gets to know it here, when nothing has happened yet.
+            drop(raw(self.peer)?);
+            let repair = sys::Repair::begin(socket)?;
+            Ok((self.packet(plan.way, &hello, socket, repair.places()?)?, repair))
+        };
+        let (packet, repair) = make().with_context(|| format!("a fake name by {way} is not possible here"))?;
         self.throw(&packet, options)?;
+        // An older kernel asks for an answer now. A server says only once in half a second that something is from long
+        // ago, so our packet has to be the first one. All others get their own answer.
+        let is_quiet = repair.end()?;
+        let extra = u32::from(!is_quiet && plan.way != Way::Behind);
         let enough = plan.way.is_answered().then_some(about.came + 1 + extra);
         let (wake, until) = if enough.is_some() { ((trip / 2).max(1), 2 * trip + 60) } else { (PAUSE, PAUSE) };
         self.step = Step::Said { packet, enough, until: now + until, tries: 1 };
@@ -511,11 +528,8 @@ impl Bait {
         Ok(Next::Wait(now + 1))
     }
 
-    /// A packet that the server has to throw away. Also returns how many answers there will be to something else.
-    fn packet(&self, way: Way, hello: &[u8], socket: &Socket) -> Result<(Vec<u8>, u32)> {
-        // Whoever may not do this gets to know it here, when nothing has happened yet.
-        drop(raw(self.peer)?);
-        let (sent, heard, is_quiet) = sys::places(socket)?;
+    /// A packet that the server has to throw away. `sent` and `heard` are the next places in both directions.
+    fn packet(&self, way: Way, hello: &[u8], socket: &Socket, (sent, heard): (u32, u32)) -> Result<Vec<u8>> {
         let time = sys::time_of(socket)?;
         ensure!(way != Way::Stale || time.is_some(), "the server does not look at the time");
         let mut extras = Vec::new();
@@ -561,7 +575,7 @@ impl Bait {
         }
         let mut packet = head[..size].to_vec();
         packet.append(&mut segment);
-        Ok((packet, u32::from(!is_quiet)))
+        Ok(packet)
     }
 
     fn throw(&self, packet: &[u8], options: &Options) -> Result<()> {

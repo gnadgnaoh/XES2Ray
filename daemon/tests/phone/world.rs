@@ -87,13 +87,47 @@ pub fn over_quic() -> Value {
     })
 }
 
-/// The same over TCP, where others get to read another name first.
-pub fn with_a_fake_name() -> Value {
+/// The name of the server where it speaks TLS and QUIC.
+pub const REAL_NAME: &str = "quic.lab";
+
+/// The same where others get to read another name first, over TCP or QUIC.
+pub fn with_a_fake_name(is_quic: bool, way: &str, more: Value) -> Value {
     let mut settings = over_quic();
-    settings["tlsSettings"]["alpn"] = json!(["h2"]);
-    settings["finalmask"] =
-        json!({ "tcp": [{ "type": "fakehello", "settings": { "sni": FAKE_NAME, "way": "sequence" } }] });
+    let mut fake = json!({ "sni": FAKE_NAME, "way": way });
+    fake.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    if is_quic {
+        settings["finalmask"] = json!({ "udp": [{ "type": "fakequic", "settings": fake }] });
+    } else {
+        settings["tlsSettings"]["alpn"] = json!(["h2"]);
+        settings["finalmask"] = json!({ "tcp": [{ "type": "fakehello", "settings": fake }] });
+    }
     settings
+}
+
+/// Whether root can ask a connection for the numbers of its bytes. Some kernels for phones take every option of TCP for
+/// another one.
+pub fn tells_numbers() -> bool {
+    const TCP_REPAIR: i32 = 19;
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    let (mut value, mut size) = (1i32, size_of::<i32>() as libc::socklen_t);
+    let at = (&raw mut value).cast();
+    unsafe {
+        libc::setsockopt(socket.as_raw_fd(), libc::IPPROTO_TCP, TCP_REPAIR, at, size) == 0
+            && libc::getsockopt(socket.as_raw_fd(), libc::IPPROTO_TCP, TCP_REPAIR, at, &mut size) == 0
+            && value == 1
+    }
+}
+
+/// So many routers seem to be on the way to the server.
+pub const DISTANCE: u8 = 10;
+
+/// Has packets get lost that end their way before the server, or no longer. Nobody tells the phone about it.
+pub fn server_is_far(far: bool) {
+    let action = if far { "-I" } else { "-D" };
+    for protocol in ["tcp", "udp"] {
+        let rule = format!("INPUT -d {SERVER} -p {protocol} -m ttl --ttl-lt {DISTANCE} -j DROP");
+        run(&format!("ip netns exec internet iptables -w {action} {rule}"));
+    }
 }
 
 /// Processes of the proxy servers a and b.

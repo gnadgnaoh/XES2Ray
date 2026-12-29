@@ -32,12 +32,12 @@ use std::{env, fs, thread};
 use serde_json::{Value, json};
 use socket2::Type;
 
-use app::{ADDRESS, App, Line, Sniffer, TEXT, closing, fresh_name, meanwhile};
+use app::{ADDRESS, App, Line, Seen, Sniffer, TEXT, closing, fresh_name, meanwhile};
 use daemon::{Daemon, breaks_core, processes};
 use world::{
-    FAKE_NAME, Groups, Permissions, Phone, QUESTION, QUIC_PORT, SERVER, default_network, families, freeze_server,
-    has_ipv6, inside, is_since, kernel, leave_network, netd_starts, offers_bbr, output, over_quic, packages, renumber,
-    run, share_network, traces, with_a_fake_name,
+    DISTANCE, FAKE_NAME, Groups, Permissions, Phone, QUESTION, QUIC_PORT, REAL_NAME, SERVER, default_network, families,
+    freeze_server, has_ipv6, inside, is_since, kernel, leave_network, netd_starts, offers_bbr, output, over_quic,
+    packages, renumber, run, server_is_far, share_network, tells_numbers, traces, with_a_fake_name,
 };
 
 /// Addresses the proxy server connects from, for the two servers a and b.
@@ -968,34 +968,138 @@ fn server_over_quic(daemon: &mut Daemon) -> Vec<Check> {
     checks
 }
 
-/// With root there is a packet with another name, for which the core needs its rights. Without them the real name does
-/// not go out either.
+/// All ways to have others read another name first, over TCP and QUIC. Each one has to look right on the way to the
+/// server, and the server must not make anything of it.
 fn fake_name(daemon: &mut Daemon) -> Vec<Check> {
+    let none = || json!({});
+    let ways = [
+        (false, "sequence", none()),
+        (false, "timestamp", none()),
+        (false, "md5", none()),
+        (false, "ack", none()),
+        (false, "checksum", none()),
+        (false, "ttl", none()),
+        (false, "ttl", json!({ "ttl": 5 })),
+        // This one gets there, and the core has to notice that.
+        (false, "ttl", json!({ "ttl": DISTANCE + 5 })),
+        (true, "ttl", none()),
+        (true, "ttl", json!({ "ttl": 5, "count": 3 })),
+        (true, "checksum", none()),
+        (true, "full", json!({ "count": 2, "delay": 20 })),
+    ];
+    server_is_far(true);
+    let mut checks = Vec::new();
+    for (is_quic, way, more) in ways {
+        checks.extend(one_fake_name(daemon, is_quic, way, &more));
+    }
+    server_is_far(false);
+    checks.extend([expect("back again", daemon.start(plan(A)).is_ok()), all_go(BROWSER, A)]);
+    checks
+}
+
+fn one_fake_name(daemon: &mut Daemon, is_quic: bool, way: &str, more: &Value) -> Vec<Check> {
+    // Without the rights of root nobody can make a whole packet, and then the real name does not go out either. For one
+    // of TCP the kernel also has to tell the numbers in it.
+    let is_possible = matches!(way, "ttl" | "full") || !in_vpn() && (is_quic || tells_numbers());
+    let hops = more["ttl"].as_u64().map(|hops| hops as u8);
+    let is_too_far = hops.is_some_and(|hops| hops >= DISTANCE);
+    let title = format!("{} by {way} {more}", if is_quic { "QUIC" } else { "TLS" });
     let mut config = config(A);
     config["outbounds"][0]["settings"]["port"] = QUIC_PORT.into();
     let sockets = config["outbounds"][0]["streamSettings"]["sockopt"].take();
-    config["outbounds"][0]["streamSettings"] = with(with_a_fake_name(), json!({ "sockopt": sockets }));
-    let result = daemon.start(with(plan(A), json!({ "config": config })));
-    let mut checks = vec![expect(format!("it starts: {result:?}"), result.is_ok())];
-    checks.push(if in_vpn() {
-        let answer = BROWSER.asks(HOST, 80, Type::STREAM);
-        expect(format!("nothing gets through: {answer}"), answer != A && answer != DIRECT)
-    } else {
-        all_go(BROWSER, A)
-    });
+    config["outbounds"][0]["streamSettings"] =
+        with(with_a_fake_name(is_quic, way, more.clone()), json!({ "sockopt": sockets }));
     let home = Path::new(if in_vpn() { vpn::HOME } else { "/data/adb/xes2ray" });
-    let log = || fs::read_to_string(home.join("core.txt")).unwrap_or_default();
-    let words = if in_vpn() {
-        "a fake name by sequence is not possible here".to_owned()
-    } else {
-        format!("was shown as {FAKE_NAME}")
+    let all = || fs::read_to_string(home.join("core.txt")).unwrap_or_default();
+    let before = all();
+    let (seen, checks) = Sniffer::new().for_server(|| {
+        let result = daemon.start(with(plan(A), json!({ "config": config })));
+        let mut checks = vec![expect(format!("{title}: it starts: {result:?}"), result.is_ok())];
+        checks.push(if is_possible {
+            all_go(BROWSER, A)
+        } else {
+            let answer = BROWSER.asks(HOST, 80, Type::STREAM);
+            expect(format!("nothing gets through: {answer}"), answer != A && answer != DIRECT)
+        });
+
+        let mut words = vec![match (is_possible, is_quic) {
+            (false, _) => format!("a fake name by {way} is not possible here"),
+            (true, false) => format!("was shown as {FAKE_NAME} after "),
+            (true, true) => format!("has heard of {FAKE_NAME} first, by {way}"),
+        }];
+        if is_too_far {
+            words.push("has got the fake name, so there is another connection".to_owned());
+        }
+        if way == "full" {
+            words.push("answers to the fake name".to_owned());
+        }
+        // The core may have begun a new file in between.
+        let log = || all().strip_prefix(before.as_str()).map_or_else(all, str::to_owned);
+        for words in words {
+            checks.push(expect(format!("the core says: {words}"), eventually(|| log().contains(&words))));
+        }
+        let complaints =
+            ["does not get through this network", "every fake name reaches", "too near", "nothing after a fake"];
+        let complaints: Vec<_> = complaints.into_iter().filter(|words| log().contains(words)).collect();
+        checks.push(expect(format!("no complaints: {complaints:?}"), complaints.is_empty()));
+
+        checks
+    });
+    let mut checks = checks;
+    let ports: BTreeSet<u16> = seen.iter().map(|packet| packet.port).collect();
+    let lines = ports.iter().map(|port| seen.iter().filter(|packet| packet.port == *port).collect::<Vec<_>>());
+    // The core before this one may still say goodbye.
+    let lines: Vec<_> = lines.filter(|line| !is_quic || line.iter().any(|packet| packet.is_first())).collect();
+    if !is_possible {
+        let is_silent = !seen.iter().any(|packet| if is_quic { packet.is_first() } else { packet.names(REAL_NAME) });
+        checks.push(expect("nobody reads the real name", is_silent));
+        return checks;
+    }
+    // A router finds out by itself where the way of a packet ends.
+    let ends_early = |packet: &Seen| match hops {
+        Some(hops) if !is_too_far => packet.hops == hops,
+        _ => packet.hops < DISTANCE,
     };
-    checks.extend([
-        expect(format!("the core says that {words}"), eventually(|| log().contains(&words))),
-        expect("the server has seen it", !log().contains("does not get through this network")),
-        expect("back again", daemon.start(plan(A)).is_ok()),
-        all_go(BROWSER, A),
-    ]);
+    if is_quic {
+        let count = more["count"].as_u64().unwrap_or(1) as usize;
+        for line in &lines {
+            let is_fake = |packet: &&&Seen| {
+                let looks_right = match way {
+                    "ttl" => ends_early(packet),
+                    "checksum" => packet.is_broken,
+                    _ => packet.hops >= DISTANCE && !packet.is_broken,
+                };
+                looks_right && packet.data.len() >= 1200 && packet.data == line[0].data
+            };
+            let number = line.iter().take_while(is_fake).count();
+            let total = line.iter().filter(is_fake).count();
+            let text = format!("{number} of {total} fake ones come first, of {}", line.len());
+            checks.push(expect(text, number == count && total == count && line.len() > count));
+        }
+        checks.push(expect("there is a connection", !lines.is_empty()));
+        return checks;
+    }
+    let mut good = 0;
+    for line in &lines {
+        let Some(at) = line.iter().position(|packet| packet.names(FAKE_NAME) || packet.names(REAL_NAME)) else {
+            continue;
+        };
+        let (fake, rest) = (line[at], &line[at + 1..]);
+        checks.push(expect("the fake name comes first", at == 0 && fake.names(FAKE_NAME) && !fake.names(REAL_NAME)));
+        // Another connection has begun if the server got it.
+        let Some(real) = rest.iter().find(|packet| !packet.names(FAKE_NAME)) else { continue };
+        let is_right = match way {
+            "sequence" => fake.place.wrapping_add(fake.data.len() as u32) == real.place,
+            "timestamp" => fake.options.contains(&8) && fake.place == real.place,
+            "md5" => fake.options.contains(&19) && !real.options.contains(&19) && fake.place == real.place,
+            "ack" => real.confirmed.wrapping_sub(fake.confirmed) >= 1 << 23 && fake.place == real.place,
+            "checksum" => fake.is_broken && !real.is_broken && fake.place == real.place,
+            _ => (ends_early(fake) || is_too_far) && real.hops > DISTANCE + 5,
+        };
+        checks.push(expect(format!("it looks right, with {} hops and then {}", fake.hops, real.hops), is_right));
+        good += usize::from(is_right);
+    }
+    checks.push(expect(format!("{good} of {} connections were like that", lines.len()), good > 0));
     checks
 }
 
@@ -1196,9 +1300,9 @@ fn sim_card_is_unknown(daemon: &mut Daemon) -> Vec<Check> {
 fn another_sim_card(daemon: &mut Daemon) -> Vec<Check> {
     let result = daemon.start(for_sim_card(true));
     let mut checks = vec![expect(format!("it changes: {result:?}"), result.is_ok()), all_go(BROWSER, B)];
-    let steps = [(netd::FIRST_CARD, "a", A, 0), (netd::SECOND_CARD, "b", B, 0), (netd::FIRST_CARD, "a", A, 3)];
+    let steps = [(netd::FIRST_CARD, "a", A, 0), (netd::SECOND_CARD, "b", B, 0), (netd::FIRST_CARD, "a", A, 4)];
     let mut numbers = [MOBILE, LATER];
-    for (card, server, way, delay) in steps.into_iter().chain([(netd::SECOND_CARD, "b", B, 3)]) {
+    for (card, server, way, delay) in steps.into_iter().chain([(netd::SECOND_CARD, "b", B, 4)]) {
         netd::is_slow(delay);
         netd::use_card(card);
         renumber("rmnet0", numbers[0], numbers[1]);
@@ -1208,7 +1312,7 @@ fn another_sim_card(daemon: &mut Daemon) -> Vec<Check> {
             // It neither waits for Android nor lets anyone take the wrong way.
             let status = daemon.wait_for(|daemon| daemon.status()["state"] == "down");
             let took = began.elapsed();
-            checks.push(expect(format!("after {took:?}: {status}"), took < Duration::from_millis(2500)));
+            checks.push(expect(format!("after {took:?}: {status}"), took < Duration::from_millis(3600)));
             checks.push(all_go(BROWSER, REFUSED));
         }
         let status = daemon.wait_for(|daemon| {
@@ -1396,14 +1500,14 @@ fn vpns_come_and_go(daemon: &mut Daemon, kinds: &[other::Kind]) -> Vec<Check> {
         // The second time it is only for one app.
         let few = round >= kinds.len();
         let users = if few { (BROWSER.uid, BROWSER.uid) } else { other::EVERYONE };
-        let other = other::Vpn::open_for(kind, users);
+        let mut other = other::Vpn::open_for(kind, users);
         let status = daemon.wait_for(|daemon| daemon.status()["otherVpn"] == other::NAME);
         checks.push(expect(format!("number {round}, for {users:?}: {status}"), status["otherVpn"] == other::NAME));
         let in_kernel = kind == other::Kind::Kernel;
         // Bpf2socks takes the connections of apps before they get to the VPN, and does not see those of the kernel.
         let app = if bridge() { A } else { VPN };
         let sent = if bridge() && in_kernel { DIRECT } else { A };
-        let checks_all = |checks: &mut Vec<Check>| {
+        let checks_all = |checks: &mut Vec<Check>, other: &other::Vpn| {
             // The first packet may get lost.
             let greets = eventually(|| BROWSER.asks(HOST, 4000, Type::DGRAM) == app);
             checks.extend([
@@ -1417,13 +1521,22 @@ fn vpns_come_and_go(daemon: &mut Daemon, kinds: &[other::Kind]) -> Vec<Check> {
                 checks.push(arrives("what the VPN sends", other.comes_from(), sent));
             }
         };
-        checks_all(&mut checks);
+        checks_all(&mut checks, &other);
         run(&format!("kill -9 {}", processes(worker())[0]));
         let _ = daemon.process.wait();
         *daemon = Daemon::connect();
         let status = daemon.wait_for(|daemon| daemon.status()["state"] == "on");
         checks.push(expect(format!("the next daemon finds it, too: {status}"), status["otherVpn"] == other::NAME));
-        checks_all(&mut checks);
+        if bridge() && !in_kernel {
+            // The connection of the VPN itself went through the last bpf2socks and is over, as those of all apps are.
+            // An app makes a new one then.
+            drop(other);
+            daemon.wait_for(|daemon| daemon.status()["otherVpn"].is_null());
+            other = other::Vpn::open_for(kind, users);
+            let status = daemon.wait_for(|daemon| daemon.status()["otherVpn"] == other::NAME);
+            checks.push(expect(format!("the VPN is back: {status}"), status["otherVpn"] == other::NAME));
+        }
+        checks_all(&mut checks, &other);
         drop(other);
         let status = daemon.wait_for(|daemon| daemon.status()["otherVpn"].is_null());
         checks.extend([

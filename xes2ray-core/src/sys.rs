@@ -449,25 +449,52 @@ pub fn on_the_way(socket: &impl AsRawFd) -> u32 {
     about[2]
 }
 
-/// The numbers of the next byte in both directions of a connection, first the one that we send. Only root may know
-/// them. Also returns whether nothing was sent for that: older kernels ask the other end for an answer.
-pub fn places(socket: &impl AsRawFd) -> io::Result<(u32, u32, bool)> {
-    const TCP_REPAIR: i32 = 19;
-    const TCP_REPAIR_QUEUE: i32 = 20;
-    const TCP_QUEUE_SEQ: i32 = 21;
-    let tell = |name, value: i32| set(socket, libc::IPPROTO_TCP, name, &value);
-    tell(TCP_REPAIR, 1)?;
-    let place = |queue| -> io::Result<u32> {
-        tell(TCP_REPAIR_QUEUE, queue)?;
-        Ok(get(socket, libc::IPPROTO_TCP, TCP_QUEUE_SEQ)? as u32)
-    };
-    let places = place(2).and_then(|sent| Ok((sent, place(1)?)));
-    // It must not stay like this, or nothing would ever be sent again.
-    let is_quiet = tell(TCP_REPAIR, -1).is_ok();
-    if !is_quiet {
-        tell(TCP_REPAIR, 0)?;
+const TCP_REPAIR: i32 = 19;
+
+/// A connection that tells the numbers of its bytes. Only root may ask for that. It must not stay like this, or nothing
+/// would ever be sent again.
+pub struct Repair<'a, S: AsRawFd>(&'a S);
+
+impl<'a, S: AsRawFd> Repair<'a, S> {
+    pub fn begin(socket: &'a S) -> io::Result<Self> {
+        set(socket, libc::IPPROTO_TCP, TCP_REPAIR, &1)?;
+        let repair = Self(socket);
+        // Some kernels for phones take every option for another one and say that all is well.
+        if get(socket, libc::IPPROTO_TCP, TCP_REPAIR)? != 1 {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "this kernel ignores the options of TCP"));
+        }
+        Ok(repair)
     }
-    places.map(|(sent, heard)| (sent, heard, is_quiet))
+
+    /// The numbers of the next byte in both directions, first the one that we send.
+    pub fn places(&self) -> io::Result<(u32, u32)> {
+        const TCP_REPAIR_QUEUE: i32 = 20;
+        const TCP_QUEUE_SEQ: i32 = 21;
+        let place = |queue: i32| -> io::Result<u32> {
+            set(self.0, libc::IPPROTO_TCP, TCP_REPAIR_QUEUE, &queue)?;
+            Ok(get(self.0, libc::IPPROTO_TCP, TCP_QUEUE_SEQ)? as u32)
+        };
+        Ok((place(2)?, place(1)?))
+    }
+
+    /// Returns whether nothing was sent for that: older kernels ask the other end for an answer.
+    pub fn end(self) -> io::Result<bool> {
+        let socket = self.0;
+        // It ends here, whatever the kernel says.
+        std::mem::forget(self);
+        let tell = |value: i32| set(socket, libc::IPPROTO_TCP, TCP_REPAIR, &value);
+        let is_quiet = tell(-1).is_ok();
+        if !is_quiet {
+            tell(0)?;
+        }
+        Ok(is_quiet)
+    }
+}
+
+impl<S: AsRawFd> Drop for Repair<'_, S> {
+    fn drop(&mut self) {
+        let _ = Self(self.0).end();
+    }
 }
 
 /// The time that we tell the other end of a connection. None if it does not want to know.

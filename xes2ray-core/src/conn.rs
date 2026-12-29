@@ -1675,12 +1675,18 @@ impl Core {
     fn is_too_far(&mut self, conn: &mut Conn) -> Result<bool> {
         let server = conn.server.clone();
         let Some(socket) = &conn.socket else { return Ok(false) };
-        if conn.fooled == 0 || conn.heard != 0 || About::of(socket)?.again > 0 {
+        // A server that is near answers before our own words are on their way, and then it can only mean the fake name.
+        let hops = match &conn.bait {
+            Some(bait) => bait.hops.unwrap_or(0),
+            None if About::of(socket)?.again > 0 => 0,
+            None => conn.fooled,
+        };
+        if hops == 0 || conn.heard != 0 {
             return Ok(false);
         }
         let Some(ends) = ends_of(socket) else { return Ok(false) };
         note!(Debug, "{} has got the fake name, so there is another connection", server.tag);
-        server.distances.borrow_mut().is_too_far(ends, conn.fooled);
+        server.distances.borrow_mut().is_too_far(ends, hops);
         conn.too_far += 1;
         ensure!(conn.too_far < TOO_FAR, "every fake name reaches the server");
         self.start_over(conn)?;
@@ -1689,7 +1695,7 @@ impl Core {
 
     /// Takes another connection to the same address.
     fn start_over(&mut self, conn: &mut Conn) -> Result<()> {
-        (conn.socket, conn.masks, conn.out) = (None, None, Vec::new());
+        (conn.socket, conn.masks, conn.out, conn.bait) = (None, None, Vec::new(), None);
         conn.addresses.extend(conn.address);
         conn.phase = Phase::Connecting(Vec::new());
         self.next_try(conn)

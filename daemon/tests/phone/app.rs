@@ -2,14 +2,14 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::time::Duration;
 use std::{fs, thread};
 
 use socket2::{Domain, Protocol, Socket, Type};
 
-use crate::world::{NAMES, QUESTION, inside, name_of};
+use crate::world::{NAMES, QUESTION, QUIC_PORT, SERVER, inside, name_of};
 use crate::{DIRECT, ENDED, HOST, HOST6, LOST, REFUSED};
 
 /// Kinds of DNS records.
@@ -264,6 +264,32 @@ impl Sniffer {
         Self(socket, Vec::new())
     }
 
+    /// Those for the server where it speaks TLS and QUIC, if they have any data, in the order in which they come during
+    /// `action`. One has to look at once, as the core has other words in the same memory soon.
+    pub fn for_server<T>(mut self, action: impl FnOnce() -> T) -> (Vec<Seen>, T) {
+        self.0.set_nonblocking(false).unwrap();
+        self.0.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        let done = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let mut packet = vec![0; 1 << 16];
+                let mut seen = Vec::new();
+                loop {
+                    match self.0.read(&mut packet) {
+                        Ok(size) => {
+                            seen.extend(Seen::read(&packet[..size]).filter(|seen| !seen.data.is_empty()));
+                        }
+                        Err(_) if done.load(Ordering::Relaxed) => return seen,
+                        Err(_) => {}
+                    }
+                }
+            });
+            let result = action();
+            done.store(true, Ordering::Relaxed);
+            (reader.join().unwrap(), result)
+        })
+    }
+
     /// Those that have reached the host, but do not come from the proxy server.
     pub fn strays(&mut self) -> &[String] {
         let mut packet = [0; 2000];
@@ -280,6 +306,76 @@ impl Sniffer {
             }
         }
         &self.1
+    }
+}
+
+/// What someone on the way to the server gets to read of a packet that goes there.
+pub struct Seen {
+    /// Port of the phone, one for each connection.
+    pub port: u16,
+    pub hops: u8,
+    pub place: u32,
+    pub confirmed: u32,
+    /// Kinds of the options that TCP has here.
+    pub options: Vec<u8>,
+    /// Whether the sum is wrong in the way in which the core makes it wrong. What the kernel leaves to the network card
+    /// is something else.
+    pub is_broken: bool,
+    pub data: Vec<u8>,
+}
+
+impl Seen {
+    /// Whether QUIC begins with it. What comes later has a short header.
+    pub fn is_first(&self) -> bool {
+        self.data[0] & 0xf0 == 0xc0
+    }
+
+    pub fn names(&self, name: &str) -> bool {
+        self.data.windows(name.len()).any(|part| part == name.as_bytes())
+    }
+
+    fn read(packet: &[u8]) -> Option<Self> {
+        let number = |at: usize| packet.get(at..at + 2).map(|two| u16::from_be_bytes([two[0], two[1]]));
+        if packet.first()? >> 4 != 4 || packet.get(16..20)? != SERVER.parse::<Ipv4Addr>().unwrap().octets() {
+            return None;
+        }
+        let head = usize::from(packet[0] & 15) * 4;
+        let is_tcp = packet[9] == 6;
+        if !is_tcp && packet[9] != 17 || number(head + 2)? != QUIC_PORT {
+            return None;
+        }
+        let end = usize::from(number(2)?).min(packet.len());
+        let body = &packet[head..end];
+        let long = |at: usize| u32::from_be_bytes(*body[at..].first_chunk::<4>().unwrap());
+        let (size, sum_at) = if is_tcp { (usize::from(body[12] >> 4) * 4, 16) } else { (8, 6) };
+        let mut options = Vec::new();
+        let mut rest = if is_tcp { &body[20..size] } else { &[] };
+        while let [kind, more @ ..] = rest {
+            options.push(*kind);
+            rest = match kind {
+                0 => &[],
+                1 => more,
+                _ => &rest[usize::from(*more.first()?).max(2).min(rest.len())..],
+            };
+        }
+        let mut sum = u32::from(packet[9]) + body.len() as u32;
+        for part in [&packet[12..20], &body[..sum_at], &body[sum_at + 2..]] {
+            let words = part.chunks(2).map(|two| u32::from(two[0]) << 8 | u32::from(*two.get(1).unwrap_or(&0)));
+            sum = words.fold(sum, |sum, word| sum + word);
+        }
+        while sum >> 16 > 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        let right = !(sum as u16);
+        Some(Self {
+            port: number(head)?,
+            hops: packet[8],
+            place: if is_tcp { long(4) } else { 0 },
+            confirmed: if is_tcp { long(8) } else { 0 },
+            options,
+            is_broken: number(head + sum_at)? == right ^ 0x5555,
+            data: body[size..].to_vec(),
+        })
     }
 }
 
