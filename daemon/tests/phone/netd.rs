@@ -54,7 +54,7 @@ esac
 /// Only one of the two SIM cards is for data, and at first it is not the one in the first slot. The mobile network may
 /// get another number.
 const DUMPSYS: &str = "#!/bin/sh
-sleep $(cat /data/sim/delay)
+while [ -e /data/sim/hangs ]; do sleep 0.05; done
 [ -e /data/sim/unready ] && echo \"Can't find service: connectivity\" >&2 && exit 20
 echo '  NetworkRequest [ LISTEN id=3, [ Capabilities: INTERNET Specifier: <TelephonyNetworkSpecifier [mSubId = 1]>] ]'
 for number in MOBILE LATER; do
@@ -80,9 +80,10 @@ pub fn use_card(card: u32) {
     fs::write("/data/sim/card", card.to_string()).unwrap();
 }
 
-/// So many seconds pass until Android tells something about networks.
-pub fn is_slow(seconds: u32) {
-    fs::write("/data/sim/delay", seconds.to_string()).unwrap();
+/// Android tells nothing about networks for as long as it hangs.
+pub fn hangs(hangs: bool) {
+    let file = "/data/sim/hangs";
+    if hangs { fs::write(file, "").unwrap() } else { fs::remove_file(file).unwrap() }
 }
 
 /// Whether Android has started so far that it knows its SIM cards.
@@ -208,7 +209,6 @@ pub fn serve() {
         fs::create_dir_all(directory).unwrap();
     }
     use_card(SECOND_CARD);
-    is_slow(0);
     let mut dumpsys = DUMPSYS.to_owned();
     for (name, number) in [("MOBILE LATER", format!("{MOBILE} {LATER}")), ("{WIFI}", format!("{{{WIFI}}}"))] {
         dumpsys = dumpsys.replace(name, &number);

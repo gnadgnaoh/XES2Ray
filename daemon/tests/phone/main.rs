@@ -1300,20 +1300,23 @@ fn sim_card_is_unknown(daemon: &mut Daemon) -> Vec<Check> {
 fn another_sim_card(daemon: &mut Daemon) -> Vec<Check> {
     let result = daemon.start(for_sim_card(true));
     let mut checks = vec![expect(format!("it changes: {result:?}"), result.is_ok()), all_go(BROWSER, B)];
-    let steps = [(netd::FIRST_CARD, "a", A, 0), (netd::SECOND_CARD, "b", B, 0), (netd::FIRST_CARD, "a", A, 4)];
     let mut numbers = [MOBILE, LATER];
-    for (card, server, way, delay) in steps.into_iter().chain([(netd::SECOND_CARD, "b", B, 4)]) {
-        netd::is_slow(delay);
+    let (first, second) = ((netd::FIRST_CARD, "a", A), (netd::SECOND_CARD, "b", B));
+    for ((card, server, way), hangs) in [(first, false), (second, false), (first, true), (second, true)] {
+        if hangs {
+            netd::hangs(true);
+        }
         netd::use_card(card);
         renumber("rmnet0", numbers[0], numbers[1]);
         numbers.reverse();
         let began = Instant::now();
-        if delay > 0 {
+        if hangs {
             // It neither waits for Android nor lets anyone take the wrong way.
-            let status = daemon.wait_for(|daemon| daemon.status()["state"] == "down");
+            let is_down = eventually(|| daemon.status()["state"] == "down");
             let took = began.elapsed();
-            checks.push(expect(format!("after {took:?}: {status}"), took < Duration::from_millis(3600)));
+            checks.push(expect(format!("it is down after {took:?}"), is_down && took < Duration::from_millis(4500)));
             checks.push(all_go(BROWSER, REFUSED));
+            netd::hangs(false);
         }
         let status = daemon.wait_for(|daemon| {
             let status = daemon.status();
@@ -1323,7 +1326,6 @@ fn another_sim_card(daemon: &mut Daemon) -> Vec<Check> {
         checks.push(all_go(BROWSER, way));
         checks.push(expect("one core", eventually(|| processes(CORE).len() == 1)));
     }
-    netd::is_slow(0);
     checks.extend([expect("back again", daemon.start(plan(A)).is_ok()), all_go(BROWSER, A)]);
     checks
 }
