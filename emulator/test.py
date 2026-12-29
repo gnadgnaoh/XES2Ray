@@ -36,8 +36,10 @@ HIDDEN, ADDRESS = "hidden.alt", "203.0.113.80"
 KNOWN = "example.org"
 GREETING = "you came through the proxy"
 
-# This machine also has WireGuard. Whoever uses it finds another web server there.
+# This machine also is the server of a VPN. Whoever uses it finds another web server there.
 TUNNEL, INSIDE, IN_TUNNEL, IN_VPN = 51820, "10.77.0.1", "10.77.0.2", "you came through the VPN"
+# The user of the app that has it open, if there is one.
+VPN_APP = 19321
 
 OTHERS = ("REDIRECT + TPROXY", "TUN")
 
@@ -1068,18 +1070,36 @@ def finds_names_soon(name):
 
 def other_vpn(link):
     """WireGuard runs in the kernel, the way its own app has it with root."""
+    if "mtu" not in root("ip link add vpn9 type wireguard; ip link show vpn9"):
+        # The end of the test looks at what the app has noted.
+        install("-g")
+        print("::warning title=Skipped::The kernel of this phone has no WireGuard, so nothing was tested here.")
+        return
+    together_with(start_wireguard, link)
+
+
+def app_vpn(link):
+    """An app has a VPN, as most of them do: it gets the packets of others from a device, and sends them itself."""
+    together_with(start_app, link)
+
+
+def together_with(start, link):
     install("-g")
     allow(True)
     open_link(link)
     step("the link becomes a server", find("Test server", 60) is not None)
-    if "mtu" not in root("ip link add wg9 type wireguard; ip link show wg9"):
-        print("this kernel has no WireGuard")
-        return
     tap("Settings")
     tap("Home")
-    start_wireguard()
+    start()
+    for server in (http.server.ThreadingHTTPServer((INSIDE, WEB), WebInVpn), socketserver.ThreadingUDPServer((INSIDE, WEB), PacketsInVpn)):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
     for mode in ("TPROXY", *OTHERS):
         attempt(with_other_vpn, mode)
+
+
+def here(*commands):
+    for command in commands:
+        subprocess.run(["sudo", *command.split()], check=True)
 
 
 def start_wireguard():
@@ -1091,14 +1111,11 @@ def start_wireguard():
     with tempfile.NamedTemporaryFile("w", suffix=".key") as file:
         file.write(far)
         file.flush()
-        for command in (
-            "ip link add wg9 type wireguard",
-            f"wg set wg9 listen-port {TUNNEL} private-key {file.name} peer {key(near)} allowed-ips {IN_TUNNEL}/32",
-            f"ip address add {INSIDE}/24 dev wg9", "ip link set wg9 up",
-        ):
-            subprocess.run(["sudo", *command.split()], check=True)
-    for server in (http.server.ThreadingHTTPServer((INSIDE, WEB), WebInVpn), socketserver.ThreadingUDPServer((INSIDE, WEB), PacketsInVpn)):
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        here(
+            "ip link add vpn9 type wireguard",
+            f"wg set vpn9 listen-port {TUNNEL} private-key {file.name} peer {key(near)} allowed-ips {IN_TUNNEL}/32",
+            f"ip address add {INSIDE}/24 dev vpn9", "ip link set vpn9 up",
+        )
 
     # Android does not have this machine's libraries.
     place = "/data/local/tmp"
@@ -1106,18 +1123,32 @@ def start_wireguard():
         adb("push", str(pathlib.Path(file).resolve()), f"{place}/{pathlib.Path(file).name}")
     print(root(
         f"cd {place}; chmod 755 wg ld-linux-x86-64.so.2; echo {near} > wg.key; "
-        f"./ld-linux-x86-64.so.2 --library-path . ./wg set wg9 fwmark 0x20000 private-key wg.key "
+        f"./ld-linux-x86-64.so.2 --library-path . ./wg set vpn9 fwmark 0x20000 private-key wg.key "
         f"peer {key(far)} endpoint {SERVER_ADDRESS}:{TUNNEL} allowed-ips 0.0.0.0/0; rm wg.key; "
         "iptables -I OUTPUT 1 -m mark --mark 0x20000 -j ACCEPT; "
-        f"ip address add {IN_TUNNEL}/32 dev wg9; ip link set mtu 1280 up dev wg9 2>&1"
+        f"ip address add {IN_TUNNEL}/32 dev vpn9; ip link set mtu 1280 up dev vpn9 2>&1"
     ).strip())
 
 
-def use_wireguard(on):
+def start_app():
+    with tempfile.TemporaryDirectory() as directory:
+        program = f"{directory}/tunnel9"
+        source = pathlib.Path(__file__).with_name("tunnel.c")
+        subprocess.run(["gcc", "-static", "-O1", "-Wall", "-o", program, source], check=True)
+        here(f"{program} vpn9 {SERVER_ADDRESS} {TUNNEL}", f"ip address add {INSIDE}/24 dev vpn9", "ip link set mtu 1280 up dev vpn9")
+        adb("push", program, "/data/local/tmp/tunnel9")
+    started = root(
+        f"cd /data/local/tmp; chmod 755 tunnel9; ./tunnel9 vpn9 {SERVER_ADDRESS} {TUNNEL} {VPN_APP} 2>&1; "
+        f"ip address add {IN_TUNNEL}/32 dev vpn9 2>&1; ip link set mtu 1280 up dev vpn9 2>&1"
+    ).strip()
+    step("an app has a VPN", started == "ready", lambda: started)
+
+
+def use_other_vpn(on):
     network = 9050
     if on:
         create = f"network create {network} vpn 1" + (" 1" if API < 31 else "")
-        commands = [create, f"network interface add {network} wg9", f"network route add {network} wg9 0.0.0.0/0", f"network users add {network} 0-99999"]
+        commands = [create, f"network interface add {network} vpn9", f"network route add {network} vpn9 0.0.0.0/0", f"network users add {network} 0-99999"]
     else:
         commands = [f"network destroy {network}"]
     print(" ".join(root(f"ndc {command}").strip() for command in commands))
@@ -1127,7 +1158,7 @@ VPN_RULE = f"OUTPUT -p udp --dport {TUNNEL} -m owner --uid-owner {os.getuid()} -
 
 
 def only_vpn_through_proxy(only):
-    """Whether the server of WireGuard only listens to the proxy server."""
+    """Whether the server of the other VPN only listens to the proxy server."""
     subprocess.run(["sudo", "iptables", "-w", "-I" if only else "-D", *VPN_RULE.split()], check=True)
 
 
@@ -1140,8 +1171,8 @@ def with_other_vpn(mode):
     step(f"{mode} works", until(is_proxied), situation)
     try:
         only_vpn_through_proxy(True)
-        use_wireguard(True)
-        step("WireGuard goes through the proxy", until(in_vpn), situation)
+        use_other_vpn(True)
+        step("the other VPN goes through the proxy", until(in_vpn), situation)
         step("the app tells about it", find("Together with another VPN") is not None, situation)
         picture(f"other-vpn-{mode.split()[0]}")
         wifi("disable")
@@ -1149,19 +1180,19 @@ def with_other_vpn(mode):
         wifi("enable")
         step("and on Wi-Fi again", until(is_on_wifi) and until(in_vpn), situation)
         choose("With another VPN", "VPN on its own")
-        step("WireGuard goes past the proxy", until(lambda: not in_vpn()), situation)
+        step("the other VPN goes past the proxy", until(lambda: not in_vpn()), situation)
         only_vpn_through_proxy(False)
         step("where it works, too", until(in_vpn), situation)
         choose("With another VPN", "XES2Ray first")
         step("apps go to the proxy first", until(is_proxied), situation)
         choose("With another VPN", "VPN through XES2Ray")
-        step("and into WireGuard again", until(in_vpn), situation)
+        step("and into the other VPN again", until(in_vpn), situation)
     finally:
         # It may have stopped before that.
         if subprocess.run(["sudo", "iptables", "-w", "-D", *VPN_RULE.split()], stderr=subprocess.DEVNULL).returncode == 0:
-            print("the server of WireGuard listens to everyone again")
-        use_wireguard(False)
-    step("apps are back in the proxy without WireGuard", until(is_proxied), situation)
+            print("the server of the other VPN listens to everyone again")
+        use_other_vpn(False)
+    step("apps are back in the proxy without the other VPN", until(is_proxied), situation)
     tap("Proxy")
     step("it can be switched off", until(lambda: not is_proxied()), situation)
 
@@ -1381,7 +1412,7 @@ def starts(link):
 
 PARTS = {
     "modes": everything, "other-modes": other_modes, "private-dns": private_dns, "other-private-dns": other_private_dns,
-    "hotspot": hotspot, "other-vpn": other_vpn, "profile": profile, "starts": starts,
+    "hotspot": hotspot, "other-vpn": other_vpn, "app-vpn": app_vpn, "profile": profile, "starts": starts,
 }
 
 

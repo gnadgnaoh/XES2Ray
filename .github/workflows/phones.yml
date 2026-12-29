@@ -12,7 +12,7 @@ on:
         default: '["26", "30", "34", "37.2"]'
       parts:
         description: What to test on each of them
-        default: '["modes", "other-modes", "hotspot", "private-dns", "other-private-dns", "other-vpn"]'
+        default: '["modes", "other-modes", "hotspot", "private-dns", "other-private-dns", "other-vpn", "app-vpn"]'
       options:
         description: More options for the emulator
 
