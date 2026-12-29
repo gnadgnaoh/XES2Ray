@@ -1237,12 +1237,12 @@ def record_traffic():
     root(f"setsid tcpdump -i any -s 256 -U -w {TRAFFIC} < /dev/null > /dev/null 2>&1 &")
 
 
-def is_from_debugger(crash, log):
+def is_from_android(crash, log):
     """In the emulator Android's own code for debuggers (version 13) and profilers (14) crashes every now and then
-    when a process starts."""
+    when a process starts. In version 10 it does so before the process even has its name."""
     process = re.search(r"Fatal signal .* pid (\d+)", crash)
     tools = "libadbconnection|libperfetto_hprof"
-    return bool(process and re.search(rf"\bpid: {process[1]}, tid: .*(?:\n.*){{0,60}}(?:{tools})", log))
+    return bool(process and re.search(rf"\bpid: {process[1]}, tid: .*(?:>>> zygote|(?:\n.*){{0,60}}(?:{tools}))", log))
 
 
 def look_at_logs():
@@ -1256,7 +1256,7 @@ def look_at_logs():
     ours = [
         crash for crash in crashes
         if re.search(r"(Process: |ANR in |Fatal signal).*(xes2ray|bpf2socks)", crash)
-        and "DeadSystemException" not in crash and not is_from_debugger(crash, log)
+        and "DeadSystemException" not in crash and not is_from_android(crash, log)
     ]
     step("nothing crashed", not ours, lambda: "\n".join(ours[:3]))
     # The core goes on after a mistake of its own, so only its log shows that.

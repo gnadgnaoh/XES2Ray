@@ -37,13 +37,19 @@ int main(int count, char **words) {
 
     struct sockaddr_in other = { .sin_family = AF_INET, .sin_port = htons(atoi(words[3])) };
     inet_pton(AF_INET, words[2], &other.sin_addr);
-    int out = must(socket(AF_INET, SOCK_DGRAM, 0), "no socket");
+    int user = is_app ? atoi(words[4]) : 0;
     if (is_app) {
-        int mark = PROTECTED, user = atoi(words[4]);
         gid_t group = INTERNET;
-        must(setsockopt(out, SOL_SOCKET, SO_MARK, &mark, sizeof mark), "no mark");
         must(setgroups(1, &group), "no group");
         must(setresgid(user, user, user), "no group of its own");
+        // The kernel remembers who has made a socket. Only root may mark it.
+        must(seteuid(user), "no other user");
+    }
+    int out = must(socket(AF_INET, SOCK_DGRAM, 0), "no socket");
+    if (is_app) {
+        int mark = PROTECTED;
+        must(seteuid(0), "no way back");
+        must(setsockopt(out, SOL_SOCKET, SO_MARK, &mark, sizeof mark), "no mark");
         must(setresuid(user, user, user), "no user");
     } else {
         must(bind(out, (struct sockaddr *) &other, sizeof other), "no port");

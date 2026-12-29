@@ -3,9 +3,10 @@
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::time::Duration;
-use std::{fs, thread};
+use std::{fs, ptr, slice, thread};
 
 use socket2::{Domain, Protocol, Socket, Type};
 
@@ -265,23 +266,22 @@ impl Sniffer {
     }
 
     /// Those for the server where it speaks TLS and QUIC, if they have any data, in the order in which they come during
-    /// `action`. One has to look at once, as the core has other words in the same memory soon.
-    pub fn for_server<T>(mut self, action: impl FnOnce() -> T) -> (Vec<Seen>, T) {
-        self.0.set_nonblocking(false).unwrap();
-        self.0.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+    /// `action`. The kernel copies them at once, as the core has other words in the same memory soon.
+    pub fn for_server<T>(self, action: impl FnOnce() -> T) -> (Vec<Seen>, T) {
+        let mut copies = Copies::of(&self.0);
         let done = AtomicBool::new(false);
         thread::scope(|scope| {
             let reader = scope.spawn(|| {
-                let mut packet = vec![0; 1 << 16];
                 let mut seen = Vec::new();
                 loop {
-                    match self.0.read(&mut packet) {
-                        Ok(size) => {
-                            seen.extend(Seen::read(&packet[..size]).filter(|seen| !seen.data.is_empty()));
-                        }
-                        Err(_) if done.load(Ordering::Relaxed) => return seen,
-                        Err(_) => {}
+                    let is_last = done.load(Ordering::Relaxed);
+                    while copies.next(|packet| {
+                        seen.extend(Seen::read(packet).filter(|seen| !seen.data.is_empty()));
+                    }) {}
+                    if is_last {
+                        return seen;
                     }
+                    thread::sleep(Duration::from_millis(5));
                 }
             });
             let result = action();
@@ -306,6 +306,59 @@ impl Sniffer {
             }
         }
         &self.1
+    }
+}
+
+/// Memory in which the kernel leaves a copy of each packet at the moment when it comes.
+struct Copies {
+    start: *mut u8,
+    next: usize,
+}
+
+// Nobody else has the address.
+unsafe impl Send for Copies {}
+
+impl Copies {
+    /// Enough for the first words of a connection, but not for all that the kernel sends in one go.
+    const SIZE: usize = 1 << 14;
+    const COUNT: usize = 1 << 12;
+
+    fn of(socket: &Socket) -> Self {
+        let (size, count) = (Self::SIZE as u32, Self::COUNT as u32);
+        let wish =
+            libc::tpacket_req { tp_block_size: size, tp_block_nr: count, tp_frame_size: size, tp_frame_nr: count };
+        let length = size_of_val(&wish) as libc::socklen_t;
+        let (level, name, wish) = (libc::SOL_PACKET, libc::PACKET_RX_RING, (&raw const wish).cast());
+        let result = unsafe { libc::setsockopt(socket.as_raw_fd(), level, name, wish, length) };
+        assert_eq!(result, 0, "{}", io::Error::last_os_error());
+        let (rights, socket) = (libc::PROT_READ | libc::PROT_WRITE, socket.as_raw_fd());
+        let length = Self::SIZE * Self::COUNT;
+        let start = unsafe { libc::mmap(ptr::null_mut(), length, rights, libc::MAP_SHARED, socket, 0) };
+        assert_ne!(start, libc::MAP_FAILED, "{}", io::Error::last_os_error());
+        Self { start: start.cast(), next: 0 }
+    }
+
+    /// Shows the next one to `look`, if there is one.
+    fn next(&mut self, look: impl FnOnce(&[u8])) -> bool {
+        let place = unsafe { self.start.add(self.next * Self::SIZE) };
+        let head = place.cast::<libc::tpacket_hdr>();
+        let status = unsafe { AtomicU64::from_ptr((&raw mut (*head).tp_status).cast()) };
+        let now = status.load(Ordering::Acquire);
+        if now & u64::from(libc::TP_STATUS_USER) == 0 {
+            return false;
+        }
+        assert_eq!(now & u64::from(libc::TP_STATUS_LOSING), 0, "there was no room for all packets");
+        let (at, size) = unsafe { ((*head).tp_net, (*head).tp_snaplen) };
+        look(unsafe { slice::from_raw_parts(place.add(at.into()), size as usize) });
+        status.store(libc::TP_STATUS_KERNEL.into(), Ordering::Release);
+        self.next = (self.next + 1) % Self::COUNT;
+        true
+    }
+}
+
+impl Drop for Copies {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.start.cast(), Self::SIZE * Self::COUNT) };
     }
 }
 

@@ -1016,7 +1016,10 @@ fn one_fake_name(daemon: &mut Daemon, is_quic: bool, way: &str, more: &Value) ->
         let result = daemon.start(with(plan(A), json!({ "config": config })));
         let mut checks = vec![expect(format!("{title}: it starts: {result:?}"), result.is_ok())];
         checks.push(if is_possible {
-            all_go(BROWSER, A)
+            // It may have to find out first how far the server is.
+            let began = Instant::now();
+            let (text, holds) = all_go(App { patience: Duration::from_secs(10), ..BROWSER }, A);
+            (format!("{text}, after {:?}", began.elapsed()), holds)
         } else {
             let answer = BROWSER.asks(HOST, 80, Type::STREAM);
             expect(format!("nothing gets through: {answer}"), answer != A && answer != DIRECT)
@@ -1074,9 +1077,11 @@ fn one_fake_name(daemon: &mut Daemon, is_quic: bool, way: &str, more: &Value) ->
             let number = line.iter().take_while(is_fake).count();
             let total = line.iter().filter(is_fake).count();
             let text = format!("{number} of {total} fake ones come first, of {}", line.len());
-            checks.push(expect(text, number == count && total == count && line.len() > count));
+            checks.push(expect(text, number == count && total == count));
         }
-        checks.push(expect("there is a connection", !lines.is_empty()));
+        // Whoever gives up early only gets to the fake ones.
+        let goes_on = lines.iter().any(|line| line.len() > count);
+        checks.push(expect("there is a connection", goes_on));
         return checks;
     }
     let mut good = 0;
@@ -1380,6 +1385,8 @@ fn same_server_elsewhere(daemon: &mut Daemon) -> Vec<Check> {
     special["specials"][0]["config"] = config(A);
     let result = daemon.start(special);
     let mut checks = vec![expect(format!("it changes: {result:?}"), result.is_ok()), all_go(BROWSER, A)];
+    // The one from before may still finish what it has begun.
+    checks.push(expect("one core", eventually(|| processes(CORE).len() == 1)));
     let core = processes(CORE);
     for network in ["wlan0", "rmnet0"] {
         let mut old = Line::open(BROWSER, 80, Type::STREAM);
