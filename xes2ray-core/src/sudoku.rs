@@ -357,7 +357,12 @@ fn seeds(mut seed: i64, shift: u32) -> Vec<u64> {
 
 /// The table in Go's library. Each number is the sum of two before it, so the one after so many steps is a sum
 /// of the first ones.
-fn table() -> Vec<u64> {
+fn table() -> &'static [u64] {
+    static TABLE: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(make_table)
+}
+
+fn make_table() -> Vec<u64> {
     // Multiplies two of these, whose places are powers of a number for which `x^607 = x^334 + 1`.
     let multiply = |one: &[u64], other: &[u64]| {
         let mut all = vec![0u64; 2 * LENGTH - 1];

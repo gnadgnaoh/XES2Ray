@@ -532,6 +532,7 @@ impl Handshake {
                 let mut all = Reader(body);
                 let mut read = || Some((all.number(2)?, all.number(3)?, all.sized(3)?));
                 let (way, size, packed) = read().context("the certificates are cut")?;
+                ensure!(all.0.is_empty(), "the certificates have extra data");
                 self.take_certificates(&unpack(way, size, packed)?)?;
             }
             (Wait::Proof, CERTIFICATE_VERIFY) => {
@@ -594,7 +595,7 @@ impl Handshake {
         let mut proof = [0; 8];
         let secret = suite.extract(&suite.zero(), &lock.random);
         suite.expand(&secret, label, seen.finish().as_ref(), &mut proof);
-        proof == said
+        ring::constant_time::verify_slices_are_equal(&proof, said).is_ok()
     }
 
     /// Notes whether the server has found it. If not, only the hello outside counts.

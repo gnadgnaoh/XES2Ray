@@ -126,9 +126,9 @@ pub fn sum(data: &[u8]) -> u64 {
 
 /// Makes 16 bits of it.
 pub fn fold(mut sum: u64) -> u16 {
-    while sum > 0xffff {
-        sum = (sum >> 16) + (sum & 0xffff);
-    }
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum = (sum & 0xffff) + (sum >> 16);
     sum as u16
 }
 
@@ -189,6 +189,7 @@ impl Puzzles {
             || !piece.is_last && !content.len().is_multiple_of(8)
             || puzzle.size.is_some_and(|size| end > size || piece.is_last && end != size)
             || piece.is_last && puzzle.data.len() > end
+            || puzzle.known.len() >= 64
             || puzzle.known.iter().any(|known| start < known.1 && known.0 < end);
         if is_strange {
             // The same one may come twice. Everything else is an attack.

@@ -82,7 +82,10 @@ pub fn learn(server: &Server, list: Option<&[u8]>, seconds: u32) {
             note!(Debug, "the key that hides the name of {} counts for {seconds} s", server.tag);
             seek.until.set(sys::time() + u64::from(seconds) * 1000);
         }
-        Err(error) => note!(Warning, "the key that hides the name of {} is not published: {error:#}", server.tag),
+        Err(error) => {
+            seek.until.set(sys::time() + 10_000);
+            note!(Warning, "the key that hides the name of {} is not published: {error:#}", server.tag);
+        }
     }
 }
 

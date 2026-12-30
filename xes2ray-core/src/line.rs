@@ -396,7 +396,7 @@ impl Line {
                 return Ok(false);
             };
             lure.search = None;
-            let found = fake.known.borrow().choose(found);
+            let found = fake.known.borrow().choose(ends, found);
             if found == 0 {
                 return Err(io::Error::other(format!("{place} is too near for a fake name by ttl")));
             }

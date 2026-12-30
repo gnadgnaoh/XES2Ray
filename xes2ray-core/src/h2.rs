@@ -115,7 +115,7 @@ impl Frames {
             self.left = usize::from(self.head[0]) << 16 | usize::from(self.head[1]) << 8 | usize::from(self.head[2]);
             ensure!(self.left <= LARGEST, "a frame is too large");
             (self.padding, self.begun) = (0, false);
-            self.body = Vec::new();
+            self.body.clear();
         }
         let (kind, flags) = (self.head[3], self.head[4]);
         let stream = u32::from_be_bytes([self.head[5] & 127, self.head[6], self.head[7], self.head[8]]);

@@ -707,17 +707,19 @@ impl Core {
         if self.flows.len() + self.pipes.len() + self.sessions.len() + self.voices.len() > 0 || self.has_names() {
             self.keep_clean();
         }
-        // The kernel gets back what a busy time has needed.
-        self.clients.shrink_to(64);
-        self.places.shrink_to(64);
-        if let Some(device) = &self.device {
-            device.tidy();
+        // Only hand hot pages back to the kernel when nothing active needs them.
+        if self.flows.len() + self.pipes.len() + self.sessions.len() == 0 {
+            self.clients.shrink_to(64);
+            self.places.shrink_to(64);
+            if let Some(device) = &self.device {
+                device.tidy();
+            }
+            self.batch = None;
+            sys::give_back(&mut self.inbox);
+            sys::give_back(&mut self.wire);
+            self.said.tidy();
+            unsafe { trim() };
         }
-        self.batch = None;
-        sys::give_back(&mut self.inbox);
-        sys::give_back(&mut self.wire);
-        self.said.tidy();
-        unsafe { trim() };
     }
 
     // Doors

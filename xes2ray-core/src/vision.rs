@@ -34,8 +34,9 @@ pub const LAST_SIZE: usize = 24;
 
 /// Finds out what travels in a connection from the first words of both sides.
 struct Filter {
-    /// So many pieces are still looked at.
-    left: i32,
+    /// So many pieces are still looked at in each direction.
+    left_up: i32,
+    left_down: i32,
     /// The server's hello, as long as a part of it is missing.
     hello: Vec<u8>,
     is_tls: bool,
@@ -48,15 +49,15 @@ struct Filter {
 impl Filter {
     /// The app says something.
     fn look_up(&mut self, data: &[u8]) {
-        if self.left > 0 {
-            self.left -= 1;
+        if self.left_up > 0 {
+            self.left_up -= 1;
             self.is_tls |= matches!(data, [tls::HANDSHAKE, 3, _, _, _, 1, ..]);
         }
     }
 
     /// So does the server. Its hello may come in parts.
     fn look_down(&mut self, data: &[u8]) {
-        if self.left <= 0 {
+        if self.left_down <= 0 {
             return;
         }
         self.hello.extend_from_slice(&data[..data.len().min(LONGEST_HELLO - self.hello.len())]);
@@ -64,14 +65,14 @@ impl Filter {
         if !hello.iter().zip([tls::HANDSHAKE, 3, 3]).all(|(byte, start)| *byte == start)
             || hello.get(5).is_some_and(|kind| *kind != 2)
         {
-            self.left -= 1;
+            self.left_down -= 1;
             self.hello.clear();
         } else if hello.len() > 5 {
             (self.is_tls, self.is_new) = (true, true);
             let strong = is_strong(hello);
             if strong.is_some() || hello.len() == LONGEST_HELLO {
                 self.is_enough = strong == Some(true);
-                (self.left, self.hello) = (0, Vec::new());
+                (self.left_down, self.hello) = (0, Vec::new());
             }
         }
     }
@@ -104,6 +105,9 @@ struct Records {
     /// The rest of the last one, and its type.
     left: usize,
     kind: u8,
+    /// A partial TLS record header left over from the end of the last write.
+    head: [u8; tls::HEAD],
+    have: usize,
 }
 
 impl Records {
@@ -111,9 +115,30 @@ impl Records {
     /// these are no records.
     fn end(&mut self, data: &[u8]) -> usize {
         let (mut at, mut kind) = (self.left, self.kind);
+        let (mut held, mut have) = (self.head, self.have);
         let mut shakes = at > 0 && kind == tls::HANDSHAKE;
         let mut end = if at > 0 && kind == tls::DATA && at <= data.len() { at } else { 0 };
         *self = Self::default();
+        if have > 0 {
+            let need = tls::HEAD - have;
+            let take = need.min(data.len());
+            held[have..have + take].copy_from_slice(&data[..take]);
+            have += take;
+            if have < tls::HEAD {
+                self.head = held;
+                self.have = have;
+                return 0;
+            }
+            kind = held[0];
+            if !(tls::CHANGE..=tls::DATA).contains(&kind) || held[1] != 3 {
+                return 0;
+            }
+            shakes |= kind == tls::HANDSHAKE;
+            at = take + usize::from(u16::from_be_bytes([held[3], held[4]]));
+            if kind == tls::DATA && at <= data.len() {
+                end = at;
+            }
+        }
         while let Some(head) = data.get(at..at + tls::HEAD) {
             kind = head[0];
             if !(tls::CHANGE..=tls::DATA).contains(&kind) || head[1] != 3 {
@@ -125,8 +150,12 @@ impl Records {
                 end = at;
             }
         }
-        if at >= data.len() {
-            *self = Self { left: at - data.len(), kind };
+        if at < data.len() {
+            let tail = &data[at..];
+            self.head[..tail.len()].copy_from_slice(tail);
+            self.have = tail.len();
+        } else if at > data.len() {
+            *self = Self { left: at - data.len(), kind, head: [0; tls::HEAD], have: 0 };
         }
         if shakes { 0 } else { end }
     }
@@ -155,6 +184,8 @@ pub struct Vision {
     /// The same for what comes, which first has blocks too.
     reads: bool,
     is_begun: bool,
+    first_buf: [u8; FIRST],
+    first_len: usize,
     pub is_bare_down: bool,
     head: [u8; HEAD],
     have: usize,
@@ -169,13 +200,22 @@ impl Vision {
         Self {
             id,
             seed,
-            filter: Filter { left: PIECES, hello: Vec::new(), is_tls: false, is_new: false, is_enough: false },
+            filter: Filter {
+                left_up: PIECES,
+                left_down: PIECES,
+                hello: Vec::new(),
+                is_tls: false,
+                is_new: false,
+                is_enough: false,
+            },
             pads: true,
             is_first: true,
             up: Records::default(),
             is_bare_up: false,
             reads: true,
             is_begun: false,
+            first_buf: [0; FIRST],
+            first_len: 0,
             is_bare_down: false,
             head: [0; HEAD],
             have: 0,
@@ -196,7 +236,7 @@ impl Vision {
 
     /// Whether it is still of interest what comes.
     pub fn looks(&self) -> bool {
-        self.reads || self.filter.left > 0
+        self.reads || self.filter.left_down > 0
     }
 
     fn block(&mut self, out: &mut Vec<u8>, data: &[u8], next: u8, is_long: bool, dice: u64) {
@@ -228,7 +268,7 @@ impl Vision {
             return 0;
         }
         let end = self.up.end(data);
-        let is_complete = self.filter.is_tls && end > 0;
+        let is_complete = self.filter.is_tls && self.filter.is_new && end > 0;
         let size = if is_complete { end } else { data.len() };
         let mut done = 0;
         for piece in data[..size].chunks(LARGEST) {
@@ -238,7 +278,7 @@ impl Vision {
                 if done == size {
                     next = if self.filter.is_enough { BARE } else { END };
                 }
-            } else if !self.filter.is_new && self.filter.left <= 1 {
+            } else if !self.filter.is_new && self.filter.left_up <= 1 {
                 // It is something else.
                 next = END;
             }
@@ -264,11 +304,35 @@ impl Vision {
                 continue;
             }
             if self.reads && !self.is_begun {
-                self.is_begun = true;
-                if data.len() >= FIRST && data[..16] == self.id {
-                    data = &data[16..];
+                if self.first_len == 0 && data.len() >= FIRST {
+                    self.is_begun = true;
+                    if data[..16] == self.id {
+                        data = &data[16..];
+                    } else {
+                        self.reads = false;
+                    }
                 } else {
-                    self.reads = false;
+                    let take = (FIRST - self.first_len).min(data.len());
+                    self.first_buf[self.first_len..self.first_len + take].copy_from_slice(&data[..take]);
+                    self.first_len += take;
+                    data = &data[take..];
+                    if self.first_len < FIRST {
+                        continue;
+                    }
+                    self.is_begun = true;
+                    if self.first_buf[..16] == self.id {
+                        let rest = &self.first_buf[16..FIRST];
+                        self.head = rest.try_into().expect("head size");
+                        self.have = HEAD;
+                        let [next, sizes @ ..] = self.head;
+                        ensure!(next <= BARE, "the server pads in an unknown way: {next}");
+                        self.content = usize::from(u16::from_be_bytes([sizes[0], sizes[1]]));
+                        self.padding = usize::from(u16::from_be_bytes([sizes[2], sizes[3]]));
+                    } else {
+                        self.reads = false;
+                        self.filter.look_down(&self.first_buf[..FIRST]);
+                        out.push(part(&self.first_buf[..FIRST]));
+                    }
                 }
             }
             while self.reads && !data.is_empty() {
@@ -368,7 +432,7 @@ mod tests {
     /// The other side, which has found out the same.
     fn server(is_enough: bool) -> Vision {
         let mut vision = Vision::new(ID, SEED);
-        vision.filter = Filter { left: 0, hello: Vec::new(), is_tls: true, is_new: true, is_enough };
+        vision.filter = Filter { left_up: 0, left_down: 0, hello: Vec::new(), is_tls: true, is_new: true, is_enough };
         vision
     }
 

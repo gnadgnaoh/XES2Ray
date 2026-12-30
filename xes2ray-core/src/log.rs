@@ -1,8 +1,9 @@
 //! Lines for the log of the app, in the form that it knows from Xray.
 
 use std::cell::RefCell;
-use std::fmt::{Arguments, Write as _};
+use std::fmt::Arguments;
 use std::fs::File;
+use std::io::Write as _;
 use std::mem::ManuallyDrop;
 use std::os::fd::FromRawFd;
 use std::os::unix::fs::FileTypeExt;
@@ -25,7 +26,7 @@ static LEVEL: AtomicU8 = AtomicU8::new(Level::Warning as u8);
 static ACCESS: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
-    static WAITING: RefCell<(String, usize)> = const { RefCell::new((String::new(), 0)) };
+    static WAITING: RefCell<(Vec<u8>, usize, usize)> = const { RefCell::new((Vec::new(), 0, 0)) };
 }
 
 /// Shows everything up to `level`, and with `access` a line for each connection.
@@ -47,8 +48,8 @@ pub fn write(level: Option<Level>, text: Arguments) {
     WAITING.with(|all| {
         // Someone makes a mistake while writing a line.
         let Ok(mut all) = all.try_borrow_mut() else { return };
-        let (waiting, lost) = &mut *all;
-        if waiting.len() > ROOM {
+        let (waiting, done, lost) = &mut *all;
+        if waiting.len() - *done > ROOM {
             *lost += 1;
             return;
         }
@@ -65,21 +66,30 @@ pub fn write(level: Option<Level>, text: Arguments) {
 
 /// Hands over what was written since the last time.
 pub fn flush() {
-    WAITING.with_borrow_mut(|(waiting, _)| {
-        if waiting.is_empty() {
+    WAITING.with_borrow_mut(|(waiting, done, _)| {
+        if *done >= waiting.len() {
+            waiting.clear();
+            *done = 0;
             return;
         }
-        let count = unsafe { libc::write(1, waiting.as_ptr().cast(), waiting.len()) };
+        let rest = &waiting[*done..];
+        let count = unsafe { libc::write(1, rest.as_ptr().cast(), rest.len()) };
         let interrupted = || std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted;
         match count {
-            0.. if count as usize == waiting.len() => waiting.clear(),
+            0.. if count as usize == rest.len() => {
+                waiting.clear();
+                *done = 0;
+            }
             // The kernel may cut in the middle of a letter.
-            0.. => *waiting = String::from_utf8_lossy(&waiting.as_bytes()[count as usize..]).into_owned(),
+            0.. => *done += count as usize,
             _ if would_wait() || interrupted() => {}
-            _ => waiting.clear(),
+            _ => {
+                waiting.clear();
+                *done = 0;
+            }
         }
         if waiting.is_empty() && waiting.capacity() > ROOM / 8 {
-            *waiting = String::new();
+            *waiting = Vec::new();
         }
     });
 }

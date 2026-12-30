@@ -205,8 +205,13 @@ impl Hello {
         if first == last {
             last ^= 0x1010;
         }
-        // The same in the list of groups and among the keys.
-        let place = |kind: u16| usize::from(kind % 5) + 3;
+        // Distinct GREASE slots for groups, signature schemes, and supported versions.
+        let place = |kind: u16| match kind {
+            crate::browsers::GROUPS => 3,
+            crate::browsers::SCHEMES => 4,
+            crate::browsers::VERSIONS => 5,
+            _ => usize::from(kind % 5) + 6,
+        };
         // Some want only the large key.
         let is_small = wish.is_small && look.shares().iter().any(|group| ![STRANGE, HYBRID].contains(group));
         let is_wanted = |value: &u16| {

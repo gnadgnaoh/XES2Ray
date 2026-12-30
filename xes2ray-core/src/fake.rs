@@ -194,8 +194,15 @@ impl Search {
                 answered = Some(answered.unwrap_or(*hops).min(*hops));
                 return false;
             }
-            // A router may say that this was the end of its way.
-            matches!(socket.take_error(), Ok(None))
+            // A router may say that this was the end of its way; a closed port still reached the server.
+            match socket.take_error() {
+                Ok(None) => true,
+                Ok(Some(error)) if matches!(error.raw_os_error(), Some(libc::ECONNREFUSED | libc::ECONNRESET)) => {
+                    answered = Some(answered.unwrap_or(*hops).min(*hops));
+                    false
+                }
+                _ => false,
+            }
         });
         if let Some(hops) = answered {
             self.enough = Some(self.enough.unwrap_or(hops).min(hops));
@@ -322,13 +329,13 @@ pub struct Distances {
     is_wrong: bool,
     /// What to take for a distance that nobody knows.
     guess: u8,
-    /// More were too many.
-    most: u8,
+    /// More were too many, per pair of addresses.
+    most: Vec<((IpAddr, IpAddr), u8)>,
 }
 
 impl Default for Distances {
     fn default() -> Self {
-        Self { list: Vec::new(), is_wrong: false, guess: GUESS, most: u8::MAX }
+        Self { list: Vec::new(), is_wrong: false, guess: GUESS, most: Vec::new() }
     }
 }
 
@@ -353,8 +360,9 @@ impl Distances {
     }
 
     /// After how many routers our packet ends.
-    pub fn choose(&self, known: Option<u8>) -> u8 {
-        known.unwrap_or(self.guess).min(self.most)
+    pub fn choose(&self, ends: (IpAddr, IpAddr), known: Option<u8>) -> u8 {
+        let limit = self.most.iter().find(|(other, _)| *other == ends).map_or(u8::MAX, |(_, most)| *most);
+        known.unwrap_or(self.guess).min(limit)
     }
 
     /// Perhaps our packet has reached the server, so nothing of what is known about it is sure, not even what the
@@ -367,7 +375,8 @@ impl Distances {
     /// It has done so after so many routers.
     pub fn is_too_far(&mut self, ends: (IpAddr, IpAddr), hops: u8) {
         self.doubt(ends);
-        self.most = hops - 1;
+        self.most.retain(|(other, _)| *other != ends);
+        self.most.push((ends, hops.saturating_sub(1)));
     }
 }
 
@@ -440,7 +449,7 @@ impl Bait {
                 Ok(true) => {
                     let hops = search.found();
                     distances.put(self.ends(), hops, now);
-                    self.shorten(plan, socket, distances.choose(hops), now)
+                    self.shorten(plan, socket, distances.choose(self.ends(), hops), now)
                 }
                 Err(error) => Err(error.context("asking how far the server is")),
             },
@@ -498,7 +507,7 @@ impl Bait {
     /// Does it with a packet that ends its way before the server, once it is known how far that is.
     fn stop_short(&mut self, plan: &Plan, socket: &Socket, distances: &mut Distances, now: u64) -> Result<Next> {
         match plan.hops.filter(|_| !distances.is_wrong).map(Some).or_else(|| distances.get(self.ends(), now)) {
-            Some(hops) => self.shorten(plan, socket, distances.choose(hops), now),
+            Some(hops) => self.shorten(plan, socket, distances.choose(self.ends(), hops), now),
             None => {
                 self.step = Step::Search(Search::new(self.own, self.peer));
                 Ok(Next::Wait(now))
@@ -545,8 +554,8 @@ impl Bait {
             extras.extend_from_slice(&time.to_be_bytes());
             extras.extend_from_slice(&[0; 4]);
         }
-        // Whoever keeps track of the connection takes all but the first of them for its next bytes.
-        let place = if way == Way::Past { sent.wrapping_sub(hello.len() as u32) } else { sent };
+        // Whoever keeps track of the connection takes all of them for old bytes well outside the window.
+        let place = if way == Way::Past { sent.wrapping_sub(hello.len() as u32 + 10_000) } else { sent };
         // No server has a window that is this large at the start, so it does not take this for a late packet.
         let confirmed = if way == Way::Behind { heard.wrapping_sub(1 << 24) } else { heard };
         let mut segment = Vec::with_capacity(20 + extras.len() + hello.len());
@@ -611,6 +620,9 @@ pub fn throw_datagram(own: SocketAddr, peer: SocketAddr, data: &[u8], options: &
     datagram[6..8].copy_from_slice(&(if sum == 0 { 0x1111 } else { sum }).to_ne_bytes());
     let mut head = [0; ip::HEAD];
     let length = ip::write(&mut head, from, to, ip::UDP, size, 0);
+    if !to.is_ipv6() {
+        head[6] = 0x40;
+    }
     let packet = [&head[..length], &datagram].concat();
     sys::send_cut(&socket, &packet, packet.len(), Some(&SocketAddr::new(to, 0).into()))?
         .context("there is no room for it")?;
@@ -750,17 +762,19 @@ mod tests {
     #[test]
     fn nobody_has_to_know_how_far_it_is() {
         let ends = (IpAddr::from([10, 0, 0, 1]), IpAddr::from([10, 0, 0, 2]));
+        let other = (IpAddr::from([10, 0, 0, 1]), IpAddr::from([10, 0, 0, 3]));
         let mut distances = Distances::default();
         distances.put(ends, None, 0);
-        assert_eq!((distances.get(ends, 0), distances.choose(None)), (Some(None), GUESS));
+        assert_eq!((distances.get(ends, 0), distances.choose(ends, None)), (Some(None), GUESS));
         // Soon someone asks again.
         assert_eq!(distances.get(ends, UNKNOWN), None);
         distances.put(ends, Some(9), 0);
-        assert_eq!((distances.get(ends, UNKNOWN), distances.choose(None)), (Some(Some(9)), 9));
-        // What cannot be right is no example for others, and a guess that went too far is not made again.
+        assert_eq!((distances.get(ends, UNKNOWN), distances.choose(ends, None)), (Some(Some(9)), 9));
+        // What cannot be right is no example for others, and a guess that went too far is not made again for it.
         distances.put(ends, Some(24), 0);
-        assert_eq!(distances.choose(None), 9);
+        assert_eq!(distances.choose(ends, None), 9);
         distances.is_too_far(ends, 9);
-        assert_eq!((distances.get(ends, 0), distances.choose(None), distances.choose(Some(9))), (None, 8, 8));
+        assert_eq!((distances.get(ends, 0), distances.choose(ends, None), distances.choose(ends, Some(9))), (None, 8, 8));
+        assert_eq!(distances.choose(other, Some(12)), 12);
     }
 }
