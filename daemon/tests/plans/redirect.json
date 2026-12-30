@@ -1,6 +1,6 @@
 {
   "a": {
-    "id": "1f580346bf339064",
+    "id": "4aefaf7785f1ae2c",
     "name": "a",
     "config": {
       "log": {
@@ -438,7 +438,7 @@
     "autostart": false
   },
   "b": {
-    "id": "292051cd63fd0f76",
+    "id": "6d52c0d88d05c00d",
     "name": "b",
     "config": {
       "log": {
@@ -876,7 +876,7 @@
     "autostart": false
   },
   "named": {
-    "id": "c137f3d360e265ef",
+    "id": "543eb74d18db148c",
     "name": "named",
     "config": {
       "log": {
@@ -1323,7 +1323,7 @@
     "autostart": false
   },
   "careful": {
-    "id": "907179592aa37229",
+    "id": "e1c9e0b418706307",
     "name": "a",
     "config": {
       "log": {
@@ -1763,7 +1763,7 @@
     "autostart": false
   },
   "pair": {
-    "id": "ff2a13c181fa2354",
+    "id": "2219c4f4b12e87db",
     "name": "a",
     "config": {
       "log": {
@@ -2221,7 +2221,7 @@
     "autostart": false
   },
   "special": {
-    "id": "676ce85ab750b77e",
+    "id": "6fada51bfe706352",
     "name": "a",
     "config": {
       "log": {
