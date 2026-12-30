@@ -771,9 +771,10 @@ impl Core {
                 }
                 (Stage::Login, _) => {
                     let user = read_login(data).and_then(|(name, word)| {
-                        accounts
-                            .iter()
-                            .position(|(user, password)| (user.as_bytes(), password.as_bytes()) == (name, word))
+                        accounts.iter().position(|(user, password)| {
+                            ring::constant_time::verify_slices_are_equal(user.as_bytes(), name).is_ok()
+                                && ring::constant_time::verify_slices_are_equal(password.as_bytes(), word).is_ok()
+                        })
                     });
                     reply(flow, &[1, u8::from(user.is_none())])?;
                     flow.user =

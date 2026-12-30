@@ -1775,7 +1775,8 @@ impl Core {
             match &conn.kind {
                 Kind::H1(_) => self.offer(conn),
                 Kind::H2(_) => {
-                    h2::preface(&mut conn.control);
+                    let family = conn.server.tls.as_ref().map_or("chrome", |tls| tls.look.family);
+                    h2::preface_for(&mut conn.control, family);
                     self.take_over(conn);
                 }
                 _ => self.take_over(conn),

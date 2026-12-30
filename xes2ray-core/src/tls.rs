@@ -249,7 +249,12 @@ impl Half {
         ensure!(size <= LARGEST, "a record is too large");
         let around = self.around(kind, size);
         let mut nonce = self.nonce();
-        if lead > 0 {
+        if lead == 8 {
+            let mut said = [0u8; 12];
+            said[..4].copy_from_slice(&self.iv[..4]);
+            said[4..].copy_from_slice(&record[HEAD..HEAD + 8]);
+            nonce = Nonce::assume_unique_for_key(said);
+        } else if lead > 0 {
             let said = [&self.iv[..4], &record[HEAD..HEAD + lead]].concat();
             nonce = Nonce::try_assume_unique_for_key(&said).ok().context("a nonce of a wrong size")?;
         }
@@ -352,7 +357,13 @@ impl Keys {
     /// Whether this record is the server's last one, which ends the connection. If not, nothing changes.
     pub fn is_end(&mut self, record: &[u8]) -> bool {
         let number = self.open.number;
-        let is_end = self.open.open(&mut record.to_vec()).is_ok_and(|(kind, _)| kind == ALERT);
+        let is_end = if record.len() == 24 {
+            let mut buf = [0u8; 24];
+            buf.copy_from_slice(record);
+            self.open.open(&mut buf).is_ok_and(|(kind, _)| kind == ALERT)
+        } else {
+            self.open.open(&mut record.to_vec()).is_ok_and(|(kind, _)| kind == ALERT)
+        };
         if !is_end {
             self.open.number = number;
         }

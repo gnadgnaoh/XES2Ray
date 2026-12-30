@@ -523,9 +523,11 @@ impl Quic {
     pub fn receive(&mut self, batch: &mut Batch, inbox: &mut [u8], now: Instant) -> Result<Heard> {
         let (before, address) = (self.news.read.get(), known(self.line.address));
         let (endpoint, connection) = (&mut self.endpoint, &mut self.connection);
+        let mut response_buf = Vec::new();
         let heard = self.line.receive(batch, inbox, now, |datagram| {
+            response_buf.clear();
             // Whoever it comes from, the keys tell whether it is from the server.
-            let event = endpoint.handle(now, address, None, None, datagram, &mut Vec::new());
+            let event = endpoint.handle(now, address, None, None, datagram, &mut response_buf);
             if let Some(DatagramEvent::ConnectionEvent(_, event)) = event {
                 connection.handle_event(event);
             }

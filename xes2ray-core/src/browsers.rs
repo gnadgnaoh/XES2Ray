@@ -53,6 +53,7 @@ pub struct Look {
     pub items: Vec<Item>,
     /// The order is another one each time.
     pub is_shuffled: bool,
+    pub family: &'static str,
 }
 
 const CHROME: &str = "* 1301 1302 1303 c02b c02f c02c c030 cca9 cca8 c013 c014 9c 9d 2f 35";
@@ -268,6 +269,7 @@ impl Look {
             ciphers: numbers(ciphers),
             items: rest.unwrap_or(items).split_ascii_whitespace().map(item).collect(),
             is_shuffled: rest.is_some(),
+            family: "chrome",
         }
     }
 
@@ -314,7 +316,17 @@ impl Look {
         };
         let known = |name: &str| {
             let row = LOOKS.iter().find(|(names, ..)| names.split(' ').any(|known| known == name));
-            row.map(|(_, ciphers, items)| Self::new(ciphers, items))
+            row.map(|(_, ciphers, items)| {
+                let mut look = Self::new(ciphers, items);
+                look.family = if name.starts_with("firefox") {
+                    "firefox"
+                } else if name.starts_with("safari") || name.starts_with("ios") {
+                    "safari"
+                } else {
+                    "chrome"
+                };
+                look
+            })
         };
         let look = match name {
             "randomized" | "randomizedalpn" => return randomized(true, is_reality),
@@ -330,7 +342,7 @@ impl Look {
         let family = match name.split('_').next() {
             Some("firefox") => "firefox_148",
             Some("safari" | "ios") => "safari_26_3",
-            _ => "chrome_133",
+            _ => "chrome_155",
         };
         known(family).context("no look")
     }
@@ -405,7 +417,7 @@ impl Plain<'_> {
             items.push(Item::Shares(shares));
             items.push(item("2d"));
         }
-        Ok(Look { ciphers, items, is_shuffled: false })
+        Ok(Look { ciphers, items, is_shuffled: false, family: "chrome" })
     }
 }
 
@@ -473,7 +485,7 @@ fn randomized(speaks: bool, is_reality: bool) -> Result<Look> {
     for at in (1..items.len()).rev() {
         items.swap(at, roll(at + 1));
     }
-    Ok(Look { ciphers, items, is_shuffled: false })
+    Ok(Look { ciphers, items, is_shuffled: false, family: "chrome" })
 }
 
 /// Reads the name of a version.

@@ -759,15 +759,40 @@ impl Stream {
         }
     }
 
-    /// Keeps what comes after a gap.
-    fn keep(&mut self, number: u32, data: &[u8]) {
-        let end = number.wrapping_add(data.len() as u32);
-        let end_of = |start: u32, piece: &[u8]| start.wrapping_add(piece.len() as u32);
-        let is_there =
-            |(start, piece): &(u32, Vec<u8>)| after(*start, end) < 0 && after(number, end_of(*start, piece)) < 0;
+    /// Keeps what comes after a gap, trimming partial overlaps.
+    fn keep(&mut self, mut number: u32, mut data: &[u8]) {
         self.latest = number;
-        // The app says it again if only a part of it was new.
-        if data.is_empty() || self.pieces.iter().any(is_there) {
+        if data.is_empty() {
+            return;
+        }
+        let end_of = |start: u32, piece: &[u8]| start.wrapping_add(piece.len() as u32);
+        for &(start, ref piece) in &self.pieces {
+            let piece_end = end_of(start, piece);
+            let end = number.wrapping_add(data.len() as u32);
+            if after(start, end) >= 0 || after(number, piece_end) >= 0 {
+                continue;
+            }
+            if after(number, start) >= 0 && after(piece_end, end) >= 0 {
+                return;
+            }
+            if after(number, start) >= 0 {
+                let skip = piece_end.wrapping_sub(number) as usize;
+                if skip >= data.len() {
+                    return;
+                }
+                number = piece_end;
+                data = &data[skip..];
+            } else if after(end, piece_end) <= 0 {
+                let keep = start.wrapping_sub(number) as usize;
+                if keep == 0 {
+                    return;
+                }
+                data = &data[..keep];
+            } else {
+                return;
+            }
+        }
+        if data.is_empty() {
             return;
         }
         if let Some((_, piece)) = self.pieces.iter_mut().find(|(start, piece)| end_of(*start, piece) == number) {

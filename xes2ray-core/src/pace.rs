@@ -18,7 +18,7 @@ const LEAST: f64 = 0.8;
 const UNKNOWN: u64 = 10_240;
 /// Seconds: what was not sent in this time is not sent later, and how long it takes until there is more.
 const BURST: f64 = 0.01;
-const BREAK: f64 = 0.002;
+const BREAK: f64 = 0.005;
 
 /// Bytes in a second. What decides about them and what sends them share this.
 struct Speed {

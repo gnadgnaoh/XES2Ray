@@ -430,7 +430,9 @@ impl Core {
             };
             let count = self.epoll.wait(&mut events, limit)?;
             self.now = self.start.elapsed().as_millis() as u64 + 1;
-            self.asleep = sys::asleep();
+            if limit != Some(Duration::ZERO) {
+                self.asleep = sys::asleep();
+            }
             if let Some(device) = &self.device {
                 device.now.set(self.now);
             }

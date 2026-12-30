@@ -105,7 +105,7 @@ pub struct Config {
     trust: Trust,
     protocols: Vec<String>,
     /// Whom this program looks like.
-    look: Look,
+    pub look: Look,
     /// The oldest version that is good enough.
     least: u16,
     pub cover: Option<Cover>,

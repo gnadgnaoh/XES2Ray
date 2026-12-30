@@ -145,16 +145,31 @@ impl Noise {
         Self { key, number: u128::from_be_bytes(*start), block: [0; 16], left: 0 }
     }
 
-    fn apply(&mut self, data: &mut [u8]) {
-        for byte in data {
-            if self.left == 0 {
-                self.block = self.number.to_be_bytes();
-                self.key.encrypt_block((&mut self.block).into());
-                self.number = self.number.wrapping_add(1);
-                self.left = 16;
+    fn apply(&mut self, mut data: &mut [u8]) {
+        if self.left > 0 {
+            let take = self.left.min(data.len());
+            let start = 16 - self.left;
+            for (byte, mask) in data[..take].iter_mut().zip(&self.block[start..]) {
+                *byte ^= *mask;
             }
-            *byte ^= self.block[16 - self.left];
-            self.left -= 1;
+            self.left -= take;
+            data = &mut data[take..];
+        }
+        let (chunks, tail) = data.as_chunks_mut::<16>();
+        for chunk in chunks {
+            let mut mask = self.number.to_be_bytes();
+            self.key.encrypt_block((&mut mask).into());
+            self.number = self.number.wrapping_add(1);
+            *chunk = (u128::from_ne_bytes(*chunk) ^ u128::from_ne_bytes(mask)).to_ne_bytes();
+        }
+        if !tail.is_empty() {
+            self.block = self.number.to_be_bytes();
+            self.key.encrypt_block((&mut self.block).into());
+            self.number = self.number.wrapping_add(1);
+            for (byte, mask) in tail.iter_mut().zip(&self.block) {
+                *byte ^= *mask;
+            }
+            self.left = 16 - tail.len();
         }
     }
 }
