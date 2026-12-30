@@ -238,7 +238,7 @@ pub fn run(command: &mut Command, input: &[u8], limit: Duration) -> Result<Outpu
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let (mut out_open, mut err_open) = (true, true);
     let mut chunk = [0u8; 8192];
-    let drain = |pipe: &mut _, open: &mut bool, buf: &mut Vec<u8>| -> io::Result<()> {
+    let mut drain = |pipe: &mut dyn Read, open: &mut bool, buf: &mut Vec<u8>| -> io::Result<()> {
         loop {
             match pipe.read(&mut chunk) {
                 Ok(0) => {

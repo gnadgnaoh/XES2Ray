@@ -778,7 +778,10 @@ mod tests {
         distances.put(ends, Some(24), 0);
         assert_eq!(distances.choose(ends, None), 9);
         distances.is_too_far(ends, 9);
-        assert_eq!((distances.get(ends, 0), distances.choose(ends, None), distances.choose(ends, Some(9))), (None, 8, 8));
+        assert_eq!(
+            (distances.get(ends, 0), distances.choose(ends, None), distances.choose(ends, Some(9))),
+            (None, 8, 8)
+        );
         assert_eq!(distances.choose(other, Some(12)), 12);
     }
 }
