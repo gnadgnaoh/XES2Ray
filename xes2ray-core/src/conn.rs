@@ -585,7 +585,20 @@ impl Conn {
         self.fate.is_some()
     }
 
-    fn give_up(&mut self, error: anyhow::Error) {
+    /// Whether raw bytes from an app socket can be spliced straight into this connection.
+    pub fn can_splice(&self) -> bool {
+        self.vision.as_ref().is_some_and(|v| v.is_bare_up)
+            && matches!(self.kind, Kind::Raw)
+            && self.masks.is_none()
+            && self.out.is_empty()
+            && self.ahead.is_empty()
+            && self.control.is_empty()
+            && self.fate.is_none()
+            && self.writable
+            && self.socket.is_some()
+    }
+
+    pub fn give_up(&mut self, error: anyhow::Error) {
         self.fate.get_or_insert(error.context("sending"));
         (self.readable, self.hangup, self.leaving, self.writable) = (true, true, true, false);
         self.out = Vec::new();

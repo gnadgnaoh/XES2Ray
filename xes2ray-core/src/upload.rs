@@ -16,7 +16,8 @@ use crate::flow::{Flow, Near};
 use crate::h1::LANES;
 use crate::hpack;
 use crate::keep::Words;
-use crate::sys::{self, part};
+use crate::side::Side;
+use crate::sys::{self, Spliced, part};
 use crate::{grpc, h2, h3, qpack, tls, ws};
 
 /// Records that are sent at once at most, and at least if the server does not take so much.
@@ -180,6 +181,8 @@ impl Core {
                 self.send_copied(conn, flow, http)?
             } else if conn.vision.as_ref().is_some_and(|vision| vision.pads()) {
                 self.send_padded(conn, flow)?
+            } else if let Some(sent) = self.send_spliced(conn, flow)? {
+                sent
             } else {
                 self.send_some(conn, flow, http)?
             };
@@ -265,6 +268,50 @@ impl Core {
             self.arm(&mut flow.timer, FLOW, flow.token);
         }
         self.now < end
+    }
+
+    /// Zero-copy upload for XTLS-Vision direct (bare) TCP streams when no framing or buffering is active.
+    fn send_spliced(&mut self, conn: &mut Conn, flow: &mut Flow) -> Result<Option<bool>> {
+        if !conn.can_splice() || flow.crypt.is_some() || !flow.head.is_empty() || flow.sent.is_some() || !flow.readable
+        {
+            return Ok(None);
+        }
+        let (Some(pipe), Near::App(Side::Socket(from)), Some(to)) = (&self.splice, &flow.near, &conn.socket) else {
+            return Ok(None);
+        };
+        match pipe.transfer(from, to, WIRE)? {
+            Spliced::Blocked => {
+                flow.readable = false;
+                Ok(Some(false))
+            }
+            Spliced::Eof => {
+                flow.uploaded = true;
+                self.has_sent(flow, &[], 0);
+                Ok(Some(false))
+            }
+            Spliced::Unsupported => {
+                self.splice = None;
+                Ok(None)
+            }
+            Spliced::Moved { total, leftover } => {
+                if total < WIRE && !flow.hangup {
+                    flow.readable = false;
+                }
+                self.has_sent(flow, &[], total);
+                conn.note_amount(total, self.now);
+                if !leftover.is_empty() {
+                    conn.writable = false;
+                    conn.room = (conn.room / 2).max(LEAST_ROOM);
+                    conn.out = leftover;
+                }
+                Ok(Some(true))
+            }
+            Spliced::WriteError { total, error } => {
+                self.has_sent(flow, &[], total);
+                conn.give_up(error.into());
+                Ok(Some(false))
+            }
+        }
     }
 
     /// Sends as much as possible at once. Returns whether there may be more.

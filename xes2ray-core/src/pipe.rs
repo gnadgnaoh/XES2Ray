@@ -14,7 +14,7 @@ use crate::rescue::stumble;
 use crate::route::Target;
 use crate::side::Side;
 use crate::slab::Token;
-use crate::sys::{self, Epoll, part};
+use crate::sys::{self, Epoll, Spliced, part};
 
 /// So often something is moved before others have their turn.
 const TURNS: usize = 4;
@@ -187,20 +187,20 @@ impl Pipe {
     }
 
     /// Moves what there is. Returns whether there is more.
-    fn pump(&mut self, room: &mut [u8]) -> Result<bool> {
+    fn pump(&mut self, room: &mut [u8], splice: &mut Option<sys::Splice>) -> Result<bool> {
         if !self.is_open()? {
             return Ok(false);
         }
-        let mut up = shift(&mut self.app, &mut self.peer, room)?;
+        let mut up = shift(&mut self.app, &mut self.peer, room, splice)?;
         let mut down = (0, false);
         if self.app.fate.is_none() {
-            down = shift(&mut self.peer, &mut self.app, room)?;
+            down = shift(&mut self.peer, &mut self.app, room, splice)?;
         }
         self.up += up.0;
         self.down += down.0;
         if self.app.fate.is_some() {
             // It may have said something before it has left.
-            up = shift(&mut self.app, &mut self.peer, room)?;
+            up = shift(&mut self.app, &mut self.peer, room, splice)?;
             self.up += up.0;
         }
         Ok(up.1 || down.1)
@@ -208,11 +208,46 @@ impl Pipe {
 }
 
 /// Moves what one end has for the other. Returns how much it was, and whether there is more.
-fn shift(from: &mut End, to: &mut End, room: &mut [u8]) -> Result<(u64, bool)> {
+fn shift(from: &mut End, to: &mut End, room: &mut [u8], splice: &mut Option<sys::Splice>) -> Result<(u64, bool)> {
     let mut sum = 0;
     for _ in 0..TURNS {
         if !to.flush() || from.ended || !from.readable {
             return Ok((sum, false));
+        }
+        if to.fate.is_none()
+            && to.writable
+            && from.fate.is_none()
+            && let (Side::Socket(from_fd), Side::Socket(to_fd), Some(pipe)) = (&from.side, &to.side, splice.as_ref())
+        {
+            match pipe.transfer(from_fd, to_fd, room.len())? {
+                Spliced::Blocked => {
+                    from.readable = false;
+                    return Ok((sum, false));
+                }
+                Spliced::Eof => {
+                    from.ended = true;
+                    to.side.end();
+                    return Ok((sum, false));
+                }
+                Spliced::Unsupported => *splice = None,
+                Spliced::Moved { total, leftover } => {
+                    sum += total as u64;
+                    if total < room.len() && !from.hangup {
+                        from.readable = false;
+                    }
+                    if !leftover.is_empty() {
+                        to.writable = false;
+                        to.kept = leftover;
+                        to.done = 0;
+                    }
+                    continue;
+                }
+                Spliced::WriteError { total, error } => {
+                    sum += total as u64;
+                    (to.readable, to.hangup, to.fate) = (true, true, Some(error));
+                    continue;
+                }
+            }
         }
         match from.read(room)? {
             None => from.readable = false,
@@ -295,7 +330,7 @@ impl Core {
         stumble();
         let (up, down) = (pipe.up, pipe.down);
         let result = match pipe.is_settled(&mut self.inbox[..STEP]) {
-            Ok(true) => pipe.pump(&mut self.inbox[..STEP]),
+            Ok(true) => pipe.pump(&mut self.inbox[..STEP], &mut self.splice),
             Ok(false) => {
                 if pipe.timer.deadline == 0 && pipe.trial.as_ref().is_some_and(|trial| trial.said > 0) {
                     pipe.timer.deadline = self.now + PATIENCE;

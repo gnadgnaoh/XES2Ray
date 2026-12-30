@@ -197,6 +197,7 @@ pub struct Core {
     pub inbox: Vec<u8>,
     pub batch: Option<Box<Batch>>,
     pub wire: Vec<u8>,
+    pub splice: Option<sys::Splice>,
     pub front: Vec<u8>,
     /// What the flow `receiver` gets, in `inbox` or in the tail of a connection.
     pub parts: Vec<libc::iovec>,
@@ -388,6 +389,7 @@ impl Core {
             inbox: vec![0; INBOX],
             batch: None,
             wire: vec![0; WIRE],
+            splice: sys::Splice::new().ok(),
             front: Vec::new(),
             parts: Vec::new(),
             receiver: Token::default(),

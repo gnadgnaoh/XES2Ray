@@ -3,7 +3,7 @@
 use std::io;
 use std::mem::{self, MaybeUninit};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::time::Duration;
 
 pub const IN: u32 = (libc::EPOLLIN | libc::EPOLLRDHUP | libc::EPOLLET) as u32;
@@ -618,5 +618,149 @@ impl Epoll {
         }
         let error = io::Error::last_os_error();
         if error.kind() == io::ErrorKind::Interrupted { Ok(0) } else { Err(error) }
+    }
+}
+
+/// Result of one zero-copy [`Splice::transfer`] attempt.
+pub enum Spliced {
+    /// The source socket had no data available right now (`EAGAIN`).
+    Blocked,
+    /// The source socket reached EOF.
+    Eof,
+    /// The kernel refused `splice(2)` on these descriptors; fall back to normal read/write.
+    Unsupported,
+    /// `total` bytes were read from the source. Any bytes that did not fit into the destination
+    /// were drained from the shared pipe into `leftover` so the pipe stays empty.
+    Moved { total: usize, leftover: Vec<u8> },
+    /// `total` bytes were read from the source, then writing to the destination failed with `error`.
+    /// Any remaining bytes in the shared pipe were discarded.
+    WriteError { total: usize, error: io::Error },
+}
+
+/// Reusable non-blocking kernel pipe for zero-copy socket-to-socket transfers via `splice(2)`.
+pub struct Splice {
+    read: OwnedFd,
+    write: OwnedFd,
+}
+
+impl Splice {
+    pub fn new() -> io::Result<Self> {
+        let mut fds = [0; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        unsafe {
+            let _ = libc::fcntl(fds[1], libc::F_SETPIPE_SZ, 128 << 10);
+            Ok(Self { read: OwnedFd::from_raw_fd(fds[0]), write: OwnedFd::from_raw_fd(fds[1]) })
+        }
+    }
+
+    fn splice_once(from: RawFd, to: RawFd, len: usize) -> io::Result<Option<usize>> {
+        let flags = libc::SPLICE_F_NONBLOCK | libc::SPLICE_F_MOVE;
+        check(|| unsafe { libc::splice(from, std::ptr::null_mut(), to, std::ptr::null_mut(), len, flags) })
+    }
+
+    fn drain(&self, mut count: usize, keep: bool) -> Vec<u8> {
+        let mut out = if keep { Vec::with_capacity(count) } else { Vec::new() };
+        let mut buf = [0u8; 4096];
+        while count > 0 {
+            let step = count.min(buf.len());
+            match receive(&self.read, &mut buf[..step]) {
+                Ok(Some(done)) if done > 0 => {
+                    if keep {
+                        out.extend_from_slice(&buf[..done]);
+                    }
+                    count -= done;
+                }
+                _ => break,
+            }
+        }
+        out
+    }
+
+    /// Moves up to `limit` bytes from `from` to `to` without copying through user space.
+    pub fn transfer(&self, from: &impl AsRawFd, to: &impl AsRawFd, limit: usize) -> io::Result<Spliced> {
+        let unsupported = |e: &io::Error| matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::EPERM));
+        let total = match Self::splice_once(from.as_raw_fd(), self.write.as_raw_fd(), limit) {
+            Ok(None) => return Ok(Spliced::Blocked),
+            Ok(Some(0)) => return Ok(Spliced::Eof),
+            Ok(Some(total)) => total,
+            Err(e) if unsupported(&e) => return Ok(Spliced::Unsupported),
+            Err(e) => return Err(e),
+        };
+        let mut left = total;
+        while left > 0 {
+            match Self::splice_once(self.read.as_raw_fd(), to.as_raw_fd(), left) {
+                Ok(None) | Ok(Some(0)) => {
+                    let leftover = self.drain(left, true);
+                    return Ok(Spliced::Moved { total, leftover });
+                }
+                Ok(Some(done)) => left -= done,
+                Err(e) if unsupported(&e) => {
+                    let leftover = self.drain(left, true);
+                    return Ok(Spliced::Moved { total, leftover });
+                }
+                Err(e) => {
+                    let _ = self.drain(left, false);
+                    return Ok(Spliced::WriteError { total, error: e });
+                }
+            }
+        }
+        Ok(Spliced::Moved { total, leftover: Vec::new() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+
+    use super::*;
+
+    #[test]
+    fn splice_moves_data_between_tcp_sockets() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut src_tx = TcpStream::connect(addr).unwrap();
+        let (src_rx, _) = listener.accept().unwrap();
+
+        let listener2 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let dst_tx = TcpStream::connect(addr2).unwrap();
+        let (mut dst_rx, _) = listener2.accept().unwrap();
+
+        src_rx.set_nonblocking(true).unwrap();
+        dst_tx.set_nonblocking(true).unwrap();
+
+        let payload: Vec<u8> = (0..65536).map(|i| (i % 251) as u8).collect();
+        src_tx.write_all(&payload).unwrap();
+        src_tx.shutdown(Shutdown::Write).unwrap();
+
+        let splice = Splice::new().unwrap();
+        let mut leftover = Vec::new();
+        let mut moved = 0;
+        loop {
+            match splice.transfer(&src_rx, &dst_tx, 65536).unwrap() {
+                Spliced::Moved { total, leftover: extra } => {
+                    moved += total;
+                    leftover.extend_from_slice(&extra);
+                    if moved == payload.len() {
+                        break;
+                    }
+                }
+                Spliced::Blocked => std::thread::yield_now(),
+                Spliced::Eof => break,
+                Spliced::Unsupported => return,
+                Spliced::WriteError { error, .. } => panic!("unexpected write error: {error}"),
+            }
+        }
+        assert_eq!(moved, payload.len());
+        assert!(leftover.is_empty());
+
+        dst_tx.shutdown(Shutdown::Write).unwrap();
+        let mut got = Vec::new();
+        dst_rx.read_to_end(&mut got).unwrap();
+        assert_eq!(got, payload);
+        assert!(matches!(splice.transfer(&src_rx, &dst_tx, 4096).unwrap(), Spliced::Eof));
     }
 }
