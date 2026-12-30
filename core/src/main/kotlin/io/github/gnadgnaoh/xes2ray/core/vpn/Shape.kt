@@ -35,8 +35,6 @@ class Shape(ipv6: Boolean) {
             block(192, 168, 16), block(224, 0, 3),
         )
 
-        val NEARBY_RANGES = NEARBY.map { Range(it.toString(), it.length) }
-
         val internet = without(NEARBY, block(0, 0, 0)).map { Range(it.toString(), it.length) }
 
         private fun block(first: Int, second: Int, length: Int) = Block((first shl 24) or (second shl 16), length)

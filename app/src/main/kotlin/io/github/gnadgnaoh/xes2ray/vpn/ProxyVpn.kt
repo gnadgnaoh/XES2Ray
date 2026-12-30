@@ -6,12 +6,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager.NameNotFoundException
 import android.content.pm.ServiceInfo
-import android.net.IpPrefix
 import android.net.LocalSocket
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
-import java.net.InetAddress
 import io.github.gnadgnaoh.xes2ray.R
 import io.github.gnadgnaoh.xes2ray.core.AppJson
 import io.github.gnadgnaoh.xes2ray.core.Text
@@ -198,18 +196,7 @@ class ProxyVpn : VpnService() {
         val vpn = Builder().setSession(getString(R.string.app)).setConfigureIntent(notices.app).setMtu(CoreConfig.MTU).addDnsServer(shape.dns)
         if (wish.ipv6) vpn.addDnsServer("fd86:4242::2")
         for (range in shape.addresses) vpn.addAddress(range.address, range.length)
-        if (Build.VERSION.SDK_INT >= 33) {
-            vpn.addRoute("0.0.0.0", 0)
-            for (range in Shape.NEARBY_RANGES) vpn.excludeRoute(IpPrefix(InetAddress.getByName(range.address), range.length))
-            if (wish.ipv6) {
-                vpn.addRoute("::", 0)
-                for ((addr, len) in listOf("fc00::" to 7, "fe80::" to 10, "ff00::" to 8)) {
-                    vpn.excludeRoute(IpPrefix(InetAddress.getByName(addr), len))
-                }
-            }
-        } else {
-            for (range in shape.routes) vpn.addRoute(range.address, range.length)
-        }
+        for (range in shape.routes) vpn.addRoute(range.address, range.length)
         network.latestNetwork?.let { vpn.setUnderlyingNetworks(arrayOf(it)) }
         if (Build.VERSION.SDK_INT >= 29) vpn.setMetered(false)
         if (wish.onlyApps) {
