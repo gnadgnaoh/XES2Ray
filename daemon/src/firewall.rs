@@ -46,10 +46,11 @@ const TESTERS: [u32; 2] = [1000, 1073];
 pub const CORE: u32 = FROM_PROXY | PROTECTED;
 
 /// The bits of a connection's mark that hold the verdict. Android keeps its data below bit 21.
-const VERDICT: u32 = 0xf << 25;
+const VERDICT_SHIFT: u32 = 25;
+const VERDICT: u32 = 0xf << VERDICT_SHIFT;
 
 /// The one that is only set if the verdict is to go past the proxy.
-const VERDICT_DIRECT: u32 = 1 << 25;
+const VERDICT_DIRECT: u32 = 1 << VERDICT_SHIFT;
 
 /// Android's translator for networks without IPv4. What it sends has been judged as IPv4 already.
 const CLAT_USER: u32 = 1029;
@@ -309,7 +310,7 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
     // Numbers of an earlier generation mean nothing, so a changed policy also applies to
     // connections that exist already.
     let number = u32::from(generation % 7) * 2 + 1;
-    let (direct, proxied) = (number << 20, (number + 1) << 20);
+    let (direct, proxied) = (number << VERDICT_SHIFT, (number + 1) << VERDICT_SHIFT);
     let port = policy.port(family);
     let use_proxy = if policy.leads(family) { "XES_PROXY" } else { "XES_REFUSE" };
     let rest = if policy.only_dns(family) { "XES_REFUSE" } else { use_proxy };

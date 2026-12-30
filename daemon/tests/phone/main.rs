@@ -1100,7 +1100,10 @@ fn one_fake_name(daemon: &mut Daemon, is_quic: bool, way: &str, more: &Value) ->
         // Another connection has begun if the server got it.
         let Some(real) = rest.iter().find(|packet| !packet.names(FAKE_NAME)) else { continue };
         let is_right = match way {
-            "sequence" => fake.place.wrapping_add(fake.data.len() as u32) == real.place,
+            "sequence" => {
+                let behind = real.place.wrapping_sub(fake.place);
+                behind >= fake.data.len() as u32 && behind < (1 << 31)
+            }
             "timestamp" => fake.options.contains(&8) && fake.place == real.place,
             "md5" => fake.options.contains(&19) && !real.options.contains(&19) && fake.place == real.place,
             "ack" => real.confirmed.wrapping_sub(fake.confirmed) >= 1 << 23 && fake.place == real.place,

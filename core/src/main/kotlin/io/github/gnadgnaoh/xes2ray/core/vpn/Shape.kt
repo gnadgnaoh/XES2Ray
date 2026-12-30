@@ -39,10 +39,10 @@ class Shape(ipv6: Boolean) {
 
         val internet = without(NEARBY, block(0, 0, 0)).map { Range(it.toString(), it.length) }
 
-        fun block(first: Int, second: Int, length: Int) = Block((first shl 24) or (second shl 16), length)
+        private fun block(first: Int, second: Int, length: Int) = Block((first shl 24) or (second shl 16), length)
 
         /** The parts of [all] in which there is none of [holes]. */
-        fun without(holes: List<Block>, all: Block): List<Block> = when {
+        private fun without(holes: List<Block>, all: Block): List<Block> = when {
             holes.any { all in it } -> emptyList()
             holes.none { it in all } -> listOf(all)
             else -> all.halves().flatMap { without(holes, it) }
