@@ -90,7 +90,6 @@ fn is_strong(hello: &[u8]) -> Option<bool> {
         let len = usize::from(u16::from_be_bytes([rest[3], rest[4]]));
         let Some(body) = rest.get(tls::HEAD..tls::HEAD + len) else {
             deframed.extend_from_slice(&rest[tls::HEAD..]);
-            rest = &[];
             break;
         };
         deframed.extend_from_slice(body);

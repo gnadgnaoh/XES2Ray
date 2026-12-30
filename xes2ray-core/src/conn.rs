@@ -1791,7 +1791,7 @@ impl Core {
         conn.heard = self.now + self.asleep;
         if conn.is_shared() {
             conn.phase = Phase::Open;
-            match &conn.kind {
+            match &mut conn.kind {
                 Kind::H1(_) => self.offer(conn),
                 Kind::H2(h2) => {
                     let family = conn.server.tls.as_ref().map_or("chrome", |tls| tls.look.family);
