@@ -163,7 +163,14 @@
         },
         {
           "tag": "direct",
-          "protocol": "freedom"
+          "protocol": "freedom",
+          "streamSettings": {
+            "sockopt": {
+              "tcpKeepAliveIdle": 240,
+              "tcpKeepAliveInterval": 60,
+              "tcpUserTimeout": 30000
+            }
+          }
         },
         {
           "tag": "block",
@@ -508,7 +515,14 @@
         },
         {
           "tag": "direct",
-          "protocol": "freedom"
+          "protocol": "freedom",
+          "streamSettings": {
+            "sockopt": {
+              "tcpKeepAliveIdle": 240,
+              "tcpKeepAliveInterval": 60,
+              "tcpUserTimeout": 30000
+            }
+          }
         },
         {
           "tag": "block",
@@ -859,7 +873,14 @@
         },
         {
           "tag": "direct",
-          "protocol": "freedom"
+          "protocol": "freedom",
+          "streamSettings": {
+            "sockopt": {
+              "tcpKeepAliveIdle": 240,
+              "tcpKeepAliveInterval": 60,
+              "tcpUserTimeout": 30000
+            }
+          }
         },
         {
           "tag": "block",
@@ -1207,7 +1228,14 @@
         },
         {
           "tag": "direct",
-          "protocol": "freedom"
+          "protocol": "freedom",
+          "streamSettings": {
+            "sockopt": {
+              "tcpKeepAliveIdle": 240,
+              "tcpKeepAliveInterval": 60,
+              "tcpUserTimeout": 30000
+            }
+          }
         },
         {
           "tag": "block",
@@ -1569,7 +1597,14 @@
         },
         {
           "tag": "direct",
-          "protocol": "freedom"
+          "protocol": "freedom",
+          "streamSettings": {
+            "sockopt": {
+              "tcpKeepAliveIdle": 240,
+              "tcpKeepAliveInterval": 60,
+              "tcpUserTimeout": 30000
+            }
+          }
         },
         {
           "tag": "block",
@@ -1917,7 +1952,14 @@
         },
         {
           "tag": "direct",
-          "protocol": "freedom"
+          "protocol": "freedom",
+          "streamSettings": {
+            "sockopt": {
+              "tcpKeepAliveIdle": 240,
+              "tcpKeepAliveInterval": 60,
+              "tcpUserTimeout": 30000
+            }
+          }
         },
         {
           "tag": "block",
