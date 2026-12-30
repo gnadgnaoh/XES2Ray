@@ -45,11 +45,11 @@ const TESTERS: [u32; 2] = [1000, 1073];
 /// proxy, nor its answers to clients of the hotspot.
 pub const CORE: u32 = FROM_PROXY | PROTECTED;
 
-/// The bits of a connection's mark that hold the verdict. Android keeps its data below them.
-const VERDICT: u32 = 0xf << 20;
+/// The bits of a connection's mark that hold the verdict. Android keeps its data below bit 21.
+const VERDICT: u32 = 0xf << 25;
 
 /// The one that is only set if the verdict is to go past the proxy.
-const VERDICT_DIRECT: u32 = 1 << 20;
+const VERDICT_DIRECT: u32 = 1 << 25;
 
 /// Android's translator for networks without IPv4. What it sends has been judged as IPv4 already.
 const CLAT_USER: u32 = 1029;
@@ -564,7 +564,8 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
 /// From Linux 4.4 to 4.8, TPROXY takes a connection over IPv6 that is just being opened for one of someone
 /// else, and throws its packets away. All but the first one find their way without help there.
 fn forgets_openings(kernel: &[u32]) -> bool {
-    (4, 4) <= (kernel[0], kernel[1]) && (kernel[0], kernel[1]) < (4, 9)
+    let version = (kernel.first().copied().unwrap_or(0), kernel.get(1).copied().unwrap_or(0));
+    (4, 4) <= version && version < (4, 9)
 }
 
 /// Ports of IPsec. Phones use it for calls over Wi-Fi, which only work from the network they are on.

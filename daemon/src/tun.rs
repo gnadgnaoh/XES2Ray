@@ -39,7 +39,10 @@ impl Packets {
 }
 
 /// A device of our own.
-pub struct Device(File);
+pub struct Device {
+    file: File,
+    offload: bool,
+}
 
 impl Device {
     /// It is there as long as someone has its file open.
@@ -51,22 +54,26 @@ impl Device {
                 Err(e) if e.raw_os_error() == Some(libc::EBUSY) && tries.next().is_some() => {
                     thread::sleep(Duration::from_millis(50));
                 }
-                result => return result.map(Self).context("the kernel cannot make a network device"),
+                result => {
+                    return result
+                        .map(|(file, offload)| Self { file, offload })
+                        .context("the kernel cannot make a network device");
+                }
             }
         }
     }
 
     /// Whether nobody has removed it.
     pub fn is_there(&self) -> bool {
-        sys::device_name(&self.0).is_ok()
+        sys::device_name(&self.file).is_ok()
     }
 
     pub fn packets(&self) -> io::Result<Packets> {
-        Ok(Packets { file: self.0.try_clone()?.into(), mtu: MTU, offload: true })
+        Ok(Packets { file: self.file.try_clone()?.into(), mtu: MTU, offload: self.offload })
     }
 }
 
-fn create() -> io::Result<File> {
+fn create() -> io::Result<(File, bool)> {
     const TUNSETIFF: u32 = 0x4004_54ca;
     const TUNSETOFFLOAD: u32 = 0x4004_54d0;
     /// For checksums, and for TCP over IPv4 and IPv6.
@@ -77,9 +84,13 @@ fn create() -> io::Result<File> {
     let mut request = request(DEVICE);
     request.ifr_ifru.ifru_flags = (libc::IFF_TUN | libc::IFF_NO_PI | libc::IFF_VNET_HDR) as _;
     check(unsafe { libc::ioctl(file.as_raw_fd(), TUNSETIFF as _, &request) })?;
-    if let Err(e) = check(unsafe { libc::ioctl(file.as_raw_fd(), TUNSETOFFLOAD as _, OFFLOAD) }) {
-        debug!("packets of apps come one by one: {e}");
-    }
+    let offload = match check(unsafe { libc::ioctl(file.as_raw_fd(), TUNSETOFFLOAD as _, OFFLOAD) }) {
+        Ok(_) => true,
+        Err(e) => {
+            debug!("packets of apps come one by one: {e}");
+            false
+        }
+    };
 
     // Nobody else is on this device, so there is nothing to look for. And what comes in from it has
     // addresses that are really somewhere else.
@@ -97,7 +108,7 @@ fn create() -> io::Result<File> {
     ask(libc::SIOCSIFMTU as _, &mut request)?;
     request.ifr_ifru.ifru_flags = libc::IFF_UP as _;
     ask(libc::SIOCSIFFLAGS as _, &mut request)?;
-    Ok(file)
+    Ok((file, offload))
 }
 
 /// The size of the largest packet that fits through `device`.

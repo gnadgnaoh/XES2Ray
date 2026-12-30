@@ -1,7 +1,7 @@
 //! Thin wrappers around the system calls that the standard library lacks.
 
 use std::ffi::CString;
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Output, Stdio};
@@ -232,15 +232,64 @@ pub fn run(command: &mut Command, input: &[u8], limit: Duration) -> Result<Outpu
         .with_context(|| format!("cannot run {name}"))?;
     // All input is small enough for the pipe, so none of this can block on a helper that hangs.
     let sent = std::io::Write::write_all(&mut child.stdin.take().unwrap(), input);
-    while child.try_wait()?.is_none() {
+    let (mut out_pipe, mut err_pipe) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    set_nonblocking(&out_pipe)?;
+    set_nonblocking(&err_pipe)?;
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let (mut out_open, mut err_open) = (true, true);
+    let mut chunk = [0u8; 8192];
+    let drain = |pipe: &mut _, open: &mut bool, buf: &mut Vec<u8>| -> io::Result<()> {
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => {
+                    *open = false;
+                    return Ok(());
+                }
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        }
+    };
+    while out_open || err_open {
+        let elapsed = started.elapsed();
+        if elapsed > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("{name} did not finish");
+        }
+        let mut fds = [
+            libc::pollfd { fd: if out_open { out_pipe.as_raw_fd() } else { -1 }, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: if err_open { err_pipe.as_raw_fd() } else { -1 }, events: libc::POLLIN, revents: 0 },
+        ];
+        let wait_ms = limit.saturating_sub(elapsed).as_millis().clamp(1, 50) as i32;
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait_ms) };
+        if ready < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e.into());
+            }
+            continue;
+        }
+        if out_open && fds[0].revents != 0 {
+            drain(&mut out_pipe, &mut out_open, &mut stdout)?;
+        }
+        if err_open && fds[1].revents != 0 {
+            drain(&mut err_pipe, &mut err_open, &mut stderr)?;
+        }
+    }
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
         if started.elapsed() > limit {
-            child.kill()?;
-            child.wait()?;
+            let _ = child.kill();
+            let _ = child.wait();
             bail!("{name} did not finish");
         }
         std::thread::sleep(Duration::from_millis(1));
-    }
-    let output = child.wait_with_output()?;
+    };
+    let output = Output { status, stdout, stderr };
     debug!("{command:?} took {:?}: {}", started.elapsed(), output.status);
     if output.status.success() {
         sent.with_context(|| format!("{name} did not read its input"))?;
