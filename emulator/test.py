@@ -1149,8 +1149,13 @@ def start_app():
         subprocess.run(["gcc", "-static", "-O1", "-Wall", "-o", program, source], check=True)
         here(f"{program} vpn9 {SERVER_ADDRESS} {TUNNEL}", f"ip address add {INSIDE}/24 dev vpn9", "ip link set mtu 1280 up dev vpn9")
         adb("push", program, "/data/local/tmp/tunnel9")
+    uid = str(VPN_APP)
+    if API >= 35:
+        found = root("awk '$1==\"com.android.providers.downloads\"{print $2}' /data/system/packages.list").strip()
+        if found:
+            uid = found
     started = root(
-        f"cd /data/local/tmp; chmod 755 tunnel9; ./tunnel9 vpn9 {SERVER_ADDRESS} {TUNNEL} {VPN_APP} 2>&1; "
+        f"cd /data/local/tmp; chmod 755 tunnel9; ./tunnel9 vpn9 {SERVER_ADDRESS} {TUNNEL} {uid} 2>&1; "
         f"ip address add {IN_TUNNEL}/32 dev vpn9 2>&1; ip link set mtu 1280 up dev vpn9 2>&1"
     ).strip()
     step("an app has a VPN", started == "ready", lambda: started)
@@ -1161,6 +1166,8 @@ def use_other_vpn(on):
     if on:
         create = f"network create {network} vpn 1" + (" 1" if API < 31 else "")
         commands = [create, f"network interface add {network} vpn9", f"network route add {network} vpn9 0.0.0.0/0", f"network users add {network} 0-99999"]
+        if API < 29:
+            commands.append(f"resolver setnetdns {network} '' {INSIDE}")
     else:
         commands = [f"network destroy {network}"]
     print(" ".join(root(f"ndc {command}").strip() for command in commands))

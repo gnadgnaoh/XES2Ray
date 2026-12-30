@@ -399,6 +399,7 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
         for (protocol, port) in [("udp", 53), ("tcp", 53), ("tcp", 853)] {
             let system = format!("-m mark --mark {PROTECTED:#x}/{PROTECTED:#x} -p {protocol} --dport {port}");
             table.rule("XES_OUT", format_args!("{into} {system} -g {target}"));
+            table.rule("XES_OUT", format_args!("{into} -m owner --uid-owner 0 -p {protocol} --dport {port} -g {target}"));
         }
     }
     if !network.vpns.is_empty() {
