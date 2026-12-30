@@ -3,6 +3,7 @@ package io.github.gnadgnaoh.xes2ray.system
 import android.os.Process
 import android.util.Log
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.time.Instant
 import java.time.ZoneOffset
@@ -17,9 +18,14 @@ fun note(text: String, problem: Throwable? = null) {
     if (problem == null) Log.i(TAG, text) else Log.w(TAG, text, problem)
     // Others keep nothing at all.
     val file = place ?: return
+    val line = "${TIME.format(Instant.now())} ${Process.myPid()} $text\n${problem?.stackTraceToString().orEmpty()}".toByteArray()
     try {
-        if (file.length() > LIMIT) file.renameTo(file.old)
-        file.appendText("${TIME.format(Instant.now())} ${Process.myPid()} $text\n${problem?.stackTraceToString().orEmpty()}")
+        synchronized(lock) {
+            if (file.length() > LIMIT) file.renameTo(file.old)
+            FileOutputStream(file, true).use { out ->
+                out.channel.lock().use { out.write(line) }
+            }
+        }
     } catch (_: IOException) {
         // The storage is full.
     }
@@ -40,6 +46,8 @@ fun notes(): String = place?.run { listOf(old, this) }.orEmpty().filter(File::ex
 
 @Volatile
 private var place: File? = null
+
+private val lock = Any()
 
 private val File.old get() = File("$path.old")
 

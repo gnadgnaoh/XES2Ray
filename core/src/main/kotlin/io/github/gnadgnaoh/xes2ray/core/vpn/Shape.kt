@@ -28,12 +28,14 @@ class Shape(ipv6: Boolean) {
     /** Everything on the internet. What is nearby is left out, so that printers and the like stay within reach. */
     val routes = internet + Range(dns, 32) + if (ipv6) listOf(Range("2000::", 3)) else emptyList()
 
-    private companion object {
+    companion object {
         /** Ranges that never lead to the internet, with multicast and broadcast. */
-        val NEARBY = listOf(
+        private val NEARBY = listOf(
             block(0, 0, 8), block(10, 0, 8), block(100, 64, 10), block(127, 0, 8), block(169, 254, 16), block(172, 16, 12),
             block(192, 168, 16), block(224, 0, 3),
         )
+
+        val NEARBY_RANGES = NEARBY.map { Range(it.toString(), it.length) }
 
         val internet = without(NEARBY, block(0, 0, 0)).map { Range(it.toString(), it.length) }
 

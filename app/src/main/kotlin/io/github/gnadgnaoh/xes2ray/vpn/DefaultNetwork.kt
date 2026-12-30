@@ -31,6 +31,9 @@ class DefaultNetwork(private val context: Context) : ConnectivityManager.Network
     /** As xes2rayd wants to hear about it, or null if there has not been one yet. */
     val current: StateFlow<JsonObject?> = news.asStateFlow()
 
+    @Volatile var latestNetwork: Network? = null
+        private set
+
     init {
         val handler = Handler(Looper.getMainLooper())
         // What does not ask for a VPN gets something else. Of several networks it is the best one.
@@ -43,9 +46,15 @@ class DefaultNetwork(private val context: Context) : ConnectivityManager.Network
         }
     }
 
-    override fun onAvailable(network: Network) = note("the default network is $network")
+    override fun onAvailable(network: Network) {
+        latestNetwork = network
+        note("the default network is $network")
+    }
 
-    override fun onLost(network: Network) = note("the default network was $network, and now there is none")
+    override fun onLost(network: Network) {
+        if (latestNetwork == network) latestNetwork = null
+        note("the default network was $network, and now there is none")
+    }
 
     override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
         kind = when {
@@ -62,6 +71,7 @@ class DefaultNetwork(private val context: Context) : ConnectivityManager.Network
 
     /** For a new network this comes last. Without one everything stays as it is. */
     override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
+        latestNetwork = network
         lastNetwork = network
         lastProperties = properties
         emit(network, properties)
