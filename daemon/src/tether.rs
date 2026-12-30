@@ -41,7 +41,7 @@ pub fn hold(netlink: &mut Netlink, interface: &str, bridge: bool) -> io::Result<
     let Some(index) = sys::index_of(interface)? else { return Ok(false) };
     debug!("clients of {interface} use the proxy, through bpf2socks: {bridge}");
     if bridge {
-        let place = place(index, HOOKS, HOOKS_NUMBER, 0);
+        let place = place(index, HOOKS, HOOKS_NUMBER, 0, 0);
         let request = Request::new(libc::RTM_NEWQDISC, libc::NLM_F_CREATE | libc::NLM_F_EXCL, &place);
         ignore(netlink.change(request.attribute(TCA_KIND, b"clsact\0")), &[libc::EEXIST])?;
     }
@@ -74,7 +74,7 @@ pub fn release(netlink: &mut Netlink, interface: &str, bridge: bool) -> io::Resu
     }
     for way in [COMING_IN, GOING_OUT] {
         const ALL: u32 = 0;
-        let request = Request::new(libc::RTM_DELTFILTER, 0, &place(index, way, ALL, FIRST));
+        let request = Request::new(libc::RTM_DELTFILTER, 0, &place(index, way, ALL, FIRST, libc::ETH_P_ALL as u16));
         let request = request.attribute(TCA_KIND, b"bpf\0");
         ignore(netlink.change(request), &[libc::ENOENT, libc::EINVAL, libc::ENODEV])?;
     }
@@ -87,13 +87,28 @@ fn attach(netlink: &mut Netlink, interface: u32, way: u32, number: u32, program:
     put(&mut options, TCA_BPF_FD, &program.as_raw_fd().to_ne_bytes());
     put(&mut options, TCA_BPF_NAME, b"xes2ray\0");
     put(&mut options, TCA_BPF_FLAGS, &TCA_BPF_FLAG_ACT_DIRECT.to_ne_bytes());
-    let request = Request::new(libc::RTM_NEWTFILTER, libc::NLM_F_CREATE, &place(interface, way, number, FIRST));
-    netlink.change(request.attribute(TCA_KIND, b"bpf\0").attribute(TCA_OPTIONS, &options))
+    let send = |netlink: &mut Netlink| {
+        let request = Request::new(
+            libc::RTM_NEWTFILTER,
+            libc::NLM_F_CREATE,
+            &place(interface, way, number, FIRST, libc::ETH_P_ALL as u16),
+        );
+        netlink.change(request.attribute(TCA_KIND, b"bpf\0").attribute(TCA_OPTIONS, &options))
+    };
+    match send(netlink) {
+        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+            // Android 12/12L attaches PRIO_TETHER6 at priority 1 with ETH_P_IPV6; delete any
+            // conflicting chain at FIRST before retrying with ETH_P_ALL.
+            let clear = Request::new(libc::RTM_DELTFILTER, 0, &place(interface, way, 0, FIRST, 0));
+            if netlink.change(clear).is_ok() { send(netlink) } else { Err(e) }
+        }
+        result => result,
+    }
 }
 
 /// `struct tcmsg`
-fn place(interface: u32, parent: u32, number: u32, priority: u32) -> [u8; 20] {
-    let info = if priority == 0 { 0 } else { priority << 16 | u32::from((libc::ETH_P_ALL as u16).to_be()) };
+fn place(interface: u32, parent: u32, number: u32, priority: u32, protocol: u16) -> [u8; 20] {
+    let info = if priority == 0 { 0 } else { priority << 16 | u32::from(protocol.to_be()) };
     let mut bytes = [0; 20];
     bytes[4..8].copy_from_slice(&interface.to_ne_bytes());
     bytes[8..12].copy_from_slice(&number.to_ne_bytes());
@@ -117,4 +132,20 @@ fn local_routing(interface: &str) -> String {
 /// before. Android reads this when a hotspot starts, so one that is on already keeps its shortcut.
 pub fn set_hardware_offload(value: &str) -> anyhow::Result<String> {
     android::change_setting("tether_offload_disabled", value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn place_encodes_priority_and_protocol_in_tcm_info() {
+        let info = |bytes: [u8; 20]| u32::from_ne_bytes(bytes[16..20].try_into().unwrap());
+        assert_eq!(info(place(1, HOOKS, HOOKS_NUMBER, 0, 0)), 0);
+        assert_eq!(info(place(1, COMING_IN, 0, FIRST, 0)), FIRST << 16);
+        assert_eq!(
+            info(place(1, COMING_IN, HOLD, FIRST, libc::ETH_P_ALL as u16)),
+            FIRST << 16 | u32::from((libc::ETH_P_ALL as u16).to_be())
+        );
+    }
 }
