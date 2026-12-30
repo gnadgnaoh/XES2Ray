@@ -430,11 +430,12 @@ mod tests {
 
     /// Moves everything until it is over, and tells how that was.
     fn run(pipe: &mut Pipe) -> Result<()> {
+        let mut splice = sys::Splice::new().ok();
         for _ in 0..100 {
             for is_peer in [false, true] {
                 pipe.notice(is_peer, true, true, false);
             }
-            pipe.pump(&mut [0; 1000])?;
+            pipe.pump(&mut [0; 1000], &mut splice)?;
             if pipe.app.is_done(&pipe.peer) && pipe.peer.is_done(&pipe.app) {
                 return Ok(());
             }
@@ -446,8 +447,9 @@ mod tests {
     #[test]
     fn what_a_server_has_said_before_a_reset_arrives() {
         let (mut app, mut server, mut pipe) = pipe();
+        let mut splice = sys::Splice::new().ok();
         app.write_all(&[1; 5000]).unwrap();
-        pipe.pump(&mut [0; 1000]).unwrap();
+        pipe.pump(&mut [0; 1000], &mut splice).unwrap();
         server.write_all(&[2; 5000]).unwrap();
         // It has not read everything.
         drop(server);
@@ -468,7 +470,7 @@ mod tests {
             // The second one is not welcome, and the third one nobody takes.
             app.write_all(&[1; 500]).unwrap();
             pipe.notice(false, true, true, false);
-            pipe.pump(&mut [0; 1000]).unwrap();
+            pipe.pump(&mut [0; 1000], &mut sys::Splice::new().ok()).unwrap();
             thread::sleep(Duration::from_millis(5));
         }
         run(&mut pipe).unwrap();
@@ -491,7 +493,7 @@ mod tests {
         server.write_all(b"yes").unwrap();
         let (result, heard) = hear(&mut pipe, true, &mut server);
         assert!(result.unwrap() && heard.is_empty() && pipe.up == 10);
-        pipe.pump(&mut [0; 1000]).unwrap();
+        pipe.pump(&mut [0; 1000], &mut sys::Splice::new().ok()).unwrap();
         let (mut last, mut answer) = ([0; 4], [0; 3]);
         server.set_nonblocking(false).unwrap();
         server.read_exact(&mut last).unwrap();
@@ -524,7 +526,7 @@ mod tests {
         server.write_all(b"yes").unwrap();
         thread::sleep(Duration::from_millis(5));
         pipe.notice(true, true, true, false);
-        pipe.pump(&mut [0; 1000]).unwrap();
+        pipe.pump(&mut [0; 1000], &mut sys::Splice::new().ok()).unwrap();
         let (mut asked, mut answer) = (Vec::new(), [0; 3]);
         server.read_to_end(&mut asked).unwrap();
         app.read_exact(&mut answer).unwrap();
