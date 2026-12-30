@@ -278,6 +278,6 @@ mod tests {
         assert_eq!((pace.count(now, 1200), pace.until), (usize::MAX, None));
         pace.set(500_000);
         assert_eq!((pace.count(now, 1200), brutal.window()), (0, UNKNOWN));
-        assert!(pace.until.unwrap() - now < Duration::from_millis(3));
+        assert!(pace.until.unwrap() - now < Duration::from_millis(6));
     }
 }

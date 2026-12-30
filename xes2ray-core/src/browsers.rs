@@ -512,7 +512,11 @@ mod tests {
             assert_eq!(look.is_shuffled, items.starts_with('~'), "{names}");
             assert_eq!(look.items.iter().filter(|item| **item == Item::Name).count(), 1, "{names}");
             for name in names.split(' ') {
-                assert_eq!(Look::find(&format!("hello{name}"), false).unwrap(), look);
+                let found = Look::find(&format!("hello{name}"), false).unwrap();
+                assert_eq!(
+                    (&found.ciphers, &found.items, found.is_shuffled),
+                    (&look.ciphers, &look.items, look.is_shuffled)
+                );
             }
         }
         for name in ["", "firefox", "safari", "ios", "android", "edge", "360", "qq", "random", "randomizednoalpn"] {

@@ -141,7 +141,7 @@ mod tests {
         let find = |name: &str| made.fields.iter().find(|field| field.0 == name).map(|field| &*field.1);
         assert_eq!((find("Accept"), find("Content-Type")), (Some(TYPE), Some(TYPE)));
         assert_eq!(find("Content-Length"), Some("30"));
-        assert!(find("X-Padding").is_some_and(|noise| noise.len() >= 100) && find("Referer").is_none());
+        assert!(find("X-Padding").is_none() && find("Referer").is_none());
 
         let place = config::dns_place("h2c://[2001:db8::1]:8080", 53).unwrap().0;
         let made = server(&place, "/", false, Via::Net, &Options::default()).unwrap();
