@@ -858,6 +858,7 @@ pub fn options(value: &Value, place: &str) -> Result<Options> {
             more.push((text(&option["network"], "").to_owned(), level, name, value));
         }
     }
+    let disabled = value["tcpKeepAliveIdle"].as_i64().is_some_and(|v| v < 0);
     Ok(Options {
         mark: number(&value["mark"], 0)? as u32,
         fast: value["tcpFastOpen"] == true || value["tcpFastOpen"].as_i64().is_some_and(|size| size > 0),
@@ -866,9 +867,9 @@ pub fn options(value: &Value, place: &str) -> Result<Options> {
         window: amount("tcpWindowClamp"),
         segment: amount("tcpMaxSeg"),
         congestion: value["tcpCongestion"].as_str().filter(|name| !name.is_empty()).map(str::to_owned),
-        idle: amount("tcpKeepAliveIdle"),
-        interval: amount("tcpKeepAliveInterval"),
-        patience: amount("tcpUserTimeout"),
+        idle: if disabled { None } else { amount("tcpKeepAliveIdle").or(Some(240)) },
+        interval: if disabled { None } else { amount("tcpKeepAliveInterval").or(Some(60)) },
+        patience: if disabled { None } else { amount("tcpUserTimeout").or(Some(30_000)) },
         from: None,
         more,
     })

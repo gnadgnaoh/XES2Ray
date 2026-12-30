@@ -62,6 +62,8 @@ const SIGN_OF_LIFE: u64 = 7_000;
 /// After so much silence nothing new is sent before that. Someone on the way may have forgotten the
 /// connection, so there will soon be another one.
 const LONG_SILENCE: u64 = 120_000;
+/// Periodic HTTP/2 PING interval while a stream is open, keeping 4G CGNAT and server idle timers alive.
+const H2_BEAT: u64 = 240_000;
 const QUICK_SIGN: u64 = 1_500;
 const HURRY: u64 = 400;
 /// How often a connection over QUIC that seems to be gone looks for a better one.
@@ -1164,7 +1166,13 @@ impl Core {
         if mem::take(&mut conn.checking) {
             conn.timer.deadline = 0;
             if mem::take(&mut conn.held) {
-                (conn.then, conn.timer.wake) = (0, 0);
+                if matches!(conn.kind, Kind::H2(_)) {
+                    conn.then = self.now + H2_BEAT;
+                    conn.timer.wake = conn.then;
+                    self.arm(&mut conn.timer, CONN, conn.token);
+                } else {
+                    (conn.then, conn.timer.wake) = (0, 0);
+                }
                 self.resume(conn);
             }
         }
@@ -1798,6 +1806,9 @@ impl Core {
                     h2.stream_window = h2::stream_window_for(family);
                     h2::preface_for(&mut conn.control, family);
                     self.take_over(conn);
+                    conn.then = self.now + H2_BEAT;
+                    conn.timer.wake = conn.then;
+                    self.arm(&mut conn.timer, CONN, conn.token);
                 }
                 _ => self.take_over(conn),
             }
@@ -1999,6 +2010,17 @@ impl Core {
                     conn.then = self.now + upgrade.beat;
                     conn.timer.wake = conn.then;
                     self.arm(&mut conn.timer, CONN, conn.token);
+                } else if matches!(conn.kind, Kind::H2(_)) {
+                    let silent = (self.now + self.asleep).saturating_sub(conn.heard);
+                    if conn.is_open() && !conn.streams.list.is_empty() && !conn.checking && silent >= H2_BEAT {
+                        self.check(conn);
+                        let _ = self.flush_control(conn);
+                    }
+                    if conn.then == 0 {
+                        conn.then = self.now + H2_BEAT;
+                        conn.timer.wake = conn.then;
+                        self.arm(&mut conn.timer, CONN, conn.token);
+                    }
                 }
                 Ok(())
             }
