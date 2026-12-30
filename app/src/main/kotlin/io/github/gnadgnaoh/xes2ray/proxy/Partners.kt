@@ -14,24 +14,22 @@ class ChildProgram(command: List<String>, directory: File? = null) : Partner {
     private var errorLength = 0
     private val errorLock = Any()
 
-    init {
-        thread(name = "stderr", isDaemon = true) {
-            val chunk = ByteArray(1024)
-            try {
-                while (true) {
-                    val read = process.errorStream.read(chunk)
-                    if (read <= 0) break
-                    synchronized(errorLock) {
-                        val copy = read.coerceAtMost(errorBuffer.size - errorLength)
-                        if (copy > 0) {
-                            chunk.copyInto(errorBuffer, errorLength, 0, copy)
-                            errorLength += copy
-                        }
+    private val stderrThread = thread(name = "stderr", isDaemon = true) {
+        val chunk = ByteArray(1024)
+        try {
+            while (true) {
+                val read = process.errorStream.read(chunk)
+                if (read <= 0) break
+                synchronized(errorLock) {
+                    val copy = read.coerceAtMost(errorBuffer.size - errorLength)
+                    if (copy > 0) {
+                        chunk.copyInto(errorBuffer, errorLength, 0, copy)
+                        errorLength += copy
                     }
                 }
-            } catch (_: IOException) {
-                // The child has ended.
             }
+        } catch (_: IOException) {
+            // The child has ended.
         }
     }
 
@@ -40,6 +38,8 @@ class ChildProgram(command: List<String>, directory: File? = null) : Partner {
 
     override val lastWords: String get() {
         val ended = process.waitFor(1, TimeUnit.SECONDS)
+        // Something else may keep the other end open, so there may be no end to wait for.
+        if (ended) stderrThread.join(500)
         val text = synchronized(errorLock) { String(errorBuffer, 0, errorLength).trim() }
         return if (text.isEmpty() && ended && process.exitValue() != 0) "it has ended with the code ${process.exitValue()}" else text
     }
