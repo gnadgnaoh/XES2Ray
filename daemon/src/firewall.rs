@@ -480,10 +480,13 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
     for protocol in ["udp", "tcp"] {
         table.rule("XES_APP", format_args!("-p {protocol} --dport 53 -g {use_proxy}"));
     }
-    table.rule("XES_APP", format_args!("-m mark --mark {PROTECTED:#x}/{PROTECTED:#x} -g XES_DIRECT"));
     for range in network.local(family) {
         table.rule("XES_APP", format_args!("-d {range} -g XES_DIRECT"));
     }
+    // Google Play Services marks its FCM socket as PROTECTED (0x20000) when binding to the active
+    // network; let the core decide whether ports 5228-5230 go direct or through the proxy.
+    table.rule("XES_APP", format_args!("-p tcp --dport 5228:5230 -g {rest}"));
+    table.rule("XES_APP", format_args!("-m mark --mark {PROTECTED:#x}/{PROTECTED:#x} -g XES_DIRECT"));
     for port in IPSEC {
         table.rule("XES_APP", format_args!("-p udp --dport {port} -g XES_DIRECT"));
     }
