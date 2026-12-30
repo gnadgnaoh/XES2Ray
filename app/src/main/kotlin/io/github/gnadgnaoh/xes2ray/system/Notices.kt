@@ -14,6 +14,7 @@ import io.github.gnadgnaoh.xes2ray.core.Text
 /** What the app tells while its screens are closed. */
 class Notices(private val context: Context) {
     private val manager = context.getSystemService(NotificationManager::class.java)
+    private val channels = HashSet<String>()
 
     /** The app, as a tap on something of ours opens it. */
     val app: PendingIntent get() = PendingIntent.getActivity(context, 0, Intent(context, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
@@ -39,7 +40,9 @@ class Notices(private val context: Context) {
         notice("state", Text("State of the VPN", "Trạng thái VPN"), NotificationManager.IMPORTANCE_LOW, title).setOngoing(true).build()
 
     private fun notice(channel: String, name: Text, importance: Int, title: Text): NotificationCompat.Builder {
-        manager.createNotificationChannel(NotificationChannel(channel, here(name), importance))
+        if (channels.add(channel)) {
+            manager.createNotificationChannel(NotificationChannel(channel, here(name), importance))
+        }
         return NotificationCompat.Builder(context, channel).setSmallIcon(R.drawable.ic_tile).setContentTitle(here(title)).setContentIntent(app)
     }
 

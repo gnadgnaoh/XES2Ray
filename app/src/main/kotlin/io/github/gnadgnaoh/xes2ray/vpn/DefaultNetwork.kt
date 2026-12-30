@@ -25,6 +25,8 @@ class DefaultNetwork(private val context: Context) : ConnectivityManager.Network
     private val news = MutableStateFlow<JsonObject?>(null)
     private var kind = ""
     private var carrier: String? = null
+    private var lastNetwork: Network? = null
+    private var lastProperties: LinkProperties? = null
 
     /** As xes2rayd wants to hear about it, or null if there has not been one yet. */
     val current: StateFlow<JsonObject?> = news.asStateFlow()
@@ -52,10 +54,20 @@ class DefaultNetwork(private val context: Context) : ConnectivityManager.Network
             else -> "wired"
         }
         carrier = context.carrierOf(capabilities)
+        val properties = lastProperties
+        if (network == lastNetwork && properties != null) {
+            emit(network, properties)
+        }
     }
 
     /** For a new network this comes last. Without one everything stays as it is. */
     override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
+        lastNetwork = network
+        lastProperties = properties
+        emit(network, properties)
+    }
+
+    private fun emit(network: Network, properties: LinkProperties) {
         news.value = json(
             "interface" to properties.interfaceName, "kind" to kind, "carrier" to carrier,
             // The upper half is the number that also netd uses.

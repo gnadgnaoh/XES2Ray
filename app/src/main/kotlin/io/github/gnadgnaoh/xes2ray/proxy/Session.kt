@@ -58,7 +58,11 @@ class Session(private val partner: Partner, private val heard: (Message) -> Unit
         }
         if (end.isCompleted) throw end.await()
         withContext(Dispatchers.IO) { writing.withLock { messages.send(id, method, params) } }
-        return withTimeoutOrNull(LIMIT) { answer.await() } ?: throw IOException("the daemon does not answer")
+        return try {
+            withTimeoutOrNull(LIMIT) { answer.await() } ?: throw IOException("the daemon does not answer")
+        } finally {
+            synchronized(answers) { answers.remove(id) }
+        }
     }
 
     override fun close() = partner.close()

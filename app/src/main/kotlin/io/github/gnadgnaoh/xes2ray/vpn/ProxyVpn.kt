@@ -98,6 +98,8 @@ class ProxyVpn : VpnService() {
 
     override fun onRevoke() {
         note("the user or another VPN has ended this one")
+        device.close()
+        keeper.call(false)
         super.onRevoke()
     }
 
