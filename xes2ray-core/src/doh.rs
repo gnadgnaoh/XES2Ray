@@ -37,6 +37,7 @@ pub fn server(place: &Site, path: &str, is_secret: bool, via: Via, options: &Opt
         "headers": { "Accept": TYPE, "Content-Type": TYPE },
         // The path stays as it is.
         "sessionIDPlacement": "query", "seqPlacement": "query",
+        "xPaddingObfsMode": true, "xPaddingPlacement": "header", "xPaddingBytes": "0",
         "xmux": { "maxConnections": 1 },
     });
     let mut http = config::http(&settings, &origin, false, None)?;

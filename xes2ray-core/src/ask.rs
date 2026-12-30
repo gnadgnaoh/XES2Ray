@@ -174,7 +174,9 @@ pub fn make(
             fields.push((name.clone(), format!("{kind}://{}{}?{key}={value}", http.origin, http.path)));
         }
     };
-    put(&habits.padding, noise);
+    if !noise.is_empty() {
+        put(&habits.padding, noise);
+    }
     if matches!(http.mode, Mode::Packets | Mode::Halves) {
         put(&habits.session, name(habits, &flow.session));
     }
