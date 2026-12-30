@@ -306,6 +306,11 @@ impl Hello {
         Ok((Self { random: random()?, session, ciphers, extensions, ticket: None, lock: None }, shares))
     }
 
+    /// Whether this ClientHello includes the given extension type.
+    pub fn has(&self, wanted: u16) -> bool {
+        self.extensions.iter().any(|(kind, _)| *kind == wanted)
+    }
+
     /// Changes an extension, or adds it.
     pub fn set(&mut self, wanted: u16, content: &[u8]) {
         match self.extensions.iter_mut().find(|(kind, _)| *kind == wanted) {

@@ -515,7 +515,7 @@ impl Handshake {
                 for (kind, content) in extensions(Reader(Reader(body).sized(2).context("the extensions are cut")?)) {
                     match kind {
                         PROTOCOLS => self.take_protocol(content)?,
-                        SETTINGS | OLD_SETTINGS => self.settings = Some(kind),
+                        SETTINGS | OLD_SETTINGS if self.hello.has(kind) => self.settings = Some(kind),
                         PARAMETERS => self.parameters = Some(content.to_vec()),
                         HIDDEN if self.found == Some(false) => self.newer = Some(content.to_vec()),
                         _ => {}
@@ -565,7 +565,10 @@ impl Handshake {
         ensure!(may_be(0x0303) && !self.hello.session.is_empty(), "the server does not know TLS 1.3");
         ensure!(version == 0x0303, "the server knows only versions of TLS that are not safe any more");
         // Whoever knows more says so here if someone on the way has changed our hello.
-        ensure!(!may_be(0x0304) || !random.ends_with(b"DOWNGRD\x01"), "someone on the way prevents TLS 1.3");
+        ensure!(
+            !may_be(0x0304) || (!random.ends_with(b"DOWNGRD\x01") && !random.ends_with(b"DOWNGRD\x00")),
+            "someone on the way prevents TLS 1.3"
+        );
         let suite = Suite::old(suite as u16).context("the server encrypts in a way that is not safe any more")?;
         let body = &message[4 + 2 + 32..];
         let all = Reader(body).sized(1).map(|session| Reader(&body[1 + session.len() + 3..]));
@@ -627,11 +630,10 @@ impl Handshake {
         }
         ensure!(session == self.hello.session, "the hello of the server does not fit to ours");
         let suite = Suite::find(suite as u16).context("the server encrypts in an unknown way")?;
-        let mut share = Reader(share.context("the server sends no key")?);
-        let group = share.number(2).context("the server sends no key")? as u16;
 
         if random == AGAIN {
             ensure!(!self.is_second, "the server wants a third hello");
+            ensure!(share.is_some() || cookie.is_some(), "the server asks for nothing new");
             self.is_second = true;
             self.suite = Some(suite);
             let begin = |first: &[u8]| {
@@ -650,9 +652,12 @@ impl Handshake {
                 }
             }
             seen.update(message);
-            self.shares.change(group)?;
-            let (group, key) = self.shares.public()?.pop().context("there is no key")?;
-            self.hello.set(SHARES, &sized(&[&group.to_be_bytes(), &sized(&key)[..]].concat()));
+            if let Some(share) = share {
+                let group = Reader(share).number(2).context("the server sends no key")? as u16;
+                self.shares.change(group)?;
+                let (group, key) = self.shares.public()?.pop().context("there is no key")?;
+                self.hello.set(SHARES, &sized(&[&group.to_be_bytes(), &sized(&key)[..]].concat()));
+            }
             if let Some(cookie) = cookie {
                 self.hello.set(COOKIE, cookie);
             }
@@ -664,6 +669,8 @@ impl Handshake {
             return Ok(Progress::Again(hello));
         }
 
+        let mut share = Reader(share.context("the server sends no key")?);
+        let group = share.number(2).context("the server sends no key")? as u16;
         ensure!(self.suite.is_none_or(|known| known.id == suite.id), "the server has changed its mind");
         let key = share.sized(2).context("the server sends no key")?;
         let shared = self.shares.agree(group, key)?;

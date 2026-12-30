@@ -196,28 +196,35 @@ pub fn read(message: &[u8], asked: &str, kind: u16) -> Result<Answer> {
     let cut = "an answer that is cut";
     let code = message.get(3).context(cut)? & 15;
     let (mut at, questions) = (12, number(message, 4).context(cut)?);
+    ensure!(questions > 0, "an answer without a question");
     for _ in 0..questions {
         let (name, end) = name(message, at).context(cut)?;
-        ensure!(name == asked && number(message, end) == Some(kind), "an answer to another question");
+        ensure!(
+            name == asked && number(message, end) == Some(kind) && number(message, end + 2) == Some(1),
+            "an answer to another question"
+        );
         at = end + 4;
     }
     let (answers, authorities) = (number(message, 6).context(cut)?, number(message, 8).context(cut)?);
+    let additionals = number(message, 10).unwrap_or(0);
     let (mut addresses, mut seconds, mut found_keys, mut places) = (Vec::new(), u32::MAX, None, Vec::new());
     let mut nothing = NOTHING;
-    for number_ in 0..answers.saturating_add(authorities) {
+    for number_ in 0..answers.saturating_add(authorities).saturating_add(additionals) {
         let read = || {
             let (_, end) = name(message, at)?;
             let life = message.get(end + 4..end + 8)?;
             let size = usize::from(number(message, end + 8)?);
             let body = message.get(end + 10..end + 10 + size)?;
-            Some((number(message, end)?, u32::from_be_bytes(life.try_into().ok()?), body, end + 10))
+            let ttl = u32::from_be_bytes(life.try_into().ok()?);
+            Some((number(message, end)?, ttl, body, end + 10))
         };
-        let Some((found, life, body, begin)) = read() else {
+        let Some((found, raw_life, body, begin)) = read() else {
             // It is enough to know some of the addresses.
             ensure!(!addresses.is_empty() || found_keys.is_some() || !places.is_empty(), cut);
             break;
         };
         at = begin + body.len();
+        let life = if raw_life >= 0x8000_0000 { 0 } else { raw_life };
         if number_ < answers {
             let address = match (found, body.len()) {
                 _ if found != kind => None,
@@ -239,9 +246,14 @@ pub fn read(message: &[u8], asked: &str, kind: u16) -> Result<Answer> {
             };
             seconds = seconds.min(life);
             addresses.extend(address);
-        } else if found == SOA && body.len() >= 4 {
-            let least = body.last_chunk().map_or(NOTHING, |bytes| u32::from_be_bytes(*bytes));
-            nothing = nothing.min(life).min(least);
+        } else if number_ < answers.saturating_add(authorities) {
+            if found == SOA && body.len() >= 4 {
+                let least = body.last_chunk().map_or(NOTHING, |bytes| u32::from_be_bytes(*bytes));
+                nothing = nothing.min(life).min(least);
+            }
+        } else if found == 41 {
+            let ext = (raw_life >> 24) as u8;
+            ensure!(ext == 0, "DNS extended error {}", u16::from(code) | (u16::from(ext) << 4));
         }
     }
     // Whoever says that there was no room for more may have found something.
@@ -380,5 +392,22 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn rejects_empty_question_and_clamps_negative_ttl() {
+        let mut no_q = [0u8; 12];
+        no_q[2] = 0x81;
+        no_q[3] = 0x80;
+        assert!(read(&no_q, "a.b", A).is_err());
+
+        let mut msg = ask(1, "a.b", A, None).unwrap();
+        msg.truncate(msg.len() - 11);
+        (msg[2], msg[3], msg[7], msg[11]) = (0x81, 0x80, 1, 0);
+        // TTL = 0x8000_003c must be treated as 0 per RFC 2181 §8.
+        msg.extend_from_slice(&[192, 12, 0, 1, 0, 1, 0x80, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
+        let ans = read(&msg, "a.b", A).unwrap();
+        assert_eq!(ans.seconds, 0);
+        assert_eq!(ans.addresses, vec![IpAddr::from([1, 2, 3, 4])]);
     }
 }

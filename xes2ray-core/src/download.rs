@@ -257,6 +257,14 @@ impl Core {
                     conn.is_final = status.starts_with('4');
                     bail!("the server answers with {status}");
                 }
+                if let Some(expected) = conn.ws_accept.take() {
+                    let headers = String::from_utf8_lossy(&answer[..end]);
+                    let found = headers.lines().skip(1).find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.trim().eq_ignore_ascii_case("sec-websocket-accept").then(|| value.trim())
+                    });
+                    ensure!(found == Some(expected.as_str()), "the server does not confirm WebSocket");
+                }
             }
             data = &data[end + 4 - old..];
             (conn.answer, conn.awaits) = (None, false);

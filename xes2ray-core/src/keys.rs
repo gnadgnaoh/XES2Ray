@@ -30,6 +30,8 @@ pub struct Seek {
     pub label: String,
     /// Until when the key counts, or zero if there is none.
     until: Cell<u64>,
+    /// Whether a valid key has actually been learned at least once.
+    has_key: Cell<bool>,
     /// Connections that cannot go on without it.
     waiting: RefCell<Vec<Token>>,
 }
@@ -61,13 +63,14 @@ impl Seek {
             options,
             label: format!("{server} {sockets}"),
             until: Cell::default(),
+            has_key: Cell::new(false),
             waiting: RefCell::default(),
         }))
     }
 
     fn is_there(&self) -> bool {
         let until = self.until.get();
-        until != 0 && sys::time() < until + STALE
+        self.has_key.get() && until != 0 && sys::time() < until + STALE
     }
 }
 
@@ -80,6 +83,7 @@ pub fn learn(server: &Server, list: Option<&[u8]>, seconds: u32) {
         Ok(()) => {
             let seconds = seconds.max(LEAST);
             note!(Debug, "the key that hides the name of {} counts for {seconds} s", server.tag);
+            seek.has_key.set(true);
             seek.until.set(sys::time() + u64::from(seconds) * 1000);
         }
         Err(error) => {

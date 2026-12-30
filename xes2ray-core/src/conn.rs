@@ -190,6 +190,8 @@ pub struct H2 {
     pub is_known: bool,
     /// What has come in, but the server does not know yet.
     pub arrived: u32,
+    /// Advertised initial stream receive window matching the browser preface.
+    pub stream_window: u32,
 }
 
 impl H2 {
@@ -203,6 +205,7 @@ impl H2 {
             initial: h2::INITIAL_WINDOW.into(),
             is_known: false,
             arrived: 0,
+            stream_window: h2::STREAM_WINDOW,
         }
     }
 }
@@ -256,6 +259,8 @@ pub struct Conn {
     /// What the server says to the request for another protocol, as long as that is not complete, and
     /// whether nothing can be sent before that.
     pub answer: Option<Vec<u8>>,
+    /// Expected `Sec-WebSocket-Accept` value for an in-flight WebSocket upgrade.
+    pub ws_accept: Option<String>,
     pub awaits: bool,
     pub readable: bool,
     pub writable: bool,
@@ -329,6 +334,7 @@ impl Conn {
             streams,
             flow,
             answer: None,
+            ws_accept: None,
             awaits: false,
             readable: false,
             writable: false,
@@ -695,8 +701,8 @@ impl Conn {
     /// Tells the server that the app has taken something, or stops reading if it does not.
     pub fn credit(&mut self, flow: &mut Flow) {
         match &mut self.kind {
-            Kind::H2(_) => {
-                if flow.taken >= i64::from(h2::STREAM_WINDOW / 2) && !flow.downloaded {
+            Kind::H2(h2) => {
+                if flow.taken >= i64::from(h2.stream_window / 2) && !flow.downloaded {
                     h2::allow(&mut self.control, flow.stream, mem::take(&mut flow.taken) as u32);
                 }
             }
@@ -1787,8 +1793,9 @@ impl Core {
             conn.phase = Phase::Open;
             match &conn.kind {
                 Kind::H1(_) => self.offer(conn),
-                Kind::H2(_) => {
+                Kind::H2(h2) => {
                     let family = conn.server.tls.as_ref().map_or("chrome", |tls| tls.look.family);
+                    h2.stream_window = h2::stream_window_for(family);
                     h2::preface_for(&mut conn.control, family);
                     self.take_over(conn);
                 }
@@ -1809,7 +1816,15 @@ impl Core {
         let server = conn.server.clone();
         if let Transport::WebSocket(upgrade) | Transport::Upgrade(upgrade) = &server.transport {
             let is_web = matches!(conn.kind, Kind::Ws(_));
-            write!(conn.control, "{}{}\r\n", upgrade.request, base64(&handshake::random::<16>()?, false))?;
+            let key = base64(&handshake::random::<16>()?, false);
+            if is_web {
+                let mut accept_in = String::with_capacity(key.len() + 36);
+                accept_in.push_str(&key);
+                accept_in.push_str("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+                let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, accept_in.as_bytes());
+                conn.ws_accept = Some(base64(digest.as_ref(), false));
+            }
+            write!(conn.control, "{}{key}\r\n", upgrade.request)?;
             if is_web && upgrade.early > 0 {
                 let (mut early, flow) = (Vec::new(), conn.flow);
                 self.serve(conn, flow, |core, _, flow| {

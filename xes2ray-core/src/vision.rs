@@ -79,9 +79,27 @@ impl Filter {
 }
 
 /// Whether a server's hello chooses TLS 1.3 and a cipher that is strong enough to be alone. None if a part
-/// of it is missing.
+/// of it is missing. Deframes consecutive TLS handshake records in case the ServerHello spans records.
 fn is_strong(hello: &[u8]) -> Option<bool> {
-    let mut message = Reader(Reader(hello.get(6..)?).sized(3)?);
+    let mut deframed = Vec::new();
+    let mut rest = hello;
+    while rest.len() >= tls::HEAD {
+        if rest[0] != tls::HANDSHAKE || rest[1] != 3 {
+            break;
+        }
+        let len = usize::from(u16::from_be_bytes([rest[3], rest[4]]));
+        let Some(body) = rest.get(tls::HEAD..tls::HEAD + len) else {
+            deframed.extend_from_slice(&rest[tls::HEAD..]);
+            rest = &[];
+            break;
+        };
+        deframed.extend_from_slice(body);
+        rest = &rest[tls::HEAD + len..];
+    }
+    if deframed.first().copied()? != 2 {
+        return Some(false);
+    }
+    let mut message = Reader(Reader(deframed.get(1..)?).sized(3)?);
     let mut read = || {
         message.take(2 + 32)?;
         message.sized(1)?;
@@ -328,6 +346,11 @@ impl Vision {
                         ensure!(next <= BARE, "the server pads in an unknown way: {next}");
                         self.content = usize::from(u16::from_be_bytes([sizes[0], sizes[1]]));
                         self.padding = usize::from(u16::from_be_bytes([sizes[2], sizes[3]]));
+                        if self.content == 0 && self.padding == 0 {
+                            self.have = 0;
+                            self.reads = next == MORE;
+                            self.is_bare_down = next == BARE;
+                        }
                     } else {
                         self.reads = false;
                         self.filter.look_down(&self.first_buf[..FIRST]);
@@ -582,5 +605,34 @@ mod tests {
                 write(&mut Vision::new(ID, SEED), data);
             }
         });
+    }
+
+    #[test]
+    fn fragmented_empty_bare_first_block_switches_mode() {
+        let mut vision = Vision::new(ID, SEED);
+        let mut block = Vec::with_capacity(FIRST);
+        block.extend_from_slice(&ID);
+        block.extend_from_slice(&[BARE, 0, 0, 0, 0]);
+        let mut out = Vec::new();
+        unsafe {
+            vision.read(&[part(&block[..10])], &mut out).unwrap();
+            assert!(!vision.is_bare_down);
+            vision.read(&[part(&block[10..])], &mut out).unwrap();
+        }
+        assert!(vision.is_bare_down);
+        assert!(!vision.reads());
+    }
+
+    #[test]
+    fn strong_tls13_hello_spanning_two_records_is_recognized() {
+        let hello = server_hello(0x1301, true);
+        let hs = &hello[tls::HEAD..];
+        let split = hs.len() / 2;
+        let mut records = Vec::new();
+        for chunk in [&hs[..split], &hs[split..]] {
+            records.extend_from_slice(&[tls::HANDSHAKE, 3, 3, (chunk.len() >> 8) as u8, chunk.len() as u8]);
+            records.extend_from_slice(chunk);
+        }
+        assert_eq!(is_strong(&records), Some(true));
     }
 }

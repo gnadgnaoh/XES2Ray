@@ -44,9 +44,11 @@ pub const DONE: u64 = 0x100;
 pub const CANCELLED: u64 = 0x10c;
 /// The server has not looked at a request.
 pub const REJECTED: u64 = 0x10b;
-/// Parameters: how long it waits for a sign of life, and how many streams it takes at once.
+/// Parameters: how long it waits for a sign of life, how many streams it takes at once, and whether
+/// active migration is forbidden by the server (RFC 9000 §18.2).
 const IDLE: u64 = 1;
 const STREAMS: u64 = 8;
+const NO_MIGRATION: u64 = 0x0c;
 
 // Keys
 
@@ -269,6 +271,8 @@ struct News {
     /// The last one was not, as our keys do not fit. A server that does not know the connection any more, perhaps as
     /// it has started again, can only say something like that.
     is_strange: Cell<bool>,
+    /// Whether the server forbade active connection migration (`disable_active_migration`, 0x0c).
+    no_migration: Cell<bool>,
 }
 
 struct Beginning {
@@ -337,6 +341,7 @@ impl Talk {
                     let theirs = self.handshake.parameters.as_deref().unwrap_or_default();
                     self.news.idle.set(parameter(theirs, IDLE));
                     self.news.streams.set(parameter(theirs, STREAMS));
+                    self.news.no_migration.set(has_parameter(theirs, NO_MIGRATION));
                     let suite = self.suite.context("there are no keys")?;
                     self.next.push_back((messages, Some(keys(&suite, &client, &server, &self.news))));
                     self.secrets = Some((client, server));
@@ -364,6 +369,18 @@ fn parameter(parameters: &[u8], wanted: u64) -> u64 {
         }
     }
     0
+}
+
+fn has_parameter(parameters: &[u8], wanted: u64) -> bool {
+    let mut rest = Reader(parameters);
+    while let (Some(name), Some(size)) = (rest.variable(), rest.length())
+        && rest.take(size).is_some()
+    {
+        if name == wanted {
+            return true;
+        }
+    }
+    false
 }
 
 impl crypto::Session for OneThread<Talk> {
@@ -633,7 +650,7 @@ impl Quic {
     /// Migrates an established QUIC connection to a fresh local UDP socket (RFC 9000 §9) and pings
     /// the peer so path validation starts immediately.
     pub fn migrate(&mut self, now: Instant) -> bool {
-        if self.connection.is_handshaking() {
+        if self.connection.is_handshaking() || self.news.no_migration.get() {
             return false;
         }
         if self.migrated_at.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(2)) {

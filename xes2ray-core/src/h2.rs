@@ -71,12 +71,24 @@ pub fn preface(out: &mut Vec<u8>) {
     );
 }
 
+/// Stream initial flow-control window advertised for the chosen browser fingerprint.
+pub fn stream_window_for(browser: &str) -> u32 {
+    if browser.starts_with("firefox") {
+        131_072
+    } else if browser.starts_with("safari") || browser.starts_with("ios") {
+        2_097_152
+    } else {
+        STREAM_WINDOW
+    }
+}
+
 /// What a browser sends first, matching the chosen TLS fingerprint.
 pub fn preface_for(out: &mut Vec<u8>, browser: &str) {
+    let window = stream_window_for(browser);
     if browser.starts_with("firefox") {
-        preface_with(out, &[(1, 65536), (2, 0), (4, 131_072), (5, 16_384)], 12_517_377 - INITIAL_WINDOW);
+        preface_with(out, &[(1, 65536), (2, 0), (4, window), (5, 16_384)], 12_517_377 - INITIAL_WINDOW);
     } else if browser.starts_with("safari") || browser.starts_with("ios") {
-        preface_with(out, &[(2, 0), (3, 100), (4, 2_097_152), (9, 1)], 10_485_760 - INITIAL_WINDOW);
+        preface_with(out, &[(2, 0), (3, 100), (4, window), (9, 1)], 10_485_760 - INITIAL_WINDOW);
     } else {
         preface(out);
     }
@@ -263,5 +275,14 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn browser_stream_windows_match_preface() {
+        assert_eq!(stream_window_for("firefox"), 131_072);
+        assert_eq!(stream_window_for("firefox_120"), 131_072);
+        assert_eq!(stream_window_for("safari"), 2_097_152);
+        assert_eq!(stream_window_for("ios_17"), 2_097_152);
+        assert_eq!(stream_window_for("chrome"), STREAM_WINDOW);
     }
 }

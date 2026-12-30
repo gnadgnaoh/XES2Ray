@@ -234,7 +234,7 @@ impl H3 {
         quic.hurry(id);
         ensure!(quic.write(id, &mut first.into()), "the server does not take our settings");
         if quic.idle() > 0 {
-            self.beat = self.beat.min(quic.idle() / 2);
+            self.beat = self.beat.min((quic.idle() / 2).max(1));
         }
         self.quic = Some(quic);
         Ok(())

@@ -351,6 +351,9 @@ impl Core {
                 let Some(&[a, b, c, d, high, low, e, f]) = content.first_chunk() else { return };
                 let size = usize::from(u16::from_be_bytes([high, low]));
                 let Some(data) = content.get(8..size).filter(|data| data.len() <= sys::SLOT) else { return };
+                if head.from.is_ipv6() && [e, f] == [0, 0] {
+                    return;
+                }
                 let is_open = head.from.is_ipv4() && [e, f] == [0, 0];
                 let client = SocketAddr::new(head.from, u16::from_be_bytes([a, b]));
                 let to = SocketAddr::new(head.to, u16::from_be_bytes([c, d]));

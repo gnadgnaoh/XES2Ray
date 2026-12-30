@@ -522,6 +522,10 @@ impl Stream {
             if segment.confirms != self.first {
                 return refuse(&self.device, self.app, self.other, segment);
             }
+            if place != 0 {
+                self.must_confirm = true;
+                return;
+            }
             if let Some((_, since)) = self.timed.take().filter(|_| self.tries == 0) {
                 self.measure(self.now() - since);
             }

@@ -224,13 +224,14 @@ impl Half {
         out
     }
 
-    fn nonce(&mut self) -> Nonce {
+    fn nonce(&mut self) -> Result<Nonce> {
+        ensure!(self.number < u64::MAX, "a key has been used too often");
         let mut nonce = self.iv;
         for (byte, number) in nonce[4..].iter_mut().zip(self.number.to_be_bytes()) {
             *byte ^= number;
         }
         self.number += 1;
-        Nonce::assume_unique_for_key(nonce)
+        Ok(Nonce::assume_unique_for_key(nonce))
     }
 
     /// Opens a whole record where it is. Returns its type, and how much it carries behind the header.
@@ -240,7 +241,7 @@ impl Half {
         }
         let (head, body) = record.split_at_mut(HEAD);
         ensure!(head[0] == DATA, "a record that is not encrypted");
-        let nonce = self.nonce();
+        let nonce = self.nonce()?;
         let plain =
             self.key.open_in_place(nonce, Aad::from(&*head), body).ok().context("a record was changed on its way")?;
         let end = plain.iter().rposition(|byte| *byte != 0).context("a record without a type")?;
@@ -253,7 +254,7 @@ impl Half {
         let size = record.len().checked_sub(HEAD + lead + TAG).context("a record is cut")?;
         ensure!(size <= LARGEST, "a record is too large");
         let around = self.around(kind, size);
-        let mut nonce = self.nonce();
+        let mut nonce = self.nonce()?;
         if lead == 8 {
             let mut said = [0u8; 12];
             said[..4].copy_from_slice(&self.iv[..4]);
@@ -279,7 +280,7 @@ impl Half {
         let (body, tag) = body.split_at_mut(size - TAG);
         head.copy_from_slice(&[DATA, 3, 3, (size >> 8) as u8, size as u8]);
         body[size - TAG - 1] = kind;
-        let nonce = self.nonce();
+        let nonce = self.nonce().expect("a key has been used too often");
         // This fails only for more than 64 GB.
         let made = self.key.seal_in_place_separate_tag(nonce, Aad::from(&*head), body).expect("sealing a record");
         tag.copy_from_slice(made.as_ref());
@@ -292,7 +293,7 @@ impl Half {
         record[..HEAD].copy_from_slice(&[kind, 3, 3, (size >> 8) as u8, size as u8]);
         record[HEAD..begin].copy_from_slice(&self.number.to_be_bytes()[..begin - HEAD]);
         let around = self.around(kind, all - TAG - begin);
-        let nonce = self.nonce();
+        let nonce = self.nonce().expect("a key has been used too often");
         let (body, tag) = record[begin..all].split_at_mut(all - TAG - begin);
         let made = self.key.seal_in_place_separate_tag(nonce, Aad::from(around), body).expect("sealing a record");
         tag.copy_from_slice(made.as_ref());
