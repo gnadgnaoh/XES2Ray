@@ -1175,7 +1175,8 @@ impl Core {
                 }
                 self.resume(conn);
             }
-        } else if matches!(conn.kind, Kind::H2(_)) && conn.is_open() && !conn.streams.list.is_empty() && conn.then == 0 {
+        } else if matches!(conn.kind, Kind::H2(_)) && conn.is_open() && !conn.streams.list.is_empty() && conn.then == 0
+        {
             conn.then = self.now + H2_BEAT;
             conn.timer.wake = conn.then;
             self.arm(&mut conn.timer, CONN, conn.token);
