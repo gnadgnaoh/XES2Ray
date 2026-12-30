@@ -168,7 +168,8 @@ fn config(task: &Task, port: u16) -> Result<Value> {
     const ONLY: u32 = 1;
     let mut users: Vec<u32> = task.users.iter().flat_map(|&(first, last)| first..=last).collect();
     if task.only_users {
-        // The system asks DNS servers on behalf of all apps.
+        // The system and DNS resolver ask DNS servers on behalf of all apps.
+        users.insert(0, 1051);
         users.insert(0, 0);
     }
     let private = |family| network::private(family).map(Range::to_string).collect::<Vec<_>>();

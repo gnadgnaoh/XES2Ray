@@ -314,10 +314,11 @@ fn become_user(user: u32, capabilities: &[u32]) -> io::Result<()> {
         if user != 0 {
             check(libc::prctl(libc::PR_SET_KEEPCAPS, 1, 0, 0, 0))?;
             check(libc::setresuid(user, user, user))?;
-            let mask = capabilities.iter().fold(0, |mask, number| mask | 1 << number);
+            let mask = capabilities.iter().fold(0u64, |mask, number| mask | 1u64 << number);
+            let (low, high) = (mask as u32, (mask >> 32) as u32);
             let sets = [
-                Sets { effective: mask, permitted: mask, inheritable: mask },
-                Sets { effective: 0, permitted: 0, inheritable: 0 },
+                Sets { effective: low, permitted: low, inheritable: low },
+                Sets { effective: high, permitted: high, inheritable: high },
             ];
             check(libc::syscall(libc::SYS_capset, &Header { version: VERSION, pid: 0 }, &sets) as i32)?;
             for &capability in capabilities {

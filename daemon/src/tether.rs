@@ -37,8 +37,8 @@ const TC_ACT_OK: u32 = 0;
 ///
 /// The shortcut is a program attached to the interface, and Android attaches it again whenever the
 /// network changes. A filter in front of it that accepts everything makes sure it never runs.
-pub fn hold(netlink: &mut Netlink, interface: &str, bridge: bool) -> io::Result<()> {
-    let Some(index) = sys::index_of(interface)? else { return Ok(()) };
+pub fn hold(netlink: &mut Netlink, interface: &str, bridge: bool) -> io::Result<bool> {
+    let Some(index) = sys::index_of(interface)? else { return Ok(false) };
     debug!("clients of {interface} use the proxy, through bpf2socks: {bridge}");
     if bridge {
         let place = place(index, HOOKS, HOOKS_NUMBER, 0);
@@ -48,8 +48,12 @@ pub fn hold(netlink: &mut Netlink, interface: &str, bridge: bool) -> io::Result<
     let hold =
         bpf::always(Question::Traffic, TC_ACT_OK).and_then(|accept| attach(netlink, index, COMING_IN, HOLD, &accept));
     if !bridge {
-        // Without programs or a place for them there is no shortcut either.
-        return ignore(hold, &[libc::ENOSYS, libc::ENOENT, libc::EINVAL, libc::EOPNOTSUPP]);
+        // Without programs or a place for them there is no shortcut either; retry later if clsact was absent.
+        if hold.as_ref().is_err_and(|e| e.raw_os_error() == Some(libc::ENOENT)) {
+            return Ok(false);
+        }
+        ignore(hold, &[libc::ENOSYS, libc::EINVAL, libc::EOPNOTSUPP])?;
+        return Ok(true);
     }
     hold?;
     for (way, program) in [COMING_IN, GOING_OUT].into_iter().zip(bridge::hotspot_programs()) {
@@ -57,7 +61,8 @@ pub fn hold(netlink: &mut Netlink, interface: &str, bridge: bool) -> io::Result<
     }
     // Lets packets from outside have a destination on loopback. Those that really came with one are
     // dropped by bpf2socks.
-    fs::write(local_routing(interface), "1")
+    fs::write(local_routing(interface), "1")?;
+    Ok(true)
 }
 
 /// Undoes [`hold`]. The place for programs stays, because others may be using it by now.

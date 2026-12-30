@@ -130,9 +130,11 @@ impl Kernel {
                 clean(Family::V4)?;
             }
         }
-        self.held = held;
-        for (name, bridge) in &self.held {
-            tether::hold(&mut self.netlink, name, *bridge).with_context(|| format!("cannot take over {name}"))?;
+        self.held.clear();
+        for (name, bridge) in held {
+            if tether::hold(&mut self.netlink, &name, bridge).with_context(|| format!("cannot take over {name}"))? {
+                self.held.push((name, bridge));
+            }
         }
         self.current = policy.map(|(policy, network)| (policy.clone(), network.clone()));
         self.stale = false;
