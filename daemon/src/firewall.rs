@@ -442,9 +442,11 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
     }
     // The system asks DNS servers on behalf of all apps, also over TLS. When HTTP/3 gets lost on the way it
     // waits for half a minute each time, but if it is refused TLS takes over at once.
-    let system = format!("-m mark --mark {PROTECTED:#x}/{PROTECTED:#x} -m owner --uid-owner 0");
-    table.rule("XES_OUT", format_args!("{system} -p udp --dport 443 -g XES_REFUSE"));
-    table.rule("XES_OUT", format_args!("{system} -g {use_proxy}"));
+    for uid in [0, 1051] {
+        let system = format!("-m mark --mark {PROTECTED:#x}/{PROTECTED:#x} -m owner --uid-owner {uid}");
+        table.rule("XES_OUT", format_args!("{system} -p udp --dport 443 -g XES_REFUSE"));
+        table.rule("XES_OUT", format_args!("{system} -g {use_proxy}"));
+    }
     // Whoever has no data left gets a page of the carrier, unless they use the proxy. If Android sees that
     // page, it waits for the user to log in, and does not even try private DNS. On other networks there may
     // really be something to log in to.

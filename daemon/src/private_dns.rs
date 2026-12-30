@@ -74,7 +74,8 @@ cmd settings put global private_dns_mode off || exit
 recheck anyway
 sleep 0.5
 \"$XES2RAYD\" forget
-until now=$(mode) && [ \"$now\" != off ]; do cmd settings $back || sleep 1; done
+tries=0
+until now=$(mode) && [ \"$now\" != off ] || [ \"$tries\" -ge 15 ]; do cmd settings $back || sleep 1; tries=$((tries + 1)); done
 rm \"$BEFORE\"
 ";
 
