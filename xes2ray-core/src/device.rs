@@ -75,6 +75,8 @@ impl AsRawFd for Device {
     }
 }
 
+type ReadPacket = (Range<usize>, bool, u8, u16);
+
 impl Device {
     pub fn new(file: OwnedFd, door: usize, mtu: usize, cuts: bool) -> Self {
         Self {
@@ -176,7 +178,7 @@ impl Device {
     }
 
     /// Reads a packet. Returns where it is, whether somebody has checked it already, and GSO type/size.
-    fn read(&self, room: &mut [u8]) -> io::Result<Option<(Range<usize>, bool, u8, u16)>> {
+    fn read(&self, room: &mut [u8]) -> io::Result<Option<ReadPacket>> {
         let Some(count) = sys::receive(&self.file, room)? else { return Ok(None) };
         if count == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
