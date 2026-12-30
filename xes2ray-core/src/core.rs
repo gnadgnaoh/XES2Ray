@@ -71,7 +71,7 @@ pub const STREAM: u64 = 16;
 /// Milliseconds between two looks at what nobody uses any more.
 const SWEEP_TIME: u64 = 60_000;
 /// How long a connection may be quiet.
-const QUIET: u64 = 1_800_000;
+const QUIET: u64 = 3_600_000;
 /// The same after one side has said everything.
 const QUIET_HALF: u64 = 60_000;
 /// How long to leave connections alone when there is no room for them.

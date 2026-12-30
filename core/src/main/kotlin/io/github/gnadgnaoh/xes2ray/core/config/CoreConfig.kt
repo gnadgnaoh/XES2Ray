@@ -109,7 +109,10 @@ class CoreConfig(
     }
 
     private fun fixedOutbounds(names: List<String>): List<JsonObject> = listOf(
-        json("tag" to DIRECT, "protocol" to "freedom"),
+        json(
+            "tag" to DIRECT, "protocol" to "freedom",
+            "streamSettings" to json("sockopt" to json("tcpKeepAliveIdle" to 240, "tcpKeepAliveInterval" to 60, "tcpUserTimeout" to 30_000)),
+        ),
         json("tag" to BLOCK, "protocol" to "freedom", "settings" to json("firewall" to listOf(json("action" to "block", "delay" to 0)))),
         // Goes on for 30 to 90 seconds. Only the first packets of QUIC tell which name it is about, so
         // later ones would get through if the core looked at them anew.
