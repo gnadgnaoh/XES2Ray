@@ -1166,7 +1166,7 @@ impl Core {
         if mem::take(&mut conn.checking) {
             conn.timer.deadline = 0;
             if mem::take(&mut conn.held) {
-                if matches!(conn.kind, Kind::H2(_)) {
+                if matches!(conn.kind, Kind::H2(_)) && !conn.streams.list.is_empty() {
                     conn.then = self.now + H2_BEAT;
                     conn.timer.wake = conn.then;
                     self.arm(&mut conn.timer, CONN, conn.token);
@@ -1175,6 +1175,10 @@ impl Core {
                 }
                 self.resume(conn);
             }
+        } else if matches!(conn.kind, Kind::H2(_)) && conn.is_open() && !conn.streams.list.is_empty() && conn.then == 0 {
+            conn.then = self.now + H2_BEAT;
+            conn.timer.wake = conn.then;
+            self.arm(&mut conn.timer, CONN, conn.token);
         }
     }
 
@@ -1806,9 +1810,11 @@ impl Core {
                     h2.stream_window = h2::stream_window_for(family);
                     h2::preface_for(&mut conn.control, family);
                     self.take_over(conn);
-                    conn.then = self.now + H2_BEAT;
-                    conn.timer.wake = conn.then;
-                    self.arm(&mut conn.timer, CONN, conn.token);
+                    if !conn.streams.list.is_empty() {
+                        conn.then = self.now + H2_BEAT;
+                        conn.timer.wake = conn.then;
+                        self.arm(&mut conn.timer, CONN, conn.token);
+                    }
                 }
                 _ => self.take_over(conn),
             }
@@ -2012,14 +2018,16 @@ impl Core {
                     self.arm(&mut conn.timer, CONN, conn.token);
                 } else if matches!(conn.kind, Kind::H2(_)) {
                     let silent = (self.now + self.asleep).saturating_sub(conn.heard);
-                    if conn.is_open() && !conn.streams.list.is_empty() && !conn.checking && silent >= H2_BEAT {
-                        self.check(conn);
-                        let _ = self.flush_control(conn);
-                    }
-                    if conn.then == 0 {
-                        conn.then = self.now + H2_BEAT;
-                        conn.timer.wake = conn.then;
-                        self.arm(&mut conn.timer, CONN, conn.token);
+                    if conn.is_open() && !conn.streams.list.is_empty() {
+                        if !conn.checking && silent >= H2_BEAT {
+                            self.check(conn);
+                            let _ = self.flush_control(conn);
+                        }
+                        if conn.then == 0 {
+                            conn.then = self.now + H2_BEAT;
+                            conn.timer.wake = conn.then;
+                            self.arm(&mut conn.timer, CONN, conn.token);
+                        }
                     }
                 }
                 Ok(())

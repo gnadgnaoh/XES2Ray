@@ -867,7 +867,7 @@ pub fn options(value: &Value, place: &str) -> Result<Options> {
         window: amount("tcpWindowClamp"),
         segment: amount("tcpMaxSeg"),
         congestion: value["tcpCongestion"].as_str().filter(|name| !name.is_empty()).map(str::to_owned),
-        idle: if disabled { None } else { amount("tcpKeepAliveIdle").or(Some(240)) },
+        idle: if disabled { None } else { amount("tcpKeepAliveIdle").or(Some(270)) },
         interval: if disabled { None } else { amount("tcpKeepAliveInterval").or(Some(60)) },
         patience: if disabled { None } else { amount("tcpUserTimeout").or(Some(30_000)) },
         from: None,
