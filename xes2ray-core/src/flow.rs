@@ -772,8 +772,7 @@ impl Core {
                 (Stage::Login, _) => {
                     let user = read_login(data).and_then(|(name, word)| {
                         accounts.iter().position(|(user, password)| {
-                            ring::constant_time::verify_slices_are_equal(user.as_bytes(), name).is_ok()
-                                && ring::constant_time::verify_slices_are_equal(password.as_bytes(), word).is_ok()
+                            crate::tls::same(user.as_bytes(), name) && crate::tls::same(password.as_bytes(), word)
                         })
                     });
                     reply(flow, &[1, u8::from(user.is_none())])?;

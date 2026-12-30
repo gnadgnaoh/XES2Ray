@@ -142,10 +142,7 @@ impl Old {
             (Wait::Finished, TICKET) if !self.has_changed => {}
             (Wait::Finished, FINISHED) if self.has_changed => {
                 let proof = self.proof("server finished");
-                ensure!(
-                    ring::constant_time::verify_slices_are_equal(&proof, body).is_ok(),
-                    "the handshake was changed on its way"
-                );
+                ensure!(crate::tls::same(&proof, body), "the handshake was changed on its way");
                 let (open, seal) = self.keys.take().context("there are no keys")?;
                 return Ok(Some(Keys::old(self.suite, open, seal)));
             }

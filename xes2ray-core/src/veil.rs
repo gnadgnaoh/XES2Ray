@@ -398,8 +398,9 @@ fn turn(password: &[u8], salt: &[u8], data: &mut [u8]) {
         blake2::hash(&[password, salt].concat())
     };
     for part in data.chunks_mut(key.len()) {
+        let len = part.len();
         let (chunks, tail) = part.as_chunks_mut::<8>();
-        let (kchunks, ktail) = key[..part.len()].as_chunks::<8>();
+        let (kchunks, ktail) = key[..len].as_chunks::<8>();
         for (dst, src) in chunks.iter_mut().zip(kchunks) {
             *dst = (u64::from_ne_bytes(*dst) ^ u64::from_ne_bytes(*src)).to_ne_bytes();
         }

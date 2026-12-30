@@ -567,7 +567,7 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
 /// else, and throws its packets away. All but the first one find their way without help there.
 fn forgets_openings(kernel: &[u32]) -> bool {
     let version = (kernel.first().copied().unwrap_or(0), kernel.get(1).copied().unwrap_or(0));
-    (4, 4) <= version && version < (4, 9)
+    ((4, 4)..(4, 9)).contains(&version)
 }
 
 /// Ports of IPsec. Phones use it for calls over Wi-Fi, which only work from the network they are on.

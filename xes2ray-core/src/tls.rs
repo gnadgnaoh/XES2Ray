@@ -27,6 +27,11 @@ pub const DATA: u8 = 23;
 /// The longest message about the connection itself.
 const LONGEST: usize = 64 << 10;
 
+/// Constant-time slice equality without using ring's deprecated helper.
+pub fn same(one: &[u8], other: &[u8]) -> bool {
+    one.len() == other.len() && one.iter().zip(other).fold(0u8, |diff, (a, b)| diff | (a ^ b)) == 0
+}
+
 /// How large the record is that begins with these bytes.
 pub fn size(head: &[u8]) -> Result<usize> {
     ensure!(matches!(head[0], CHANGE..=DATA) && head[1] == 3, "the server does not speak TLS");

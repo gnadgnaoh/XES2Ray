@@ -595,7 +595,7 @@ impl Handshake {
         let mut proof = [0; 8];
         let secret = suite.extract(&suite.zero(), &lock.random);
         suite.expand(&secret, label, seen.finish().as_ref(), &mut proof);
-        ring::constant_time::verify_slices_are_equal(&proof, said).is_ok()
+        crate::tls::same(&proof, said)
     }
 
     /// Notes whether the server has found it. If not, only the hello outside counts.

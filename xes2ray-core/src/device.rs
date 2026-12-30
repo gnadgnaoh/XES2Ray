@@ -783,7 +783,7 @@ mod tests {
         nonsense::feed(30_000, &usual, |data| {
             core.now += 1;
             device.now.set(core.now);
-            core.packet(&device, data, data.len() % 2 == 0);
+            core.packet(&device, data, data.len() % 2 == 0, 0, 0);
             core.hear_streams();
             core.settle_streams();
             while phone.file.recv(&mut [mem::MaybeUninit::uninit(); 100]).is_ok() {}
