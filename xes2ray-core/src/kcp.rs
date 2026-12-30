@@ -712,7 +712,7 @@ impl Talk {
     /// The first segments go out at once, and then as many as the user and the network want in each step.
     fn begin_step(&mut self, now: u64) {
         if now >= self.judged + self.plan.round && self.tried > 0 {
-            let rate = self.again * 100 / self.flying.max(1);
+            let rate = self.again * 100 / self.tried.max(1);
             if rate >= 15 {
                 self.control = (self.control * 3 / 4).max(16);
             } else if rate <= 5 {

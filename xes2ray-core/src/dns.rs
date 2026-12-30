@@ -73,7 +73,7 @@ pub fn question(message: &[u8]) -> Option<Question> {
     let (name, end) = name(message, 12)?;
     let kind = number(message, end)?;
     let end = end + 4;
-    let extended = number(message, 10)? > 0 && message.get(end..end + 3)? == [0, 0, OPT as u8];
+    let extended = number(message, 10)? > 0 && message.get(end..end + 3).is_some_and(|head| head == [0, 0, OPT as u8]);
     (message.len() >= end).then(|| Question { id, kind, name: name.into(), end, extended })
 }
 

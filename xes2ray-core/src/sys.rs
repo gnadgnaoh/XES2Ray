@@ -167,7 +167,13 @@ pub fn redirected(socket: &impl AsRawFd) -> io::Result<SocketAddr> {
         libc::getsockopt(socket.as_raw_fd(), libc::SOL_IP, SO_ORIGINAL_DST, (&raw mut found).cast(), &mut size)
     };
     if result < 0 {
-        return Err(io::Error::last_os_error());
+        size = size_of::<libc::sockaddr_in6>() as libc::socklen_t;
+        let result = unsafe {
+            libc::getsockopt(socket.as_raw_fd(), libc::SOL_IPV6, SO_ORIGINAL_DST, (&raw mut found).cast(), &mut size)
+        };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
     }
     address(&found).ok_or_else(|| io::ErrorKind::AddrNotAvailable.into())
 }

@@ -69,17 +69,20 @@ pub enum Way {
     Behind,
     /// With one that has a wrong sum.
     Broken,
+    /// With a packet that carries data without the ACK flag (zapret `datanoack`).
+    NoAck,
     /// With a connection of its own that the server gets to see. Only QUIC can do that.
     Whole,
 }
 
-const WAYS: [(&str, Way); 7] = [
+const WAYS: [(&str, Way); 8] = [
     ("sequence", Way::Past),
     ("ttl", Way::Short),
     ("timestamp", Way::Stale),
     ("md5", Way::Signed),
     ("ack", Way::Behind),
     ("checksum", Way::Broken),
+    ("datanoack", Way::NoAck),
     ("full", Way::Whole),
 ];
 
@@ -122,7 +125,7 @@ impl Plan {
         let name = text(&value["sni"], "").trim_end_matches('.');
         ensure!(crate::sniff::is_name(name), "fakehello.sni must be the name of a site");
         let wanted = text(&value["way"], "ttl");
-        let possible = [Way::Past, Way::Short, Way::Stale, Way::Signed, Way::Behind, Way::Broken];
+        let possible = [Way::Past, Way::Short, Way::Stale, Way::Signed, Way::Behind, Way::Broken, Way::NoAck];
         let way = Way::read(wanted, &possible).with_context(|| format!("fakehello.way {wanted} does not exist"))?;
         let hops = number(&value["ttl"], 0)?;
         ensure!(hops < 256, "fakehello.ttl is at most 255");
@@ -565,7 +568,8 @@ impl Bait {
         segment.extend_from_slice(&confirmed.to_be_bytes());
         // It has data and confirms what has come. A server may take data without a look at the rest if the window is
         // the same as before, and this one hardly ever is.
-        segment.extend_from_slice(&[((20 + extras.len()) as u8 / 4) << 4, 0x18, 0xff, 0xfe, 0, 0, 0, 0]);
+        let flags = if way == Way::NoAck { 0x08 } else { 0x18 };
+        segment.extend_from_slice(&[((20 + extras.len()) as u8 / 4) << 4, flags, 0xff, 0xfe, 0, 0, 0, 0]);
         segment.extend_from_slice(&extras);
         segment.extend_from_slice(hello);
         let (from, to) = self.ends();

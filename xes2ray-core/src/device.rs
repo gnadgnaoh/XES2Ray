@@ -175,8 +175,8 @@ impl Device {
         *self.spare.borrow_mut() = Vec::new();
     }
 
-    /// Reads a packet. Returns where it is, and whether somebody has checked it already. None if there is none.
-    fn read(&self, room: &mut [u8]) -> io::Result<Option<(Range<usize>, bool)>> {
+    /// Reads a packet. Returns where it is, whether somebody has checked it already, and GSO type/size.
+    fn read(&self, room: &mut [u8]) -> io::Result<Option<(Range<usize>, bool, u8, u16)>> {
         let Some(count) = sys::receive(&self.file, room)? else { return Ok(None) };
         if count == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
@@ -184,10 +184,18 @@ impl Device {
         self.failures.set(0);
         #[cfg(feature = "mistakes")]
         if self.luck.is_lost() {
-            return Ok(Some((0..0, true)));
+            return Ok(Some((0..0, true, 0, 0)));
         }
         // Without this it can only be from an app of this phone.
-        Ok(Some(if self.cuts { (FRONT.min(count)..count, room[0] & 3 != 0) } else { (0..count, true) }))
+        if self.cuts && count >= FRONT {
+            let gso_type = room[1] & 0x7f;
+            let gso_size = u16::from_ne_bytes([room[4], room[5]]);
+            Ok(Some((FRONT..count, room[0] & 3 != 0, gso_type, gso_size)))
+        } else if self.cuts {
+            Ok(Some((count..count, true, 0, 0)))
+        } else {
+            Ok(Some((0..count, true, 0, 0)))
+        }
     }
 
     /// Sends a packet. Its content begins with `head`, which has the checksum at `sum`. If there is more than `mss`
@@ -277,7 +285,9 @@ impl Core {
         let mut inbox = mem::take(&mut self.inbox);
         for _ in 0..PACKETS {
             match device.read(&mut inbox) {
-                Ok(Some((place, is_checked))) => self.packet(&device, &inbox[place], is_checked),
+                Ok(Some((place, is_checked, gso_type, gso_size))) => {
+                    self.packet(&device, &inbox[place], is_checked, gso_type, gso_size);
+                }
                 Ok(None) => break,
                 Err(error) => {
                     self.lose_device(&device, &error);
@@ -299,10 +309,25 @@ impl Core {
         self.close_door(device.door);
     }
 
-    fn packet(&mut self, device: &Rc<Device>, packet: &[u8], is_checked: bool) {
+    fn packet(&mut self, device: &Rc<Device>, packet: &[u8], is_checked: bool, gso_type: u8, gso_size: u16) {
         stumble();
         let Some(head) = ip::read(packet) else { return };
         let content = &packet[head.start..head.end];
+        if gso_type == 5 && gso_size > 0 && head.protocol == ip::UDP && head.piece.is_none() {
+            let each = usize::from(gso_size);
+            if content.len() > 8 + each {
+                let mut part = Vec::with_capacity(8 + each);
+                for chunk in content[8..].chunks(each) {
+                    part.clear();
+                    part.extend_from_slice(&content[..4]);
+                    part.extend_from_slice(&((8 + chunk.len()) as u16).to_be_bytes());
+                    part.extend_from_slice(&[0, 0]);
+                    part.extend_from_slice(chunk);
+                    self.open_packet(device, &head, &part, true);
+                }
+                return;
+            }
+        }
         match head.piece {
             None => self.open_packet(device, &head, content, is_checked),
             Some(piece) => {

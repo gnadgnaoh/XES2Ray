@@ -58,12 +58,13 @@ pub fn read(packet: &[u8]) -> Option<Head> {
             }
         }
         6 => {
+            let payload_len = usize::from(number(packet, 4)?);
             let mut head = Head {
                 from: IpAddr::from(*packet.get(8..)?.first_chunk::<16>()?),
                 to: IpAddr::from(*packet.get(24..)?.first_chunk::<16>()?),
                 protocol: packet[6],
                 start: 40,
-                end: 40 + usize::from(number(packet, 4)?),
+                end: if payload_len == 0 && packet.len() > 40 { packet.len() } else { 40 + payload_len },
                 piece: None,
             };
             // There may be more headers, but nobody needs what they say.

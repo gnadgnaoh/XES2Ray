@@ -776,7 +776,7 @@ impl Conn {
         }
         let mut last = mem::take(&mut self.control);
         if matches!(self.kind, Kind::Ws(_)) && self.is_open() {
-            let key = [5, 6, 7, 8];
+            let key = crate::handshake::random::<4>().unwrap_or([5, 6, 7, 8]);
             ws::head(&mut last, ws::CLOSE, 2, key);
             // 1000: everything is done.
             let mut code = [3, 232];
@@ -1964,7 +1964,8 @@ impl Core {
                 let server = conn.server.clone();
                 if let Transport::WebSocket(upgrade) = &server.transport {
                     if conn.is_open() {
-                        ws::head(&mut conn.control, ws::PING, 0, [9, 8, 7, 6]);
+                        let key = (self.dice() as u32).to_ne_bytes();
+                        ws::head(&mut conn.control, ws::PING, 0, key);
                     }
                     conn.then = self.now + upgrade.beat;
                     conn.timer.wake = conn.then;

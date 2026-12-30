@@ -388,10 +388,23 @@ struct Greeting {
 
 /// Turns `data` into something else, or back.
 fn turn(password: &[u8], salt: &[u8], data: &mut [u8]) {
-    let key = blake2::hash(&[password, salt].concat());
+    let total = password.len() + salt.len();
+    let key = if total <= 256 {
+        let mut buf = [0u8; 256];
+        buf[..password.len()].copy_from_slice(password);
+        buf[password.len()..total].copy_from_slice(salt);
+        blake2::hash(&buf[..total])
+    } else {
+        blake2::hash(&[password, salt].concat())
+    };
     for part in data.chunks_mut(key.len()) {
-        for (byte, key) in part.iter_mut().zip(key) {
-            *byte ^= key;
+        let (chunks, tail) = part.as_chunks_mut::<8>();
+        let (kchunks, ktail) = key[..part.len()].as_chunks::<8>();
+        for (dst, src) in chunks.iter_mut().zip(kchunks) {
+            *dst = (u64::from_ne_bytes(*dst) ^ u64::from_ne_bytes(*src)).to_ne_bytes();
+        }
+        for (dst, src) in tail.iter_mut().zip(ktail) {
+            *dst ^= *src;
         }
     }
 }

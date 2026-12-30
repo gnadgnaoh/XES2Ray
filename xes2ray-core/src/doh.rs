@@ -29,7 +29,7 @@ pub fn server(place: &Site, path: &str, is_secret: bool, via: Via, options: &Opt
         Site::Nowhere => bail!("it is nobody"),
     };
     let mut origin = if name.contains(':') { format!("[{name}]") } else { name.clone() };
-    if port != 443 {
+    if port != if is_secret { 443 } else { 80 } {
         write!(origin, ":{port}")?;
     }
     let settings = json!({
@@ -37,7 +37,6 @@ pub fn server(place: &Site, path: &str, is_secret: bool, via: Via, options: &Opt
         "headers": { "Accept": TYPE, "Content-Type": TYPE },
         // The path stays as it is.
         "sessionIDPlacement": "query", "seqPlacement": "query",
-        "xPaddingObfsMode": true, "xPaddingPlacement": "header", "xPaddingMethod": "tokenish",
         "xmux": { "maxConnections": 1 },
     });
     let mut http = config::http(&settings, &origin, false, None)?;

@@ -62,14 +62,35 @@ pub fn reset(out: &mut Vec<u8>, stream: u32) {
     put(out, RESET, 0, stream, &CANCEL.to_be_bytes());
 }
 
-/// What a client sends first.
+/// What a client sends first (Chrome defaults).
 pub fn preface(out: &mut Vec<u8>) {
+    preface_with(
+        out,
+        &[(1u16, crate::hpack::TABLE as u32), (2, 0), (4, STREAM_WINDOW), (6, 256 << 10)],
+        CONNECTION_WINDOW - INITIAL_WINDOW,
+    );
+}
+
+/// What a browser sends first, matching the chosen TLS fingerprint.
+pub fn preface_for(out: &mut Vec<u8>, browser: &str) {
+    if browser.starts_with("firefox") {
+        preface_with(out, &[(1, 65536), (2, 0), (4, 131_072), (5, 16_384)], 12_517_377 - INITIAL_WINDOW);
+    } else if browser.starts_with("safari") || browser.starts_with("ios") {
+        preface_with(out, &[(2, 0), (3, 100), (4, 2_097_152), (9, 1)], 10_485_760 - INITIAL_WINDOW);
+    } else {
+        preface(out);
+    }
+}
+
+fn preface_with(out: &mut Vec<u8>, settings: &[(u16, u32); 4], window_update: u32) {
     out.extend_from_slice(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
-    let settings = [(1u16, crate::hpack::TABLE as u32), (2, 0), (4, STREAM_WINDOW), (6, 256 << 10)];
-    let body: Vec<u8> =
-        settings.iter().flat_map(|(id, value)| [&id.to_be_bytes()[..], &value.to_be_bytes()].concat()).collect();
+    let mut body = [0u8; 24];
+    for (slot, (id, value)) in body.as_chunks_mut::<6>().0.iter_mut().zip(settings) {
+        slot[..2].copy_from_slice(&id.to_be_bytes());
+        slot[2..].copy_from_slice(&value.to_be_bytes());
+    }
     put(out, SETTINGS, 0, 0, &body);
-    allow(out, 0, CONNECTION_WINDOW - INITIAL_WINDOW);
+    allow(out, 0, window_update);
 }
 
 pub enum Frame<'a> {

@@ -166,7 +166,8 @@ impl Core {
             conn.readable = false;
             // A part of a record is of no use, so there is no need to wake up for it.
             let is_known = conn.tail.len() >= tls::HEAD && !conn.is_bare() && !conn.has_masks();
-            let least = if is_known { (tls::size(&conn.tail)? - conn.tail.len()) as i32 } else { 1 };
+            let missing = if is_known { tls::size(&conn.tail)? - conn.tail.len() } else { 0 };
+            let least = if missing >= 4096 { missing as i32 } else { 1 };
             if least != conn.least {
                 conn.least = least;
                 sys::least(conn.socket()?, least);
@@ -291,7 +292,7 @@ impl Core {
                     match found {
                         ws::Part::Data(data) => self.parts.push(part(data)),
                         ws::Part::Ping(body) => {
-                            let key = [1, 2, 3, 4];
+                            let key = (self.dice() as u32).to_ne_bytes();
                             ws::head(&mut conn.control, ws::PONG, body.len(), key);
                             let start = conn.control.len();
                             conn.control.extend_from_slice(body);
