@@ -186,6 +186,8 @@ pub struct Line {
     /// Whether the kernel takes several datagrams as one.
     cuts: bool,
     is_whole: bool,
+    is_quic: bool,
+    options: Options,
     /// What it had no room for, and how large each datagram of it is.
     kept: VecDeque<(Vec<u8>, usize)>,
     veils: Option<Veils>,
@@ -222,6 +224,8 @@ impl Line {
             before: None,
             is_inside: false,
             is_whole,
+            is_quic,
+            options: options.clone(),
             kept: VecDeque::new(),
             veils: plan.map(|plan| Veils::new(plan, own, to, dice.roll())),
             is_begun: false,
@@ -244,6 +248,8 @@ impl Line {
             is_inside: true,
             cuts: false,
             is_whole: false,
+            is_quic: false,
+            options: Options::default(),
             kept: VecDeque::new(),
             veils: plan.map(|plan| Veils::new(plan, nobody, address, seed)),
             is_begun: false,
@@ -530,6 +536,20 @@ impl Line {
         Ok((all, is_more))
     }
 
+    /// Opens a fresh UDP socket so QUIC can migrate to the newly active network interface while
+    /// keeping the previous socket alive for any in-flight datagrams.
+    pub fn migrate(&mut self) -> Result<bool> {
+        if self.is_inside || !self.is_quic {
+            return Ok(false);
+        }
+        let to = self.end.to.as_ref().and_then(SockAddr::as_socket).unwrap_or(self.address);
+        let end = End::open(to, &self.options, self.end.to.is_some(), self.is_whole)?;
+        self.cuts = sys::cuts_datagrams(&end.socket);
+        self.before = Some(mem::replace(&mut self.end, end));
+        self.is_begun = false;
+        Ok(true)
+    }
+
     /// Whether this phone still has the address from which the datagrams come.
     pub fn has_place(&self) -> bool {
         if self.is_inside {
@@ -545,6 +565,23 @@ impl Line {
     pub fn check(&self) -> io::Result<()> {
         self.end.socket.take_error()?.map_or(Ok(()), Err)
     }
+}
+
+/// Whether this error indicates the current socket path/network is no longer reachable or valid.
+pub fn is_network_error(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(
+            libc::ENETUNREACH
+                | libc::EHOSTUNREACH
+                | libc::ENETDOWN
+                | libc::EHOSTDOWN
+                | libc::EADDRNOTAVAIL
+                | libc::EPERM
+                | libc::EACCES
+                | libc::EINVAL
+        )
+    )
 }
 
 /// Whether datagrams get lost after this error, but others may arrive. `is_known` tells that the server has
@@ -677,5 +714,24 @@ mod tests {
         ] {
             assert!(Hop::read(&wrong).is_err(), "{wrong}");
         }
+    }
+
+    #[test]
+    fn line_migrates_to_a_new_socket_while_keeping_old_for_inflight() {
+        let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        server.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let addr = server.local_addr().unwrap();
+        let now = Instant::now();
+        let mut line = Line::open(addr, &Options::default(), None, true, 1, now).unwrap();
+        assert!(line.send(b"first", 5, now).unwrap());
+        let mut buf = [0u8; 64];
+        let (n1, from1) = server.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n1], b"first");
+        assert!(line.migrate().unwrap());
+        assert!(line.before.is_some());
+        assert!(line.send(b"second", 6, now).unwrap());
+        let (n2, from2) = server.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n2], b"second");
+        assert_ne!(from1, from2);
     }
 }

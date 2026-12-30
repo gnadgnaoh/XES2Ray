@@ -467,6 +467,8 @@ pub struct Quic {
     /// When the server has said something the last time, and since when it should confirm something.
     heard: Instant,
     owed: Option<Instant>,
+    /// When this connection last migrated to a new local socket.
+    migrated_at: Option<Instant>,
     /// How long we wait for each other. The server may want less.
     idle: Duration,
     news: Rc<News>,
@@ -497,6 +499,7 @@ impl Quic {
             changed: true,
             heard: now,
             owed: None,
+            migrated_at: None,
             idle: carrier.idle,
             news,
         };
@@ -536,7 +539,7 @@ impl Quic {
             Ok(heard) => heard,
             Err(error) => {
                 // The kernel says it only once. Something may be behind it.
-                self.judge(error)?;
+                self.judge(error, now)?;
                 return Ok(Heard { size: 0, is_real: false, is_more: true });
             }
         };
@@ -567,6 +570,9 @@ impl Quic {
     /// Does what is due.
     pub fn tick(&mut self, now: Instant) {
         self.line.tick(now);
+        if !self.connection.is_handshaking() && self.is_late(now) && !self.line.has_place() {
+            self.migrate(now);
+        }
         if self.connection.poll_timeout().is_some_and(|time| time <= now) {
             self.connection.handle_timeout(now);
             self.arrange();
@@ -596,7 +602,7 @@ impl Quic {
 
     fn send_ready(&mut self, now: Instant, room: &mut Vec<u8>) -> Result<bool> {
         self.changed = false;
-        if !self.line.flush(now).or_else(|error| self.judge(error).map(|()| true))? {
+        if !self.line.flush(now).or_else(|error| self.judge(error, now).map(|()| true))? {
             return Ok(false);
         }
         // What was sent stays here until the server has confirmed it.
@@ -617,22 +623,47 @@ impl Quic {
             }
             let each = made.segment_size.unwrap_or(made.size);
             let sent = self.line.send(&room[..made.size], each, now);
-            if !sent.or_else(|error| self.judge(error).map(|()| true))? {
+            if !sent.or_else(|error| self.judge(error, now).map(|()| true))? {
                 return Ok(false);
             }
         }
         Ok(true)
     }
 
+    /// Migrates an established QUIC connection to a fresh local UDP socket (RFC 9000 §9) and pings
+    /// the peer so path validation starts immediately.
+    pub fn migrate(&mut self, now: Instant) -> bool {
+        if self.connection.is_handshaking() {
+            return false;
+        }
+        if self.migrated_at.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(2)) {
+            return false;
+        }
+        if matches!(self.line.migrate(), Ok(true)) {
+            self.migrated_at = Some(now);
+            self.connection.ping();
+            self.changed = true;
+            crate::note!(Info, "QUIC connection to {} migrated to a new local address", self.line.address);
+            return true;
+        }
+        false
+    }
+
     /// Whether the connection can go on after this error of its line. Then something is lost, but nothing more.
-    fn judge(&self, error: io::Error) -> Result<()> {
-        let is_harmless = line::is_harmless(&error, &self.line, !self.connection.is_handshaking());
-        if is_harmless { Ok(()) } else { Err(error.into()) }
+    fn judge(&mut self, error: io::Error, now: Instant) -> Result<()> {
+        let is_established = !self.connection.is_handshaking();
+        if line::is_harmless(&error, &self.line, is_established) {
+            return Ok(());
+        }
+        if is_established && line::is_network_error(&error) && !self.line.has_place() && self.migrate(now) {
+            return Ok(());
+        }
+        Err(error.into())
     }
 
     /// The error that the kernel has kept for this socket, unless the connection can go on after it.
-    pub fn check(&self) -> Result<()> {
-        self.line.check().or_else(|error| self.judge(error))
+    pub fn check(&mut self) -> Result<()> {
+        self.line.check().or_else(|error| self.judge(error, Instant::now()))
     }
 
     /// Why the connection has ended.
