@@ -1819,7 +1819,7 @@
     "autostart": false
   },
   "special": {
-    "id": "d9934a8fa6eb950e",
+    "id": "e56850c9de7dedc4",
     "name": "a",
     "config": {
       "log": {
@@ -2344,7 +2344,14 @@
             },
             {
               "tag": "direct",
-              "protocol": "freedom"
+              "protocol": "freedom",
+              "streamSettings": {
+                "sockopt": {
+                  "tcpKeepAliveIdle": 240,
+                  "tcpKeepAliveInterval": 60,
+                  "tcpUserTimeout": 30000
+                }
+              }
             },
             {
               "tag": "block",
