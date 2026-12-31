@@ -93,8 +93,14 @@ pub fn answer(message: &[u8], question: &Question, code: u8, addresses: &[IpAddr
         out.extend_from_slice(&[0, 1]);
         out.extend_from_slice(&seconds.to_be_bytes());
         match address {
-            IpAddr::V4(address) => out.extend_from_slice(&[&[0, 4][..], &address.octets()].concat()),
-            IpAddr::V6(address) => out.extend_from_slice(&[&[0, 16][..], &address.octets()].concat()),
+            IpAddr::V4(address) => {
+                out.extend_from_slice(&[0, 4]);
+                out.extend_from_slice(&address.octets());
+            }
+            IpAddr::V6(address) => {
+                out.extend_from_slice(&[0, 16]);
+                out.extend_from_slice(&address.octets());
+            }
         }
     }
     if question.extended {
@@ -125,6 +131,25 @@ pub fn ask(id: u16, name: &str, kind: u16, padding: Option<u16>) -> Result<Vec<u
         out.extend_from_slice(&size.to_be_bytes());
         out.resize(out.len() + usize::from(size), 0);
     }
+    Ok(out)
+}
+
+/// A TCP DNS question including EDNS0 TCP Keepalive (RFC 7828, option code 11).
+pub fn ask_tcp(id: u16, name: &str, kind: u16) -> Result<Vec<u8>> {
+    ensure!(!name.is_empty() && name.len() < 254, "this is no name: {name}");
+    let mut out = Vec::with_capacity(name.len() + 37);
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&[1, 0, 0, 1, 0, 0, 0, 0, 0, 1]);
+    for label in name.split('.') {
+        ensure!((1..64).contains(&label.len()), "this is no name: {name}");
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+    out.extend_from_slice(&kind.to_be_bytes());
+    out.extend_from_slice(&[0, 1]);
+    // OPT record with EDNS0 TCP Keepalive option (code 11, length 0).
+    out.extend_from_slice(&[0, 0, OPT as u8, 4, 208, 0, 0, 0, 0, 0, 4, 0, 11, 0, 0]);
     Ok(out)
 }
 

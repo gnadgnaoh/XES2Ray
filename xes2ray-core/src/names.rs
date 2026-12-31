@@ -659,7 +659,10 @@ impl Core {
         // Over HTTPS the length would tell what the question is about.
         let is_web = matches!(self.names.servers[server].server.speech, Speech::Web { .. });
         let padding = is_web.then(|| 100 + (self.dice() % 201) as u16);
-        let message = dns::ask(id, &lookup.name, lookup.kind, padding)?;
+        let message = match self.names.servers[server].server.speech {
+            Speech::Stream => dns::ask_tcp(id, &lookup.name, lookup.kind)?,
+            _ => dns::ask(id, &lookup.name, lookup.kind, padding)?,
+        };
         self.send_question(server, id, message)?;
         let patience = self.names.servers[server].server.patience;
         self.names.asked.insert((server, id), (Purpose::Lookup(token), self.now, self.now + patience));
@@ -863,7 +866,7 @@ impl Core {
             let patience = ready.server.patience;
             if let Some(addr) = addr
                 && let Ok(new_id) = self.fresh_id(server)
-                && let Ok(tcp_msg) = dns::ask(new_id, &name, kind, None)
+                && let Ok(tcp_msg) = dns::ask_tcp(new_id, &name, kind)
                 && self
                     .ask_directly(Some(server), addr, true, new_id, Purpose::Lookup(token), &tcp_msg, patience)
                     .is_ok()

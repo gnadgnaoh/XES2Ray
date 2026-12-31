@@ -979,6 +979,11 @@ impl Core {
                 let target = Target::at(to.ip(), to.port());
                 let back = Back::Voice(door.options.mark);
                 self.datagram(at, back, datagram.from, target, &inbox[slot * sys::SLOT..][..datagram.size]);
+                if let Some(tos) = datagram.tos
+                    && let Some(&token) = self.clients.get(&(back.place(), datagram.from))
+                {
+                    self.note_tos(token, to.is_ipv6(), tos);
+                }
             }
             if count < sys::BATCH {
                 break;

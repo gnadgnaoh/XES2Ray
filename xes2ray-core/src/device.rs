@@ -51,6 +51,8 @@ pub struct Device {
     mtu: usize,
     /// Whether the kernel cuts packets for us.
     cuts: bool,
+    /// Whether VIRTIO_NET_HDR_GSO_UDP_L4 downlink coalescing is supported.
+    uso: Cell<bool>,
     /// The time of [`Core`].
     pub now: Cell<u64>,
     /// Streams that have something to do before we wait, and those with something new for their owners.
@@ -88,6 +90,7 @@ impl Device {
             door,
             mtu,
             cuts,
+            uso: Cell::new(cuts),
             now: Cell::new(1),
             busy: RefCell::default(),
             heard: RefCell::default(),
@@ -278,6 +281,60 @@ impl Device {
         self.write(from.ip(), to.ip(), ip::UDP, &head, 6, &[data], usize::MAX);
         Ok(())
     }
+
+    /// Coalesces homogeneous multi-datagram UDP bursts via USO when enabled, falling back on EINVAL.
+    pub fn speak_many(&self, from: SocketAddr, to: SocketAddr, datagrams: &[libc::iovec]) -> Result<()> {
+        if self.uso.get() && datagrams.len() > 1 {
+            let from_c = SocketAddr::new(from.ip().to_canonical(), from.port());
+            let to_c = SocketAddr::new(to.ip().to_canonical(), to.port());
+            let each = datagrams[0].iov_len;
+            let homogeneous = from_c.is_ipv4() == to_c.is_ipv4()
+                && (1..=1472).contains(&each)
+                && datagrams[..datagrams.len() - 1].iter().all(|d| d.iov_len == each)
+                && datagrams.last().is_some_and(|d| d.iov_len > 0 && d.iov_len <= each);
+            let total_data: usize = datagrams.iter().map(|d| d.iov_len).sum();
+            if homogeneous && total_data + 8 + ip::HEAD <= 60_000 {
+                let mut payload = Vec::with_capacity(total_data);
+                for d in datagrams {
+                    payload.extend_from_slice(unsafe { sys::slice(d) });
+                }
+                let size = 8 + total_data;
+                let mut head = [0u8; 8];
+                head[..2].copy_from_slice(&from_c.port().to_be_bytes());
+                head[2..4].copy_from_slice(&to_c.port().to_be_bytes());
+                head[4..6].copy_from_slice(&(size as u16).to_be_bytes());
+                let bucket = match to_c.ip() {
+                    IpAddr::V4(ip) => ip.octets().iter().fold(0u8, |acc, &b| acc ^ b),
+                    IpAddr::V6(ip) => ip.octets().iter().fold(0u8, |acc, &b| acc ^ b),
+                } as usize
+                    & 63;
+                let id = self.numbers[bucket].get().wrapping_add(1);
+                self.numbers[bucket].set(id);
+                let mut ip_head = [0; ip::HEAD];
+                let start = ip::write(&mut ip_head, from_c.ip(), to_c.ip(), ip::UDP, size, id);
+                let (at, mut front) = (FRONT + start, [0; FRONT + ip::HEAD + 8]);
+                front[FRONT..at].copy_from_slice(&ip_head[..start]);
+                front[at..at + 8].copy_from_slice(&head);
+                let ends = ip::sum_of_ends(from_c.ip(), to_c.ip(), ip::UDP, size);
+                front[0] = 1;
+                front[1] = 5; // VIRTIO_NET_HDR_GSO_UDP_L4
+                let numbers = [start + 8, each, start, 6];
+                for (place, number) in front[2..FRONT].as_chunks_mut::<2>().0.iter_mut().zip(numbers) {
+                    *place = (number as u16).to_ne_bytes();
+                }
+                let checksum = ip::fold(ends);
+                front[at + 6..][..2].copy_from_slice(&checksum.to_ne_bytes());
+                let all = [part(&front[..at + 8]), part(&payload)];
+                match unsafe { sys::write(&self.file, &all) } {
+                    Ok(Some(_)) => return Ok(()),
+                    Ok(None) => return Ok(()),
+                    Err(e) if e.raw_os_error() == Some(libc::EINVAL) => self.uso.set(false),
+                    Err(_) => {}
+                }
+            }
+        }
+        datagrams.iter().try_for_each(|data| self.speak(from, to, unsafe { sys::slice(data) }))
+    }
 }
 
 /// Whether this is the address of somebody, and not of many or nobody.
@@ -336,14 +393,26 @@ impl Core {
         if gso_type == 5 && gso_size > 0 && head.protocol == ip::UDP && head.piece.is_none() {
             let each = usize::from(gso_size);
             if content.len() > 8 + each {
-                let mut part = Vec::with_capacity(8 + each);
-                for chunk in content[8..].chunks(each) {
-                    part.clear();
-                    part.extend_from_slice(&content[..4]);
-                    part.extend_from_slice(&((8 + chunk.len()) as u16).to_be_bytes());
-                    part.extend_from_slice(&[0, 0]);
-                    part.extend_from_slice(chunk);
-                    self.open_packet(device, &head, &part, true);
+                if each <= 1600 {
+                    let mut part = [0u8; 8 + 1600];
+                    part[..4].copy_from_slice(&content[..4]);
+                    for chunk in content[8..].chunks(each) {
+                        let total = 8 + chunk.len();
+                        part[4..6].copy_from_slice(&(total as u16).to_be_bytes());
+                        part[6..8].copy_from_slice(&[0, 0]);
+                        part[8..total].copy_from_slice(chunk);
+                        self.open_packet(device, &head, &part[..total], true);
+                    }
+                } else {
+                    let mut part = Vec::with_capacity(8 + each);
+                    for chunk in content[8..].chunks(each) {
+                        part.clear();
+                        part.extend_from_slice(&content[..4]);
+                        part.extend_from_slice(&((8 + chunk.len()) as u16).to_be_bytes());
+                        part.extend_from_slice(&[0, 0]);
+                        part.extend_from_slice(chunk);
+                        self.open_packet(device, &head, &part, true);
+                    }
                 }
                 return;
             }

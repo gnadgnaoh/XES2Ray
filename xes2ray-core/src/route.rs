@@ -1,6 +1,5 @@
 //! Rules about where connections go.
 
-use std::collections::HashSet;
 use std::fmt::{self, Display};
 use std::net::IpAddr;
 
@@ -45,25 +44,30 @@ impl Display for Target {
     }
 }
 
-/// A set of names.
+/// A set of names stored in a compact contiguous arena.
 #[derive(Default)]
 pub struct Names {
     any: bool,
     /// Those without a dot.
     single: bool,
-    full: HashSet<Box<str>>,
+    arena: String,
+    full: Vec<(u32, u32)>,
     /// Each with everything below it.
-    below: HashSet<Box<str>>,
-    parts: Vec<Box<str>>,
+    below: Vec<(u32, u32)>,
+    parts: Vec<(u32, u32)>,
     patterns: Vec<Regex>,
 }
 
 impl Names {
     pub fn read<'a>(list: impl Iterator<Item = &'a str>) -> Result<Self> {
         let mut names = Self::default();
+        let mut push = |text: &str| {
+            let start = names.arena.len() as u32;
+            names.arena.push_str(&text.to_lowercase());
+            (start, names.arena.len() as u32)
+        };
         for text in list {
             let (kind, name) = text.split_once(':').unwrap_or(("keyword", text));
-            let lower = || name.to_lowercase().into_boxed_str();
             match (kind, name) {
                 // These two are in every config, and need no machinery.
                 ("regexp", "." | ".*") => names.any = true,
@@ -71,22 +75,41 @@ impl Names {
                 ("regexp", _) => {
                     names.patterns.push(Regex::new(name).with_context(|| format!("wrong pattern {name}"))?)
                 }
-                ("full", _) => drop(names.full.insert(lower())),
-                ("domain", _) => drop(names.below.insert(lower())),
-                ("keyword", _) => names.parts.push(lower()),
+                ("full", _) => {
+                    let span = push(name);
+                    names.full.push(span);
+                }
+                ("domain", _) => {
+                    let span = push(name);
+                    names.below.push(span);
+                }
+                ("keyword", _) => {
+                    let span = push(name);
+                    names.parts.push(span);
+                }
                 _ => bail!("names of the kind {kind} are not supported"),
             }
         }
+        names.arena.shrink_to_fit();
+        let arena = &names.arena;
+        names.full.sort_unstable_by(|a, b| arena[a.0 as usize..a.1 as usize].cmp(&arena[b.0 as usize..b.1 as usize]));
+        names.full.dedup_by(|a, b| arena[a.0 as usize..a.1 as usize] == arena[b.0 as usize..b.1 as usize]);
+        names.below.sort_unstable_by(|a, b| arena[a.0 as usize..a.1 as usize].cmp(&arena[b.0 as usize..b.1 as usize]));
+        names.below.dedup_by(|a, b| arena[a.0 as usize..a.1 as usize] == arena[b.0 as usize..b.1 as usize]);
         Ok(names)
+    }
+
+    fn contains_sorted(&self, list: &[(u32, u32)], name: &str) -> bool {
+        list.binary_search_by(|&(s, e)| self.arena[s as usize..e as usize].cmp(name)).is_ok()
     }
 
     /// `name` has to be in small letters.
     pub fn has(&self, name: &str) -> bool {
         self.any && !name.is_empty()
             || self.single && !name.is_empty() && !name.contains('.')
-            || self.full.contains(name)
-            || !self.below.is_empty() && above(name).any(|name| self.below.contains(name))
-            || self.parts.iter().any(|part| name.contains(&**part))
+            || self.contains_sorted(&self.full, name)
+            || !self.below.is_empty() && above(name).any(|name| self.contains_sorted(&self.below, name))
+            || self.parts.iter().any(|&(s, e)| name.contains(&self.arena[s as usize..e as usize]))
             || self.patterns.iter().any(|pattern| pattern.is_match(name))
     }
 }

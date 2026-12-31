@@ -156,7 +156,15 @@ pub fn transparent(socket: &impl AsRawFd, v6: bool, original: bool) -> io::Resul
         (libc::SOL_IP, IP_TRANSPARENT, IP_ORIGINAL)
     };
     set(socket, level, transparent, &1i32)?;
-    if original { set(socket, level, destination, &1i32) } else { Ok(()) }
+    if original {
+        set(socket, level, destination, &1i32)?;
+        if v6 {
+            let _ = set(socket, libc::SOL_IPV6, libc::IPV6_RECVTCLASS, &1i32);
+        } else {
+            let _ = set(socket, libc::SOL_IP, libc::IP_RECVTOS, &1i32);
+        }
+    }
+    Ok(())
 }
 
 /// Where a connection wanted to go before the firewall gave it another destination.
@@ -207,10 +215,20 @@ pub struct Batch {
     controls: [[u64; 16]; BATCH],
 }
 
+/// Enables passive IP TTL / IPv6 hop-limit ancillary data on a UDP socket.
+pub fn enable_recv_ttl(socket: &impl AsRawFd, v6: bool) {
+    if v6 {
+        let _ = set(socket, libc::SOL_IPV6, libc::IPV6_RECVHOPLIMIT, &1i32);
+    } else {
+        let _ = set(socket, libc::SOL_IP, libc::IP_RECVTTL, &1i32);
+    }
+}
+
 pub struct Datagram {
     pub from: SocketAddr,
     /// Where it wanted to go, if the socket [knows](transparent) that.
     pub to: Option<SocketAddr>,
+    pub tos: Option<u8>,
     pub size: usize,
 }
 
@@ -242,22 +260,27 @@ impl Batch {
 
     /// None if it was cut, or comes from nowhere.
     pub fn get(&self, at: usize) -> Option<Datagram> {
-        let (size, _, to) = self.look(at)?;
-        Some(Datagram { from: address(&self.froms[at])?, to, size })
+        let (size, _, to, tos, _) = self.look(at)?;
+        Some(Datagram { from: address(&self.froms[at])?, to, tos, size })
     }
 
     /// The size, and how large each datagram is if there are [several](joins_datagrams). None if it was cut.
     pub fn measure(&self, at: usize) -> Option<(usize, usize)> {
-        self.look(at).map(|(size, each, _)| (size, each))
+        self.look(at).map(|(size, each, ..)| (size, each))
     }
 
-    fn look(&self, at: usize) -> Option<(usize, usize, Option<SocketAddr>)> {
+    /// Like [`measure`](Self::measure), also returning the received IP TTL / IPv6 hop limit if available.
+    pub fn measure_with_ttl(&self, at: usize) -> Option<(usize, usize, Option<u8>)> {
+        self.look(at).map(|(size, each, _, _, ttl)| (size, each, ttl))
+    }
+
+    fn look(&self, at: usize) -> Option<(usize, usize, Option<SocketAddr>, Option<u8>, Option<u8>)> {
         let head = &self.heads[at];
         if head.msg_hdr.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
             return None;
         }
         let size = head.msg_len as usize;
-        let (mut to, mut each) = (None, size);
+        let (mut to, mut each, mut tos, mut ttl) = (None, size, None, None);
         let mut control = unsafe { libc::CMSG_FIRSTHDR(&head.msg_hdr) };
         while let Some(found) = unsafe { control.as_ref() } {
             if matches!(
@@ -274,10 +297,25 @@ impl Batch {
                 to = address(&storage);
             } else if (found.cmsg_level, found.cmsg_type) == (libc::SOL_UDP, UDP_GRO) {
                 each = unsafe { libc::CMSG_DATA(control).cast::<libc::c_int>().read_unaligned() }.max(1) as usize;
+            } else if matches!(
+                (found.cmsg_level, found.cmsg_type),
+                (libc::SOL_IP, libc::IP_TOS)
+                    | (libc::SOL_IP, libc::IP_RECVTOS)
+                    | (libc::SOL_IPV6, libc::IPV6_TCLASS)
+            ) {
+                tos = Some(unsafe { *libc::CMSG_DATA(control) });
+            } else if matches!(
+                (found.cmsg_level, found.cmsg_type),
+                (libc::SOL_IP, libc::IP_TTL) | (libc::SOL_IPV6, libc::IPV6_HOPLIMIT)
+            ) {
+                let val = unsafe { libc::CMSG_DATA(control).cast::<libc::c_int>().read_unaligned() };
+                if (1..=255).contains(&val) {
+                    ttl = Some(val as u8);
+                }
             }
             control = unsafe { libc::CMSG_NXTHDR(&head.msg_hdr, control) };
         }
-        Some((size, each, to))
+        Some((size, each, to, tos, ttl))
     }
 }
 
@@ -662,7 +700,7 @@ impl Splice {
 
     fn drain(&self, mut count: usize, keep: bool) -> Vec<u8> {
         let mut out = if keep { Vec::with_capacity(count) } else { Vec::new() };
-        let mut buf = [0u8; 4096];
+        let mut buf = [0u8; 16384];
         while count > 0 {
             let step = count.min(buf.len());
             match receive(&self.read, &mut buf[..step]) {

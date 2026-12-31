@@ -150,6 +150,8 @@ pub struct Session {
     /// For what does not go through the server.
     v4: Option<Socket>,
     v6: Option<Socket>,
+    tos_v4: u8,
+    tos_v6: u8,
     last: u64,
     answered: bool,
     pub timer: Timer,
@@ -292,6 +294,8 @@ impl Core {
             id,
             v4: None,
             v6: None,
+            tos_v4: 0,
+            tos_v6: 0,
             last: self.now,
             answered: false,
             timer: Timer::default(),
@@ -480,11 +484,40 @@ impl Core {
         Ok(())
     }
 
+    /// Updates the DSCP/TOS value on the direct UDP socket for this session.
+    pub fn note_tos(&mut self, token: Token, is_v6: bool, tos: u8) {
+        if tos == 0 {
+            return;
+        }
+        let Some(session) = self.sessions.get(token) else { return };
+        let (slot, socket) = if is_v6 { (&mut session.tos_v6, &session.v6) } else { (&mut session.tos_v4, &session.v4) };
+        if *slot != tos {
+            *slot = tos;
+            if let Some(socket) = socket {
+                let val = i32::from(tos);
+                let _ = if is_v6 {
+                    sys::set(socket, libc::SOL_IPV6, libc::IPV6_TCLASS, &val)
+                } else {
+                    sys::set(socket, libc::SOL_IP, libc::IP_TOS, &val)
+                };
+            }
+        }
+    }
+
     fn send_directly(&mut self, token: Token, session: &mut Session, address: SocketAddr, data: &[u8]) -> Result<()> {
         let v6 = address.is_ipv6();
         let place = if v6 { &mut session.v6 } else { &mut session.v4 };
         if place.is_none() {
             let socket = core::datagram_socket(v6, &self.direct_options)?;
+            let tos = if v6 { session.tos_v6 } else { session.tos_v4 };
+            if tos != 0 {
+                let val = i32::from(tos);
+                let _ = if v6 {
+                    sys::set(&socket, libc::SOL_IPV6, libc::IPV6_TCLASS, &val)
+                } else {
+                    sys::set(&socket, libc::SOL_IP, libc::IP_TOS, &val)
+                };
+            }
             self.epoll.add(&socket, sys::WHILE_IN, token.pack(if v6 { SESSION6 } else { SESSION4 }))?;
             *place = Some(socket);
         }
@@ -618,9 +651,11 @@ impl Core {
                 let datagrams: Vec<_> = datagrams.iter().map(|data| [part(&head), *data]).collect();
                 Ok(unsafe { sys::send_datagrams(&relay.socket, client, &datagrams) }?)
             }),
-            Back::Device => self.device.as_ref().context("there is no device").and_then(|device| {
-                datagrams.iter().try_for_each(|data| device.speak(from, client, unsafe { sys::slice(data) }))
-            }),
+            Back::Device => self
+                .device
+                .as_ref()
+                .context("there is no device")
+                .and_then(|device| device.speak_many(from, client, datagrams)),
         };
         if let Err(error) = result {
             note!(Info, "an answer of {from} to {client} gets lost: {error:#}");
