@@ -139,6 +139,7 @@ fn serve(
     server.tell(&mut engine);
 
     let mut busy = Instant::now();
+    let mut last_sleep = sleep_ms();
     loop {
         let idle = server.is_idle() && !engine.is_on();
         if !idle {
@@ -149,6 +150,11 @@ fn serve(
         }
         let leave = idle.then(|| busy + IDLE);
         for number in poll.wait(engine.deadline().into_iter().chain(leave).min())? {
+            let now_sleep = sleep_ms();
+            if now_sleep.saturating_sub(last_sleep) > 600_000 {
+                engine.hear_wake();
+            }
+            last_sleep = now_sleep;
             match number {
                 SIGNALS => {
                     let signals = sys::signals(&signals);
@@ -190,6 +196,16 @@ fn serve(
 /// Whoever locks this file is the only worker in this directory.
 fn lock() -> io::Result<File> {
     OpenOptions::new().write(true).create(true).truncate(false).open("lock")
+}
+
+/// Milliseconds spent suspended (`CLOCK_BOOTTIME - CLOCK_MONOTONIC`).
+fn sleep_ms() -> u64 {
+    let read = |clock| {
+        let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+        unsafe { libc::clock_gettime(clock, &mut ts) };
+        (ts.tv_sec as u64).saturating_mul(1000).saturating_add(ts.tv_nsec as u64 / 1_000_000)
+    };
+    read(libc::CLOCK_BOOTTIME).saturating_sub(read(libc::CLOCK_MONOTONIC))
 }
 
 /// Closes the way back to whoever started this process.

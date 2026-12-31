@@ -76,21 +76,42 @@ impl Device {
 fn create() -> io::Result<(File, bool)> {
     const TUNSETIFF: u32 = 0x4004_54ca;
     const TUNSETOFFLOAD: u32 = 0x4004_54d0;
+    const TUNGETVNETHDRSZ: u32 = 0x8004_54d7;
+    const TUNSETVNETHDRSZ: u32 = 0x4004_54d8;
+    /// Size of `struct virtio_net_hdr` expected by `xes2ray-core/src/device.rs`.
+    const VNET_HDR_SIZE: libc::c_int = 10;
     /// For checksums, and for TCP over IPv4 and IPv6.
     const OFFLOAD: libc::c_ulong = 1 | 2 | 4;
     // Android does not have it in a directory of its own.
     let open = |path| File::options().read(true).write(true).open(path);
-    let file = open("/dev/tun").or_else(|_| open("/dev/net/tun"))?;
+    let mut file = open("/dev/tun").or_else(|_| open("/dev/net/tun"))?;
     let mut request = request(DEVICE);
     request.ifr_ifru.ifru_flags = (libc::IFF_TUN | libc::IFF_NO_PI | libc::IFF_VNET_HDR) as _;
     check(unsafe { libc::ioctl(file.as_raw_fd(), TUNSETIFF as _, &request) })?;
-    let offload = match check(unsafe { libc::ioctl(file.as_raw_fd(), TUNSETOFFLOAD as _, OFFLOAD) }) {
-        Ok(_) => true,
-        Err(e) => {
-            debug!("packets of apps come one by one: {e}");
-            false
+    let mut hdr_sz: libc::c_int = VNET_HDR_SIZE;
+    let hdr_ok = check(unsafe { libc::ioctl(file.as_raw_fd(), TUNSETVNETHDRSZ as _, &mut hdr_sz) }).is_ok()
+        && check(unsafe { libc::ioctl(file.as_raw_fd(), TUNGETVNETHDRSZ as _, &mut hdr_sz) }).is_ok()
+        && hdr_sz == VNET_HDR_SIZE;
+    let offload = if hdr_ok {
+        match check(unsafe { libc::ioctl(file.as_raw_fd(), TUNSETOFFLOAD as _, OFFLOAD) }) {
+            Ok(_) => true,
+            Err(e) => {
+                debug!("packets of apps come one by one: {e}");
+                false
+            }
         }
+    } else {
+        debug!("TUN virtio_net_hdr size mismatch ({hdr_sz}); reopening without IFF_VNET_HDR");
+        false
     };
+    if !offload {
+        // Never leave IFF_VNET_HDR enabled when offload is reported as false, or device.rs will misread IP headers.
+        drop(file);
+        file = open("/dev/tun").or_else(|_| open("/dev/net/tun"))?;
+        request = self::request(DEVICE);
+        request.ifr_ifru.ifru_flags = (libc::IFF_TUN | libc::IFF_NO_PI) as _;
+        check(unsafe { libc::ioctl(file.as_raw_fd(), TUNSETIFF as _, &request) })?;
+    }
 
     // Nobody else is on this device, so there is nothing to look for. And what comes in from it has
     // addresses that are really somewhere else.

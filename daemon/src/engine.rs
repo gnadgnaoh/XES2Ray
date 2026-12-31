@@ -511,6 +511,16 @@ impl Engine {
         self.push.hear_alarm(self.state.on && self.core.is_some());
     }
 
+    /// The device woke from a long Deep Sleep (>10 min); refresh learned network state and stale pools.
+    pub fn hear_wake(&mut self) {
+        if self.state.on
+            && let Some(core) = &self.core
+            && let Err(e) = core.on_network_change()
+        {
+            debug!("core did not refresh after deep sleep: {e:#}");
+        }
+    }
+
     fn fail(&mut self, reason: String) {
         if self.fine.take().is_some_and(|since| since.elapsed() > STABLE) {
             self.failures = 0;

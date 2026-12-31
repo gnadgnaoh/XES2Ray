@@ -166,6 +166,13 @@ fn replace(family: Family, policy: Option<(&Policy, &Network, u8)>) -> Result<()
         None => vec![Table::new("mangle"), Table::new("filter")],
     };
     let mut current = save(family)?;
+    // OnePlus / ColorOS Android 16 may block DNS of the core in fw_OUTPUT_oplus_dns.
+    if let Some(filter) = wanted.iter_mut().find(|table| table.name == "filter")
+        && section(&current, "filter").any(|line| line.starts_with(":fw_OUTPUT_oplus_dns "))
+        && policy.is_some()
+    {
+        filter.enter("fw_OUTPUT_oplus_dns", format_args!("-m owner --gid-owner {GROUP} -j RETURN"));
+    }
     // Not every kernel has this table for IPv6, so it is only touched when it matters.
     if !wanted.iter().any(|table| table.name == NAT)
         && section(&current, NAT).any(|line| line.starts_with(&format!(":{OURS}")))
@@ -256,7 +263,10 @@ fn script(current: &str, wanted: &[Table]) -> String {
                 }
             } else if let Some(rule) = line.strip_prefix("-A ")
                 && !rule.starts_with(OURS)
-                && (rule.contains(&format!(" -j {OURS}")) || rule.contains(&format!(" -g {OURS}")))
+                && (rule.contains(&format!(" -j {OURS}"))
+                    || rule.contains(&format!(" -g {OURS}"))
+                    || rule.starts_with("fw_OUTPUT_oplus_dns ")
+                        && rule.contains(&format!("--gid-owner {GROUP} -j RETURN")))
             {
                 writeln!(script, "-D {rule}").unwrap();
             }
@@ -443,6 +453,12 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
         table.rule("XES_OUT", format_args!("{elsewhere} -m state --state ESTABLISHED -g XES_DIRECT"));
         table.rule("XES_OUT", format_args!("{elsewhere} -j RETURN"));
     }
+    // When hotspot proxying is disabled, keep dnsmasq (uid 1052) upstream DNS direct so tether clients bypass proxy.
+    if !policy.hotspot && !network.tethered.is_empty() {
+        for protocol in ["udp", "tcp"] {
+            table.rule("XES_OUT", format_args!("-m owner --uid-owner 1052 -p {protocol} --dport 53 -g XES_DIRECT"));
+        }
+    }
     // The system asks DNS servers on behalf of all apps, also over TLS. When HTTP/3 gets lost on the way it
     // waits for half a minute each time, but if it is refused TLS takes over at once.
     for uid in [0, 1051] {
@@ -563,7 +579,12 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
             table.rule("XES_TETHER", format_args!("-p {protocol} -g {rest}"));
         }
         for interface in &network.tethered {
-            table.enter("PREROUTING", format_args!("-i {interface} -j XES_TETHER"));
+            if network.interface.as_deref() == Some(interface.as_str()) {
+                let subnet = if family == Family::V4 { "192.168.43.0/24" } else { "fe80::/10" };
+                table.enter("PREROUTING", format_args!("-i {interface} -s {subnet} -j XES_TETHER"));
+            } else {
+                table.enter("PREROUTING", format_args!("-i {interface} -j XES_TETHER"));
+            }
         }
     }
     table

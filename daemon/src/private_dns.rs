@@ -94,6 +94,9 @@ const FIRST_PAUSE: Duration = Duration::from_secs(1);
 const FIRST_BREAK: Duration = Duration::from_secs(10);
 const LONGEST: Duration = Duration::from_secs(600);
 
+/// Marker sent over the watch pipe when names work again through the proxy.
+const CLEAR: &str = "OK";
+
 /// The port of a provider.
 const DNS_OVER_TLS: u16 = 853;
 
@@ -144,7 +147,7 @@ impl Watch {
             Err(e) => e.kind() == io::ErrorKind::WouldBlock,
         };
         if let Some(provider) = String::from_utf8_lossy(&lines).lines().rfind(|line| !line.is_empty()) {
-            self.silent = Some(provider.to_owned());
+            self.silent = if provider == CLEAR { None } else { Some(provider.to_owned()) };
         }
         goes_on
     }
@@ -235,6 +238,7 @@ fn look(news: &Receiver<News>, engine: &mut UnixStream) {
         let (apps, network) = who_finds_names();
         info!("apps find names: {apps}, and without private DNS: {network}");
         if apps {
+            let _ = engine.write_all(format!("{CLEAR}\n").as_bytes());
             if !network {
                 run(RECHECK);
             }

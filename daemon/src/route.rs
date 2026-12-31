@@ -130,6 +130,14 @@ pub fn add_tokens(netlink: &mut Netlink) -> io::Result<()> {
 
 /// Sends marked packets to loopback, where TPROXY picks them up.
 pub fn add(netlink: &mut Netlink, family: Family, device: Option<u32>) -> io::Result<()> {
+    const OUR_BITS: u32 = 0xff << 21;
+    if let Ok(existing) = rules(netlink, family) {
+        for rule in existing {
+            if !rule.is_ours() && !rule.is_for_answers() && (rule.mark & rule.mask) & OUR_BITS != 0 {
+                log::warn!("external ip rule overlaps XES2Ray fwmark bits: {rule:?}");
+            }
+        }
+    }
     create(netlink, proxy_route(libc::RTM_NEWROUTE, CREATE, family, device))?;
     // Old kernels take the same rule any number of times.
     if has_rule(netlink, family)? {

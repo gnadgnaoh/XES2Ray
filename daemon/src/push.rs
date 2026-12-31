@@ -30,6 +30,8 @@ const MAX_STORED: usize = 64;
 const STALE_SECS: u64 = 30 * 86_400;
 const MIN_WAKE_MS: u64 = 3_000;
 const MAX_WAKE_MS: u64 = 8_000;
+/// Timeout to check whether a nudge actually produced server/client traffic (matches microG).
+const ACK_TIMEOUT_MS: u64 = 90_000;
 
 type Key = (String, Option<Kind>);
 
@@ -311,7 +313,7 @@ impl Learner {
         }
         self.nudged = true;
         self.nudged_at = Some(now_ms);
-        AlarmAction::FireAndArm(now_ms.saturating_add(interval))
+        AlarmAction::FireAndArm(now_ms.saturating_add(interval.min(ACK_TIMEOUT_MS)))
     }
 
     fn load(&mut self, stored: &[StoredPush], now_s: u64) {
@@ -372,7 +374,8 @@ pub struct Push {
 
 impl Push {
     pub fn new(poll: &Poll, enabled: bool) -> Self {
-        let io = (enabled && android::is_installed("com.google.android.gms")).then(|| open_io(poll)).flatten();
+        let supported = enabled && android::is_installed("com.google.android.gms") && android::has_push_receiver();
+        let io = supported.then(|| open_io(poll)).flatten();
         Self { io, learner: Learner::default() }
     }
 
@@ -624,7 +627,7 @@ mod tests {
         learner.on_end(generation, "px-cf", mobile, 120_000, true, 0, 240_000);
         assert_eq!(learner.on_heard(generation, "px-cf", mobile, 100_000), (Action::Arm(202_000), false));
         assert_eq!(learner.on_alarm(150_000), AlarmAction::ReArm(202_000));
-        assert_eq!(learner.on_alarm(202_000), AlarmAction::FireAndArm(304_000));
+        assert_eq!(learner.on_alarm(202_000), AlarmAction::FireAndArm(292_000));
         assert_eq!(learner.on_heard(generation, "px-cf", mobile, 204_200), (Action::Arm(306_200), true));
         assert_eq!(learner.wake_timeout_ms(), 5_500);
     }
@@ -637,10 +640,10 @@ mod tests {
         learner.on_end(generation, "px-cf", mobile, 120_000, true, 0, 120_000);
         learner.on_end(generation, "px-cf", mobile, 120_000, true, 0, 240_000);
         learner.on_heard(generation, "px-cf", mobile, 100_000);
-        assert_eq!(learner.on_alarm(202_000), AlarmAction::FireAndArm(304_000));
-        assert_eq!(learner.on_alarm(304_000), AlarmAction::FireAndArm(406_000));
-        assert_eq!(learner.on_alarm(406_000), AlarmAction::FireAndArm(508_000));
-        assert_eq!(learner.on_alarm(508_000), AlarmAction::Disarm);
+        assert_eq!(learner.on_alarm(202_000), AlarmAction::FireAndArm(292_000));
+        assert_eq!(learner.on_alarm(292_000), AlarmAction::FireAndArm(382_000));
+        assert_eq!(learner.on_alarm(382_000), AlarmAction::FireAndArm(472_000));
+        assert_eq!(learner.on_alarm(472_000), AlarmAction::Disarm);
         // Still cooling down before 15m.
         assert_eq!(learner.on_heard(generation, "px-cf", mobile, 600_000), (Action::Disarm, false));
         // Recovers after 15m cooldown.

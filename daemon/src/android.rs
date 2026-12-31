@@ -179,6 +179,14 @@ fn broadcast(receiver: &str, extras: &[&str]) {
 
 const PUSH_WAKE_LOCK: &str = "xes2ray_push";
 
+/// Whether `com.google.android.gms` actually handles `MCS_HEARTBEAT` (false on microG).
+pub fn has_push_receiver() -> bool {
+    let mut command = Command::new("cmd");
+    command.args(["package", "query-receivers", "-a", "com.google.android.intent.action.MCS_HEARTBEAT"]);
+    sys::run(&mut command, &[], Duration::from_secs(3))
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("com.google.android.gms"))
+}
+
 /// Asks Google Play Services to send an MCS heartbeat now, briefly holding a kernel wake lock with an
 /// automatic timeout so Deep Sleep does not suspend the CPU mid-exchange.
 pub fn push_heartbeat(timeout_ms: u64) {

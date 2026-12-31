@@ -73,7 +73,10 @@ class ProxyVpn : VpnService() {
         network = DefaultNetwork(this)
         own = OwnNetwork(this)
         device = Device(::establish, own::awaitEnd)
-        val news = network.current.filterNotNull().onEach { own.hurry() }
+        val news = network.current.filterNotNull().onEach {
+            own.hurry()
+            updateUnderlying()
+        }
         val command = listOf("${applicationInfo.nativeLibraryDir}/libxes2rayd.so", "vpn")
         keeper = Keeper({ ChildProgram(command, home) }, news.combine(own.silent, ::describe), ::plan, ::show, ::complain, ::excuse)
     }
@@ -83,6 +86,9 @@ class ProxyVpn : VpnService() {
         // Without an intent Android brings back what it had to stop. The screens talk with the daemon.
         val goOn = if (intent == null) readLibrary(filesDir).on else intent.action != BY_SCREENS
         note("the service is called: $intent, flags $flags, number $id. It switches the proxy on: $goOn")
+        if (Build.VERSION.SDK_INT >= 29 && (isAlwaysOn || isLockdownEnabled)) {
+            note("VPN system state: alwaysOn=$isAlwaysOn, lockdown=$isLockdownEnabled")
+        }
         if (goOn || intent?.getBooleanExtra(SEEN, false) == true) stay(Notices.STATE, notices.state(Text("Switching on…", "Đang bật…")))
         keeper.call(goOn)
         if (work?.isActive != true) {
@@ -122,6 +128,16 @@ class ProxyVpn : VpnService() {
     }
 
     private fun describe(network: JsonObject, silent: String?) = JsonObject(network + ("silent" to JsonPrimitive(silent)))
+
+    private fun updateUnderlying() {
+        try {
+            if (state == Status.State.On) {
+                setUnderlyingNetworks(network.latestNetwork?.let { arrayOf(it) })
+            }
+        } catch (_: RuntimeException) {
+            // Safe when the VPN interface is not yet established or in unit tests.
+        }
+    }
 
     private fun show(status: Status) {
         own.hurry()
