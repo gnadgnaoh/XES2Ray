@@ -39,6 +39,9 @@ struct Filter {
     left_down: i32,
     /// The server's hello, as long as a part of it is missing.
     hello: Vec<u8>,
+    /// Small client prefix buffer so fragmented ClientHellos (<6B first read) still match.
+    up_buf: [u8; 6],
+    up_len: usize,
     is_tls: bool,
     /// The server has answered with TLS 1.2 or later.
     is_new: bool,
@@ -49,9 +52,21 @@ struct Filter {
 impl Filter {
     /// The app says something.
     fn look_up(&mut self, data: &[u8]) {
-        if self.left_up > 0 {
+        if self.left_up <= 0 || data.is_empty() {
+            return;
+        }
+        let need = self.up_buf.len() - self.up_len;
+        let take = need.min(data.len());
+        self.up_buf[self.up_len..self.up_len + take].copy_from_slice(&data[..take]);
+        self.up_len += take;
+        if self.up_len >= 6 {
+            self.is_tls |= matches!(self.up_buf, [tls::HANDSHAKE, 3, _, _, _, 1]);
+            self.left_up = 0;
+        } else {
             self.left_up -= 1;
-            self.is_tls |= matches!(data, [tls::HANDSHAKE, 3, _, _, _, 1, ..]);
+            if self.up_buf[0] != tls::HANDSHAKE || self.up_len >= 2 && self.up_buf[1] != 3 {
+                self.up_len = 0;
+            }
         }
     }
 
@@ -221,6 +236,8 @@ impl Vision {
                 left_up: PIECES,
                 left_down: PIECES,
                 hello: Vec::new(),
+                up_buf: [0; 6],
+                up_len: 0,
                 is_tls: false,
                 is_new: false,
                 is_enough: false,
@@ -454,7 +471,16 @@ mod tests {
     /// The other side, which has found out the same.
     fn server(is_enough: bool) -> Vision {
         let mut vision = Vision::new(ID, SEED);
-        vision.filter = Filter { left_up: 0, left_down: 0, hello: Vec::new(), is_tls: true, is_new: true, is_enough };
+        vision.filter = Filter {
+            left_up: 0,
+            left_down: 0,
+            hello: Vec::new(),
+            up_buf: [0; 6],
+            up_len: 0,
+            is_tls: true,
+            is_new: true,
+            is_enough,
+        };
         vision
     }
 

@@ -6,14 +6,14 @@ use ring::aead::{AES_128_GCM, AES_256_GCM, Aad, CHACHA20_POLY1305, LessSafeKey, 
 use ring::hmac::{self, HMAC_SHA256};
 
 use crate::handshake::random;
-use crate::hello::{self, HIDDEN, Hello, PADDING, SERVER_NAME, VERSIONS, exchange, list, public, sized};
+use crate::hello::{self, HIDDEN, Hello, PADDING, PROTOCOLS, SERVER_NAME, VERSIONS, exchange, list, public, sized};
 use crate::sniff::Reader;
 use crate::tls::TAG;
 
 /// Lists those that are the same outside.
 const SAME: u16 = 0xfd00;
 /// Not for the hello inside: they are its own, or belong to older versions.
-const DIFFERENT: [u16; 8] = [SERVER_NAME, HIDDEN, VERSIONS, PADDING, 11, 23, 35, 0xff01];
+const DIFFERENT: [u16; 9] = [SERVER_NAME, HIDDEN, VERSIONS, PADDING, PROTOCOLS, 11, 23, 35, 0xff01];
 
 const KEM: &[u8] = b"KEM\0\x20";
 

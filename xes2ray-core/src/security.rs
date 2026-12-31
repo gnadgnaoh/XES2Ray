@@ -81,8 +81,14 @@ pub fn tls(settings: &Value, name: &str, transport: &Transport) -> Result<Config
     let cover = text(&settings["echConfigList"], "");
     let cover = if cover.is_empty() { None } else { Some(self::cover(cover)?) };
     ensure!(cover.is_none() || look.knows(0x0304), "hiding the name (echConfigList) needs TLS 1.3");
+    // Hide outer ALPN http/1.1 when using ECH with WS/HTTPUpgrade (Xray #5725).
+    let protocols = match transport {
+        Transport::WebSocket(_) | Transport::Upgrade(_) if cover.is_some() => vec!["h2", "http/1.1"],
+        _ => protocols,
+    };
     let protocols = protocols.into_iter().map(str::to_owned).collect();
-    Ok(Config::new(name, trust, protocols, look).with(least, cover))
+    let resumes = settings["enableSessionResumption"] == true;
+    Ok(Config::new(name, trust, protocols, look).with(least, cover).with_resumption(resumes))
 }
 
 /// Someone who may sign certificates for this server: a file, or the lines of one.
@@ -109,6 +115,7 @@ pub fn reality(settings: &Value, name: &str) -> Result<Config> {
     let known = [
         "serverName",
         "fingerprint",
+        "fingerprintWeights",
         "password",
         "publicKey",
         "shortId",
@@ -134,6 +141,28 @@ pub fn reality(settings: &Value, name: &str) -> Result<Config> {
         id: id.try_into().ok().context("realitySettings.shortId is wrong")?,
         proof,
     };
-    let look = Look::find(text(&settings["fingerprint"], ""), true)?;
+    let chosen = weighted_fingerprint(&settings["fingerprintWeights"])
+        .unwrap_or_else(|| text(&settings["fingerprint"], "").to_owned());
+    let look = Look::find(&chosen, true)?;
+    ensure!(look.knows(0x0304), "REALITY needs TLS 1.3");
     Ok(Config::new(name, trust, vec!["h2".into(), "http/1.1".into()], look))
+}
+
+fn weighted_fingerprint(value: &Value) -> Option<String> {
+    let map = value.as_object()?;
+    let entries: Vec<(&str, u64)> =
+        map.iter().filter_map(|(k, v)| v.as_u64().filter(|&w| w > 0).map(|w| (k.as_str(), w))).collect();
+    let total: u64 = entries.iter().map(|(_, w)| *w).sum();
+    if total == 0 {
+        return None;
+    }
+    let roll = u64::from_ne_bytes(handshake::random::<8>().ok()?) % total;
+    let mut acc = 0u64;
+    for (name, weight) in entries {
+        acc += weight;
+        if roll < acc {
+            return Some(name.to_owned());
+        }
+    }
+    None
 }

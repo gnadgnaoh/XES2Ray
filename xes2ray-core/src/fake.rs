@@ -686,7 +686,17 @@ pub fn throw_datagram(own: SocketAddr, peer: SocketAddr, data: &[u8], options: &
 /// A socket for whole packets.
 fn raw(peer: SocketAddr) -> io::Result<Socket> {
     let kind = Type::RAW.nonblocking().cloexec();
-    Socket::new(Domain::for_address(peer), kind, Some(Protocol::from(libc::IPPROTO_RAW)))
+    let socket = Socket::new(Domain::for_address(peer), kind, Some(Protocol::from(libc::IPPROTO_RAW)))?;
+    // Best-effort flags matching zapret: prevent kernel fragmentation and allow binding during network switches.
+    const IP_NODEFRAG: libc::c_int = 22;
+    let one: libc::c_int = 1;
+    if peer.is_ipv6() {
+        let _ = sys::set(&socket, libc::SOL_IPV6, libc::IPV6_FREEBIND, &one);
+    } else {
+        let _ = sys::set(&socket, libc::SOL_IP, IP_NODEFRAG, &one);
+        let _ = sys::set(&socket, libc::SOL_IP, libc::IP_FREEBIND, &one);
+    }
+    Ok(socket)
 }
 
 /// Sets how many routers hand on what a connection sends.

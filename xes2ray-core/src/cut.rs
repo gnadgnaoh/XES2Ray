@@ -113,8 +113,17 @@ impl Cutter {
         let is_one = matches!(self.plan.delays[..], [(_, 0)]);
         let (mut all, mut rest) = (Vec::new(), &data[tls::HEAD..size]);
         for (length, pause) in self.split(rest.len(), dice) {
+            if length == 0 {
+                // RFC 8446 §5.1 forbids 0-length TLS Handshake records; carry only the delay.
+                if !all.is_empty() {
+                    out.push((std::mem::take(&mut all), pause));
+                } else if pause > 0 {
+                    out.push((Vec::new(), pause));
+                }
+                continue;
+            }
             let (now, later) = rest.split_at(length);
-            all.extend_from_slice(&[data[0], data[1], data[2], (length >> 8) as u8, length as u8]);
+            all.extend_from_slice(&[data[0], head_ver_1(data), head_ver_2(data), (length >> 8) as u8, length as u8]);
             all.extend_from_slice(now);
             rest = later;
             if !is_one {
@@ -133,6 +142,14 @@ impl Cutter {
             Parts::Writes(numbers) => numbers.is_some_and(|(_, to)| self.writes >= to),
         }
     }
+}
+
+fn head_ver_1(data: &[u8]) -> u8 {
+    data[1]
+}
+
+fn head_ver_2(data: &[u8]) -> u8 {
+    data[2]
 }
 
 #[cfg(test)]
@@ -200,5 +217,16 @@ mod tests {
         {
             assert!(Plan::read(&wrong).is_err(), "{wrong}");
         }
+    }
+
+    #[test]
+    fn hello_zero_length_does_not_emit_empty_tls_record() {
+        let mut data = vec![22, 3, 1, 0, 20];
+        data.extend((0..20).map(|n| n as u8));
+        let mut dice = Dice::new(3);
+        let mut cutter = cutter(json!({ "packets": "tlshello", "lengths": ["0", "10"], "delays": [5, 0] }));
+        let mut out = Vec::new();
+        cutter.cut((data, 0), &mut dice, &mut out);
+        assert!(out.iter().all(|(bytes, _)| bytes.is_empty() || bytes.len() > tls::HEAD));
     }
 }

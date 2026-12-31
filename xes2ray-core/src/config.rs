@@ -943,6 +943,26 @@ fn read_servers(config: &Value) -> impl Iterator<Item = Result<Server>> {
 fn server(outbound: &Value) -> Result<Server> {
     only(outbound, "outbound", &["tag", "protocol", "settings", "streamSettings", "sendThrough", "targetStrategy"])?;
     let (settings, stream) = (&outbound["settings"], &outbound["streamSettings"]);
+    let fallback_settings;
+    let settings = if settings["vnext"].is_array()
+        && let Some(first) = settings["vnext"][0].as_object()
+        && let Some(user) =
+            first.get("users").and_then(Value::as_array).and_then(|u| u.first()).and_then(Value::as_object)
+    {
+        let mut flat = serde_json::Map::new();
+        for (k, v) in first {
+            if k != "users" {
+                flat.insert(k.clone(), v.clone());
+            }
+        }
+        for (k, v) in user {
+            flat.insert(k.clone(), v.clone());
+        }
+        fallback_settings = Value::Object(flat);
+        &fallback_settings
+    } else {
+        settings
+    };
     let known = ["address", "port", "id", "encryption", "flow", "level", "email", "multiplex", "testpre", "testseed"];
     only(settings, "settings", &known)?;
     let crypt = match text(&settings["encryption"], "none") {
@@ -1049,15 +1069,14 @@ fn server(outbound: &Value) -> Result<Server> {
     let flow = text(&settings["flow"], "");
     let vision = match (flow, &transport) {
         ("", _) => None,
-        ("xtls-rprx-vision" | "xtls-rprx-vision-udp443", transport)
-            if crypt.is_some() || is_secure && kcp.is_none() && matches!(transport, Transport::Raw) =>
-        {
+        ("xtls-rprx-vision" | "xtls-rprx-vision-udp443", _) if crypt.is_some() || is_secure && kcp.is_none() => {
             let seed: Vec<_> = list(&settings["testseed"])
                 .map(|one| number(one, 0).map(|one| one as usize))
                 .collect::<Result<_>>()
                 .context("settings.testseed")?;
             let seed = seed.first_chunk().copied().unwrap_or(Vision::SEED);
             ensure!(seed[1] > 0 && seed[3] > 0, "settings.testseed: the second and the last number cannot be 0");
+            ensure!(seed[2] >= seed[0], "settings.testseed: the third number must be >= the first");
             Some(Vision { takes_quic: flow.ends_with("-udp443"), seed })
         }
         _ => bail!("settings.flow {flow} over {network} is not supported"),

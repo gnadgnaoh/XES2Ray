@@ -106,6 +106,8 @@ pub struct Config {
     protocols: Vec<String>,
     /// Whom this program looks like.
     pub look: Look,
+    /// Whether TLS session tickets are reused on subsequent connections.
+    pub resumes: bool,
     /// The oldest version that is good enough.
     least: u16,
     pub cover: Option<Cover>,
@@ -143,11 +145,16 @@ impl Config {
         let name = Some(name.trim_end_matches('.').to_owned())
             .filter(|name| name.parse::<IpAddr>().is_err() && !name.is_empty());
         let (memory, modest) = (RefCell::default(), Cell::default());
-        Self { name, trust, protocols, look, least: 0x0303, cover: None, memory, modest }
+        Self { name, trust, protocols, look, resumes: true, least: 0x0303, cover: None, memory, modest }
     }
 
     pub fn with(mut self, least: u16, cover: Option<Cover>) -> Self {
         (self.least, self.cover) = (least, cover);
+        self
+    }
+
+    pub fn with_resumption(mut self, resumes: bool) -> Self {
+        self.resumes = resumes;
         self
     }
 
@@ -452,7 +459,7 @@ impl Handshake {
         let (mut hello, shares) = Hello::new(&config.look, wish, parameters)?;
         if let Some(key) = key {
             hello.lock = Some(Box::new(Lock::new(key, config.name())?));
-        } else if !config.is_reality() && !is_quic && config.look.resumes() {
+        } else if !config.is_reality() && !is_quic && config.resumes && config.look.resumes() {
             hello.ticket = config.ticket();
         }
         let mut first = hello.write(None)?;

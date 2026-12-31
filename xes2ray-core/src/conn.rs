@@ -376,6 +376,8 @@ pub struct Conn {
     /// When it is time for the next address, for other first words, for another connection instead of this
     /// one, or for a sign of life.
     pub then: u64,
+    /// Whether this connection already retried once after learning newer ECH `retry_configs`.
+    retried_ech: bool,
     /// Our first words are as short as possible.
     small: bool,
     /// None if there is no TLS.
@@ -489,6 +491,7 @@ impl Conn {
             asked: 0,
             held: false,
             recent: (0, now),
+            retried_ech: false,
             since: now,
             timer: Timer::until(now + SETUP),
         }
@@ -732,7 +735,7 @@ impl Conn {
     pub fn can_splice(&self) -> bool {
         self.vision.as_ref().is_some_and(|v| v.is_bare_up)
             && matches!(self.kind, Kind::Raw)
-            && self.masks.is_none()
+            && self.masks.as_ref().is_none_or(Masks::can_splice)
             && self.out.is_empty()
             && self.ahead.is_empty()
             && self.control.is_empty()
@@ -968,7 +971,11 @@ impl Conn {
             if !content.is_empty() {
                 keys.put(tls::DATA, &content, &mut last);
             }
-            keys.put(tls::ALERT, &[1, 0], &mut last);
+            // Chrome and modern browsers do not emit TLS close_notify on close (Xray #7661).
+            let send_alert = self.server.tls.as_ref().is_some_and(|tls| tls.look.is_plain());
+            if send_alert {
+                keys.put(tls::ALERT, &[1, 0], &mut last);
+            }
         }
         if self.masks.is_some() {
             self.push(&last);
@@ -1977,7 +1984,14 @@ impl Core {
             return Ok(());
         }
         let Phase::Handshake(exchange) = mem::replace(&mut conn.phase, Phase::Ready) else { return Ok(()) };
-        let done = exchange.finish()?;
+        let done = match exchange.finish() {
+            Ok(done) => done,
+            Err(err) if !conn.retried_ech && err.to_string().contains("The next connection takes that one") => {
+                conn.retried_ech = true;
+                return self.start_over(conn);
+            }
+            Err(err) => return Err(err),
+        };
         self.agree(conn, done.protocol.as_deref())?;
         ensure!(conn.vision.is_none() || !done.keys.is_old(), "Vision needs TLS 1.3, which the server does not know");
         note!(Debug, "TLS with {} is ready after {} ms", conn.server.tag, self.now - conn.since);

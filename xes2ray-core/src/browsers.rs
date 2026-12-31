@@ -185,13 +185,13 @@ const LOOKS: [(&str, &str, &str); 26] = [
         "safari_26_3",
         "* 1302 1303 1301 c02c c02b cca9 c030 c02f cca8 c00a c009 c014 c013 9d 9c 35 2f c008 c012 a",
         "* name 17 ff01 a=*,11ec,1d,17,18,19 b alpn 5 d=403,804,401,503,805,805,501,806,601,201 12 33=*,11ec,1d 2d \
-         2b=*,304,303 1b=1 *",
+         2b=*,304,303 1b=1 fe0d=chrome *",
     ),
     (
         "safari_16_0",
         "* 1301 1302 1303 c02c c02b cca9 c030 c02f cca8 c00a c009 c014 c013 9d 9c 35 2f c008 c012 a",
         "* name 17 ff01 a=*,1d,17,18,19 b alpn 5 d=403,804,401,503,203,805,805,501,806,601,201 12 33=*,1d 2d \
-         2b=*,304,303,302,301 1b=1 * pad",
+         2b=*,304,303,302,301 1b=1 fe0d=chrome * pad",
     ),
     (
         "ios_14",
@@ -220,10 +220,10 @@ const LOOKS: [(&str, &str, &str); 26] = [
          alpn=h2,h2-16,h2-15,h2-14,spdy/3.1,spdy/3,http/1.1 b a=1d,17,18,19",
     ),
 ];
-/// It says nothing about protocols, but we have to.
+/// Modern Android (TLS 1.3 + Conscrypt/OkHttp).
 const ANDROID: (&str, &str) = (
-    "c02b c02c cca9 c02f c030 cca8 c013 c014 9c 9d 2f 35",
-    "name 17 ff01 a=1d,17,18 b 5 d=403,804,401,503,805,501,806,601,201",
+    "1301 1302 1303 c02b c02c cca9 c02f c030 cca8 c013 c014 9c 9d 2f 35",
+    "name 17 ff01 a=1d,17,18 b 5 d=403,804,401,503,805,501,806,601,201 33=1d,17 2d 2b=304,303",
 );
 /// One of these stands for `random`. All have a key that nobody can break later.
 const MODERN: [&str; 5] = ["firefox_148", "chrome_131", "chrome_133", "chrome_155", "safari_26_3"];
@@ -293,6 +293,11 @@ impl Look {
     pub fn knows(&self, version: u16) -> bool {
         let versions = self.list(VERSIONS);
         if versions.is_empty() { version == 0x0303 } else { versions.contains(&version) }
+    }
+
+    /// Whether this look uses the plain `"unsafe"` configuration rather than a browser preset.
+    pub fn is_plain(&self) -> bool {
+        self.family == "unsafe"
     }
 
     /// Whether it can go on where an earlier connection has ended.

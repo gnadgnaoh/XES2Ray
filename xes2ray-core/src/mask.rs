@@ -140,6 +140,21 @@ impl Masks {
         }
     }
 
+    /// Whether everything goes out as it is from now on.
+    pub fn is_over(&self) -> bool {
+        self.ready == self.layers.len()
+            && self.layers.iter().all(|layer| match layer {
+                Layer::Cut(cutter) => cutter.is_over(),
+                Layer::Sudoku(_) => false,
+                Layer::Words(_) | Layer::Origin(_) => true,
+            })
+    }
+
+    /// Whether raw bytes can be spliced straight to the socket after all initial layers finish.
+    pub fn can_splice(&self) -> bool {
+        self.pieces.is_empty() && self.is_over()
+    }
+
     /// Goes on with what the masks say before everything else. Returns whether that was all.
     pub fn begin(&mut self, out: &mut Vec<u8>) -> Result<bool> {
         while self.ready < self.layers.len() {

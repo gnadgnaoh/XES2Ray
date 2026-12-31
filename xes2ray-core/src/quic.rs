@@ -174,13 +174,36 @@ const LEAST_FIRST: usize = 1200;
 /// on the way finds this one. All of it is in one packet, as not everyone puts several together. With the names of a
 /// real connection, that of the server first, it looks like the start of that one.
 pub fn fake(name: &str, theirs: &[u8], ours: &[u8]) -> Result<Vec<u8>> {
-    // What Chrome says, but for our number.
-    let mut parameters = vec![0x0f, ours.len() as u8];
-    parameters.extend_from_slice(ours);
-    parameters.extend_from_slice(
-        b"\x01\x04\x80\x00\x75\x30\x03\x02\x45\xc0\x04\x04\x80\xf0\x00\x00\x05\x04\x80\x60\x00\x00\x06\x04\x80\x60\x00\x00\
-          \x07\x04\x80\x60\x00\x00\x08\x02\x40\x64\x09\x02\x40\x67\x20\x04\x80\x01\x00\x00",
-    );
+    // Chrome-like QUIC transport parameters with randomized GREASE entries and order.
+    let salt = crate::handshake::random::<4>()?;
+    let mut scid = vec![0x0f, ours.len() as u8];
+    scid.extend_from_slice(ours);
+    let grease_id = 31 * u64::from(salt[0] % 8) + 27;
+    let mut grease_param = vec![(0x40 | (grease_id >> 8)) as u8, grease_id as u8, 0x00];
+    if grease_id < 64 {
+        grease_param = vec![grease_id as u8, 0x00];
+    }
+    let grease_ver = [0x11, 0x08, 0x00, 0x00, 0x00, 0x01, salt[1] | 0x0a, salt[2] | 0x0a, salt[3] | 0x0a, 0x0a];
+    let mut entries: Vec<&[u8]> = vec![
+        &scid,
+        b"\x01\x04\x80\x00\x75\x30",
+        b"\x03\x02\x45\xc0",
+        b"\x04\x04\x80\xf0\x00\x00",
+        b"\x05\x04\x80\x60\x00\x00",
+        b"\x06\x04\x80\x60\x00\x00",
+        b"\x07\x04\x80\x60\x00\x00",
+        b"\x08\x02\x40\x64",
+        b"\x09\x02\x40\x67",
+        b"\x20\x04\x80\x01\x00\x00",
+        b"\x6a\xb2\x00",
+        &grease_ver,
+        &grease_param,
+    ];
+    for i in (1..entries.len()).rev() {
+        let j = usize::from(salt[i % 4]) % (i + 1);
+        entries.swap(i, j);
+    }
+    let parameters: Vec<u8> = entries.into_iter().flat_map(|e| e.iter().copied()).collect();
     let wish = Wish { name: Some(name), protocols: &["h3".to_owned()], is_small: true, is_modest: true };
     let hello = Hello::new(&browsers::quic(), wish, Some(parameters))?.0.write(None)?;
 

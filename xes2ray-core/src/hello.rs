@@ -290,6 +290,10 @@ impl Hello {
                 sized(&wish.protocols.iter().flat_map(|name| short(name.as_bytes())).collect::<Vec<_>>()),
             ));
         }
+        let session = if parameters.is_some() { Vec::new() } else { random::<32>()?.to_vec() };
+        if let Some(parameters) = parameters {
+            extensions.push((PARAMETERS, parameters));
+        }
         if look.is_shuffled {
             // What is at the ends keeps its place.
             let end = extensions.iter().rposition(|(kind, _)| *kind == last).unwrap_or(extensions.len());
@@ -297,10 +301,6 @@ impl Hello {
                 let other = 11 + at % 24 * 2;
                 extensions.swap(at, 1 + usize::from(u16::from_be_bytes([dice[other], dice[other + 1]])) % at);
             }
-        }
-        let session = if parameters.is_some() { Vec::new() } else { random::<32>()?.to_vec() };
-        if let Some(parameters) = parameters {
-            extensions.insert(1, (PARAMETERS, parameters));
         }
         let ciphers = values(2, &look.ciphers);
         Ok((Self { random: random()?, session, ciphers, extensions, ticket: None, lock: None }, shares))

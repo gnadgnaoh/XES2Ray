@@ -617,13 +617,15 @@ fn join(open: &mut Vec<Parts>, mut data: BytesMut, now: Instant) -> Option<Bytes
     }
     let data = data.split_off(HEAD + extra);
     open.retain(|parts| parts.until > now);
-    let found = open.iter().position(|parts| parts.number == number).or_else(|| {
-        let is_free = open.len() < OPEN;
-        is_free.then(|| {
-            open.push(Parts { number, all: vec![None; count], until: now + LATE });
-            open.len() - 1
-        })
-    })?;
+    let found = open.iter().position(|parts| parts.number == number).unwrap_or_else(|| {
+        if open.len() >= OPEN
+            && let Some(oldest) = open.iter().enumerate().min_by_key(|(_, p)| p.until).map(|(i, _)| i)
+        {
+            open.swap_remove(oldest);
+        }
+        open.push(Parts { number, all: vec![None; count], until: now + LATE });
+        open.len() - 1
+    });
     let parts = &mut open[found].all;
     if parts.len() != count || parts[at].is_some() {
         return None;
