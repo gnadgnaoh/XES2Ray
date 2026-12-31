@@ -432,6 +432,8 @@ pub enum Via {
     Chosen,
 }
 
+pub type QuicCacheEntry = ((IpAddr, IpAddr), u64, u16, u64);
+
 /// An outbound that leads to a server.
 pub struct Server {
     pub tag: String,
@@ -491,7 +493,7 @@ pub struct Server {
     pub delay_explicit: bool,
     pub pre_used: Cell<u32>,
     pub pre_expired: Cell<u32>,
-    pub quic_cache: RefCell<Vec<((IpAddr, IpAddr), u64, u16, u64)>>,
+    pub quic_cache: RefCell<Vec<QuicCacheEntry>>,
 }
 
 /// Where a DNS server is.

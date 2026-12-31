@@ -354,7 +354,7 @@ mod tests {
         assert_eq!(one.cap_bps, None);
         one.decide(after(1_600));
         let capped = needed(&one);
-        assert!(capped < 600_000 && capped >= 65_536, "unexpected cap: {capped}");
+        assert!((65_536..600_000).contains(&capped), "unexpected cap: {capped}");
 
         // Once RTT settles back near min_rtt, cap steps up by 20% every 2 clean ticks.
         one.time = Duration::from_millis(35);
