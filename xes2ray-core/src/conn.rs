@@ -735,7 +735,7 @@ impl Conn {
     pub fn can_splice(&self) -> bool {
         self.vision.as_ref().is_some_and(|v| v.is_bare_up)
             && matches!(self.kind, Kind::Raw)
-            && self.masks.as_ref().is_none_or(Masks::can_splice)
+            && self.masks.as_deref().is_none_or(Masks::is_over)
             && self.out.is_empty()
             && self.ahead.is_empty()
             && self.control.is_empty()

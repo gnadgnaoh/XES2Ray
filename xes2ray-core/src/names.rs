@@ -845,7 +845,10 @@ impl Core {
                 return self.send_answer(&origin, &message);
             }
         };
-        let Some(lookup) = self.lookups.get(token) else { return };
+        let (name, kind, since) = {
+            let Some(lookup) = self.lookups.get(token) else { return };
+            (lookup.name.clone(), lookup.kind, lookup.since)
+        };
         if message.len() >= 3
             && message[2] & 2 != 0
             && self.names.servers[server].server.speech == Speech::Datagrams
@@ -858,7 +861,6 @@ impl Core {
                 Site::Nowhere => None,
             };
             let patience = ready.server.patience;
-            let (name, kind) = (lookup.name.clone(), lookup.kind);
             if let Some(addr) = addr
                 && let Ok(new_id) = self.fresh_id(server)
                 && let Ok(tcp_msg) = dns::ask(new_id, &name, kind, None)
@@ -875,8 +877,8 @@ impl Core {
                 return;
             }
         }
-        let read = dns::read(message, &lookup.name, lookup.kind);
-        let time = self.now - lookup.since;
+        let read = dns::read(message, &name, kind);
+        let time = self.now - since;
         match read {
             // There is no such name, or this kind of address.
             Ok(answer) if matches!(answer.code, 0 | 3) => {
@@ -998,6 +1000,17 @@ impl Core {
                 Waiter::Key(server) => self.key_searched(&server),
                 Waiter::Sign(server) => self.sign_is_read(&server),
             }
+        }
+    }
+
+    pub fn close_idle_dns(&mut self) {
+        let idle: Vec<_> = (0..self.names.servers.len())
+            .filter(|&at| !self.names.asked.keys().any(|&(srv, _)| srv == at))
+            .map(|at| self.names.servers[at].flow)
+            .filter(|&tok| self.flows.get(tok).is_some())
+            .collect();
+        for tok in idle {
+            self.finish(tok, "the network has changed");
         }
     }
 

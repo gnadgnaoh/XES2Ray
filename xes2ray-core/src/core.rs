@@ -801,14 +801,7 @@ impl Core {
             }
         }
         // Close idle DNS proxy flows so stale TCP connections aren't reused across network changes.
-        let idle_dns: Vec<_> = (0..self.names.servers.len())
-            .filter(|&at| !self.names.asked.keys().any(|&(srv, _)| srv == at))
-            .map(|at| self.names.servers[at].flow)
-            .filter(|&tok| self.flows.get(tok).is_some())
-            .collect();
-        for tok in idle_dns {
-            self.finish(tok, "the network has changed");
-        }
+        self.close_idle_dns();
         if let Some(delay) = self.group.as_mut().and_then(|group| group.reset_network(self.now + sys::asleep())) {
             self.wake_at(self.now + delay.max(1), GROUP);
         }
