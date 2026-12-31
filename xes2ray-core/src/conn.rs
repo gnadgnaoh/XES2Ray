@@ -2021,14 +2021,17 @@ impl Core {
                     let silent = (self.now + self.asleep).saturating_sub(conn.heard);
                     if conn.is_open() && !conn.streams.list.is_empty() {
                         if !conn.checking && silent >= H2_BEAT {
-                            self.check(conn);
+                            conn.checking = true;
+                            conn.asked = self.now;
+                            conn.timer.deadline = self.now + SIGN_OF_LIFE;
+                            h2::put(&mut conn.control, h2::PING, 0, 0, &[0; 8]);
                             let _ = self.flush_control(conn);
                         }
-                        if conn.then == 0 {
-                            conn.then = self.now + H2_BEAT;
-                            conn.timer.wake = conn.then;
-                            self.arm(&mut conn.timer, CONN, conn.token);
-                        }
+                        conn.then = self.now + H2_BEAT;
+                        conn.timer.wake = conn.then;
+                        self.arm(&mut conn.timer, CONN, conn.token);
+                    } else {
+                        conn.timer.wake = 0;
                     }
                 }
                 Ok(())
