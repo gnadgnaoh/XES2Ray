@@ -264,11 +264,12 @@ impl Core {
             .buses
             .tokens()
             .into_iter()
-            .filter(|token| self.buses.get(*token).as_deref().is_some_and(has_room))
-            .min_by_key(|token| {
-                let bus = self.buses.get(*token).unwrap();
-                (bus.queue.len() / 8192, bus.riders.len(), bus.last)
-            });
+            .filter_map(|token| {
+                let bus = self.buses.get(token)?;
+                has_room(bus).then_some(((bus.queue.len() / 8192, bus.riders.len(), bus.last), token))
+            })
+            .min_by_key(|&(key, _)| key)
+            .map(|(_, token)| token);
         let token = match found {
             Some(token) => token,
             None => self.open_bus(flow, &server, size, is_for_datagrams)?,
