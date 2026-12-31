@@ -24,18 +24,26 @@ internal class ServerCheck(private val connect: (limit: Int) -> Line) {
         return try {
             through(server, NEARBY, LIMIT) {
                 val opening = time { it.ask("/generate_204") }
+                val followLimit = (opening * 4).coerceIn(2_000, LIMIT / 2)
                 // None of these says anything about whether the server works.
-                val country = later { through(server, PLACE, LIMIT / 2) { line -> LOCATION.find(line.ask("/cdn-cgi/trace"))?.groupValues?.last() } }
-                val ipv6 = later { through(server, IPV6, LIMIT / 2) { line -> line.ask("/generate_204") } }
+                val country = later { through(server, PLACE, followLimit) { line -> LOCATION.find(line.ask("/cdn-cgi/trace"))?.groupValues?.last() } }
+                val ipv6 = later { through(server, IPV6, followLimit) { line -> line.ask("/generate_204") } }
                 val delay = later { List(3) { _ -> time { it.ask("/generate_204") } }.min() }
                 // Something else may have held up all of the later answers.
                 Check(at, opening, minOf(opening, delay.get() ?: opening), country.get(), ipv6.get() != null)
             }
         } catch (_: IOException) {
             val late = System.currentTimeMillis() - at >= LIMIT
+            val tag = CoreConfig.tagOf(server)
             // It closes the connection first and then prints why.
-            Thread.sleep(300)
-            val reason = reasons.of(CoreConfig.tagOf(server)) ?: Reason("timeout").takeIf { late }
+            var reason = reasons.of(tag)
+            var waited = 0
+            while (reason == null && waited < 300) {
+                Thread.sleep(20)
+                waited += 20
+                reason = reasons.of(tag)
+            }
+            reason = reason ?: Reason("timeout").takeIf { late }
             Check(at, problem = Reasons.explain(reason), details = reason?.words)
         }
     }

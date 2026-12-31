@@ -31,6 +31,15 @@ impl Mode {
     pub fn has_device(self) -> bool {
         matches!(self, Self::Tun | Self::Vpn)
     }
+
+    pub fn simpler(self) -> Option<Self> {
+        match self {
+            Self::Bpf2socks => Some(Self::Tproxy),
+            Self::Tproxy => Some(Self::Redirect),
+            Self::Redirect => Some(Self::Tun),
+            Self::Tun | Self::Vpn => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]

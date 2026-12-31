@@ -218,6 +218,14 @@ impl Root {
         self.watch = self.watch.take().and_then(|mut watch| watch.hear().then_some(watch));
     }
 
+    pub fn tether_due(&self) -> Option<std::time::Instant> {
+        self.kernel.tether_due()
+    }
+
+    pub fn retry_tether(&mut self) {
+        self.kernel.retry_tether();
+    }
+
     /// What bpf2socks has to do, if it is needed.
     fn task(&self, now: &Situation) -> Option<Task> {
         let plan = now.plan.filter(|plan| plan.mode == Mode::Bpf2socks)?;

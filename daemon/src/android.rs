@@ -180,9 +180,10 @@ fn broadcast(receiver: &str, extras: &[&str]) {
 const PUSH_WAKE_LOCK: &str = "xes2ray_push";
 
 /// Asks Google Play Services to send an MCS heartbeat now, briefly holding a kernel wake lock with an
-/// automatic 3-second timeout so Deep Sleep does not suspend the CPU mid-exchange.
-pub fn push_heartbeat() {
-    let _ = fs::write("/sys/power/wake_lock", format!("{PUSH_WAKE_LOCK} 3000000000"));
+/// automatic timeout so Deep Sleep does not suspend the CPU mid-exchange.
+pub fn push_heartbeat(timeout_ms: u64) {
+    let timeout_ns = timeout_ms.clamp(3_000, 8_000).saturating_mul(1_000_000);
+    let _ = fs::write("/sys/power/wake_lock", format!("{PUSH_WAKE_LOCK} {timeout_ns}"));
     thread::spawn(|| {
         let _ = Command::new("cmd")
             .args([

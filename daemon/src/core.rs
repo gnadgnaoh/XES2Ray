@@ -94,6 +94,51 @@ pub fn renew(plan: &mut Plan) {
     }
 }
 
+/// Rewrites `plan` inbounds to match a simpler root `mode` while preserving `metrics` and `sniffing`.
+pub fn adapt_mode(plan: &mut Plan, mode: crate::plan::Mode) {
+    use crate::plan::Mode;
+    let Some(inbounds) = plan.config["inbounds"].as_array_mut() else { return };
+    let sniffing = inbounds
+        .iter()
+        .find_map(|inbound| inbound.get("sniffing").filter(|v| !v.is_null()).cloned())
+        .unwrap_or_else(|| json!({ "enabled": true, "destOverride": ["http", "tls", "quic"] }));
+    let metrics: Vec<Value> = inbounds.iter().filter(|inbound| tag(inbound) == "metrics").cloned().collect();
+    let handed = |name: &str, address: &str, networks: &str, way: &str| {
+        let mut obj = json!({
+            "tag": name, "listen": address, "port": 1, "protocol": "tunnel",
+            "settings": { "allowedNetwork": networks, "followRedirect": true },
+            "streamSettings": { "sockopt": { "tproxy": way } },
+        });
+        if !name.starts_with("dns") {
+            obj["sniffing"] = sniffing.clone();
+        }
+        obj
+    };
+    let mut next = match mode {
+        Mode::Tproxy => vec![
+            handed(TPROXY4, "127.0.0.1", "tcp,udp", "tproxy"),
+            handed(DNS4, "127.0.0.1", "udp", "tproxy"),
+            handed(TPROXY6, "::1", "tcp,udp", "tproxy"),
+            handed(DNS6, "::1", "udp", "tproxy"),
+        ],
+        Mode::Redirect => vec![
+            handed(REDIRECT4, if plan.hotspot { "0.0.0.0" } else { "127.0.0.1" }, "tcp", "redirect"),
+            handed(TPROXY4, "127.0.0.1", "udp", "tproxy"),
+            handed(DNS4, "127.0.0.1", "udp", "tproxy"),
+            handed(TPROXY6, "::1", "tcp,udp", "tproxy"),
+            handed(DNS6, "::1", "udp", "tproxy"),
+        ],
+        Mode::Tun | Mode::Vpn => vec![json!({ "tag": TUN, "protocol": "tun", "settings": {}, "sniffing": sniffing })],
+        Mode::Bpf2socks => vec![json!({
+            "tag": SOCKS, "listen": "127.0.0.1", "port": 1, "protocol": "socks",
+            "settings": { "auth": "noauth", "udp": true }, "sniffing": sniffing,
+        })],
+    };
+    next.extend(metrics);
+    *inbounds = next;
+    plan.mode = mode;
+}
+
 /// How connections get into the core.
 pub enum Inlet {
     /// It takes them at loopback: at this port next to a process that is there already, or at any that is free.
@@ -281,6 +326,11 @@ impl Core {
         debug!("connections through {old:?} end");
         let tags: Vec<_> = old.iter().map(String::as_str).collect();
         self.api("rmo", &tags, &[])
+    }
+
+    /// Tells the core that the phone moved to a different network.
+    pub fn on_network_change(&self) -> Result<()> {
+        self.api("net", &[], &[])
     }
 
     /// Closes its connections that are `lost`.
@@ -808,5 +858,36 @@ mod tests {
         let outbounds = json!({ "px-a": numbers(1, 10), "px-b~1": numbers(2, 20), "hop-c": numbers(5, 50), "direct": numbers(3, 30) });
         assert_eq!(Traffic::of(&outbounds), Traffic { up: 3, down: 30, direct_up: 3, direct_down: 30 });
         assert_eq!(Traffic::of(&Value::Null), Traffic::default());
+    }
+
+    #[test]
+    fn adapt_mode_rewrites_inbounds_through_fallback_chain() {
+        use crate::plan::Mode;
+        let sniffing = json!({ "enabled": true, "destOverride": ["tls"] });
+        let config = json!({
+            "inbounds": [
+                { "tag": "socks", "protocol": "socks", "sniffing": sniffing },
+                { "tag": "metrics", "protocol": "tunnel" },
+            ]
+        });
+        let mut plan: Plan = serde_json::from_value(
+            json!({ "name": "a", "config": config, "mode": "bpf2socks", "ipv6": true, "quic": true, "hotspot": true }),
+        )
+        .unwrap();
+        adapt_mode(&mut plan, Mode::Tproxy);
+        assert_eq!(plan.mode, Mode::Tproxy);
+        let tags: Vec<_> = plan.config["inbounds"].as_array().unwrap().iter().map(tag).collect();
+        assert_eq!(tags, ["tproxy4", "dns4", "tproxy6", "dns6", "metrics"]);
+        assert_eq!(plan.config["inbounds"][0]["sniffing"], sniffing);
+
+        adapt_mode(&mut plan, Mode::Redirect);
+        assert_eq!(plan.mode, Mode::Redirect);
+        assert_eq!(plan.config["inbounds"][0]["listen"], "0.0.0.0");
+
+        adapt_mode(&mut plan, Mode::Tun);
+        assert_eq!(plan.mode, Mode::Tun);
+        let tags: Vec<_> = plan.config["inbounds"].as_array().unwrap().iter().map(tag).collect();
+        assert_eq!(tags, ["tun", "metrics"]);
+        assert_eq!(plan.config["inbounds"][0]["sniffing"], sniffing);
     }
 }

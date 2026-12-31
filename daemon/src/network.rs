@@ -189,6 +189,12 @@ impl Network {
         self.addresses.contains(&source) && (is_bound || !next.addresses.contains(&source))
     }
 
+    /// Whether the firewall rules would be identical for both networks.
+    pub fn same_for_firewall(&self, other: &Self) -> bool {
+        (self.id, self.kind, &self.tethered, &self.shared, &self.connected, &self.vpns)
+            == (other.id, other.kind, &other.tethered, &other.shared, &other.connected, &other.vpns)
+    }
+
     /// Destinations that stay outside the proxy because they are nearby.
     pub fn local(&self, family: Family) -> impl Iterator<Item = &Range> {
         PRIVATE.iter().chain(&self.connected).filter(move |range| Family::of(&range.address) == family)

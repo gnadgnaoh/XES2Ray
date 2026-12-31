@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::network::{Kind, Place};
 use crate::plan::Plan;
 
 /// Where the daemon works if it is root. Nobody else can look inside `/data/adb`.
@@ -20,6 +21,24 @@ pub fn path(name: &str) -> PathBuf {
 }
 
 const FILE: &str = "state.json";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StoredHabit {
+    pub place: Place,
+    pub best: Option<String>,
+    pub used: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StoredPush {
+    pub server: String,
+    pub kind: Option<Kind>,
+    pub interval_ms: u64,
+    #[serde(default)]
+    pub probe_after: u16,
+    #[serde(default)]
+    pub updated_s: u64,
+}
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -34,6 +53,10 @@ pub struct State {
     pub settings: BTreeMap<String, String>,
     /// The same for Android's hotspot shortcut.
     pub hardware_offload: Option<String>,
+    /// Remembered per-place server habits.
+    pub habits: Vec<StoredHabit>,
+    /// Learned per-(server, network kind) FCM heartbeat intervals.
+    pub push: Vec<StoredPush>,
 }
 
 impl State {

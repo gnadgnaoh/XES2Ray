@@ -22,6 +22,8 @@ import kotlinx.serialization.json.JsonObject
 /** The network that the phone would use without our VPN. Everything we send goes there. */
 class DefaultNetwork(private val context: Context) : ConnectivityManager.NetworkCallback(), Closeable {
     private val manager = context.getSystemService(ConnectivityManager::class.java)
+    private val handler = Handler(Looper.getMainLooper())
+    private var pendingEmit: Runnable? = null
     private val news = MutableStateFlow<JsonObject?>(null)
     private var kind = ""
     private var carrier: String? = null
@@ -35,7 +37,6 @@ class DefaultNetwork(private val context: Context) : ConnectivityManager.Network
         private set
 
     init {
-        val handler = Handler(Looper.getMainLooper())
         // What does not ask for a VPN gets something else. Of several networks it is the best one.
         val request = NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build()
         when {
@@ -78,13 +79,30 @@ class DefaultNetwork(private val context: Context) : ConnectivityManager.Network
     }
 
     private fun emit(network: Network, properties: LinkProperties) {
-        news.value = json(
+        val snapshot = json(
             "interface" to properties.interfaceName, "kind" to kind, "carrier" to carrier,
             // The upper half is the number that also netd uses.
             "id" to (network.networkHandle ushr 32), "dns" to resolvers(properties),
         )
-        note("the default network is ${news.value}: $properties")
+        pendingEmit?.let(handler::removeCallbacks)
+        if (news.value == null) {
+            pendingEmit = null
+            news.value = snapshot
+            note("the default network is $snapshot: $properties")
+        } else {
+            val runnable = Runnable {
+                pendingEmit = null
+                news.value = snapshot
+                note("the default network is $snapshot: $properties")
+            }
+            pendingEmit = runnable
+            handler.postDelayed(runnable, 150L)
+        }
     }
 
-    override fun close() = manager.unregisterNetworkCallback(this)
+    override fun close() {
+        pendingEmit?.let(handler::removeCallbacks)
+        pendingEmit = null
+        manager.unregisterNetworkCallback(this)
+    }
 }

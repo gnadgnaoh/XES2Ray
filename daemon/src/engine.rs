@@ -19,7 +19,7 @@ use crate::process::{Program, hear};
 use crate::push::Push;
 use crate::root::{Root, Situation};
 use crate::sim::Sims;
-use crate::state::{self, State};
+use crate::state::{self, State, StoredHabit};
 use crate::sys::Poll;
 use crate::vpn::Vpn;
 
@@ -142,6 +142,8 @@ pub struct Engine {
     retry: Option<Instant>,
     /// When to look at the network, and when to do so at the latest.
     look: Option<(Instant, Instant)>,
+    /// Debounced VPN network update waiting for `look` to fire.
+    pending_network: Option<Network>,
     /// What went through processes that have ended.
     traffic: Traffic,
     /// Which of several servers was in use at each place. They need not all work everywhere.
@@ -171,7 +173,15 @@ impl Engine {
             journal::limit(plan.log_level());
             core::renew(plan);
         }
-        let push = Push::new(&poll, matches!(way, Way::Root(_)) && Path::new("/system/bin/cmd").exists());
+        let mut push = Push::new(&poll, matches!(way, Way::Root(_)) && Path::new("/system/bin/cmd").exists());
+        push.load(&state.push);
+        let habits: Vec<Habit> = state
+            .habits
+            .iter()
+            .take(PLACES)
+            .cloned()
+            .map(|h| Habit { place: h.place, best: h.best, used: h.used })
+            .collect();
         Ok(Self {
             poll,
             program: core::open(programs)?,
@@ -189,8 +199,9 @@ impl Engine {
             problem: None,
             retry: None,
             look: None,
+            pending_network: None,
             traffic: Traffic::default(),
-            habits: Vec::new(),
+            habits,
             push,
         })
     }
@@ -202,14 +213,39 @@ impl Engine {
         if self.state.resumes() {
             let plan = self.state.plan.clone().unwrap();
             if let Err(e) = self.enter(plan.clone()) {
-                if self.here.is_none() {
-                    // It is still what the user wants, so it is tried again. The rules are as strict as ever.
-                    let here = plan.at(&self.network);
-                    self.adopt(plan, here);
+                let mut reason = format!("{e:#}");
+                let mut recovered = false;
+                if matches!(self.way, Way::Root(_))
+                    && (reason.starts_with("the kernel ") || reason.starts_with("this kernel "))
+                {
+                    let mut fallback = plan.clone();
+                    while let Some(next_mode) = fallback.mode.simpler() {
+                        warn!("headless fallback from {:?} to {next_mode:?}: {reason}", fallback.mode);
+                        core::adapt_mode(&mut fallback, next_mode);
+                        match self.enter(fallback.clone()) {
+                            Ok(()) => {
+                                recovered = true;
+                                break;
+                            }
+                            Err(next_err) => {
+                                reason = format!("{next_err:#}");
+                                if !(reason.starts_with("the kernel ") || reason.starts_with("this kernel ")) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
-                // Apps do not wait for that, but the user gets to know it.
-                self.failures = PATIENCE - 1;
-                self.fail(format!("{e:#}"));
+                if !recovered {
+                    if self.here.is_none() {
+                        // It is still what the user wants, so it is tried again. The rules are as strict as ever.
+                        let here = plan.at(&self.network);
+                        self.adopt(plan, here);
+                    }
+                    // Apps do not wait for that, but the user gets to know it.
+                    self.failures = PATIENCE - 1;
+                    self.fail(reason);
+                }
             }
         } else if self.state.on || dirty {
             self.stop();
@@ -468,6 +504,10 @@ impl Engine {
 
     pub fn hear_push(&mut self) {
         self.push.hear_events(self.network.kind);
+        if self.push.take_dirty() {
+            self.state.push = self.push.export();
+            self.save();
+        }
     }
 
     pub fn hear_push_alarm(&mut self) {
@@ -579,10 +619,16 @@ impl Engine {
         }
         let best = self.here.as_ref().and_then(|plan| core::best(&plan.config));
         if old.place() != self.network.place()
-            && let (Some(core), Some(name)) = (&self.core, habit(&self.habits, &self.network.place(), best))
-            && let Err(e) = core.go_on_with(name)
+            && let Some(core) = &self.core
         {
-            warn!("the core stays with its server: {e:#}");
+            if let Err(e) = core.on_network_change() {
+                debug!("core did not reset on network change: {e:#}");
+            }
+            if let Some(name) = habit(&self.habits, &self.network.place(), best)
+                && let Err(e) = core.go_on_with(name)
+            {
+                warn!("the core stays with its server: {e:#}");
+            }
         }
         // Those of bpf2socks for DNS lead to a server of the old network.
         let is_bridge = self.state.plan.as_ref().is_some_and(|plan| plan.mode == Mode::Bpf2socks);
@@ -610,6 +656,17 @@ impl Engine {
         if matches!(self.way, Way::Root(_)) {
             return;
         }
+        if self.network.interface.is_none() || network.silent != self.network.silent {
+            self.pending_network = None;
+            self.look = None;
+            self.apply_vpn_network(network);
+        } else {
+            self.pending_network = Some(network);
+            self.hear_network();
+        }
+    }
+
+    fn apply_vpn_network(&mut self, network: Network) {
         let Some(old) = self.move_to(network).filter(|_| self.state.on && self.retry.is_none()) else { return };
         // Connections may never leave the old network, and without root nobody can close them one by one.
         // When the core ends, apps notice at once.
@@ -635,7 +692,7 @@ impl Engine {
         }
         let old = std::mem::replace(&mut self.network, network);
         if old.kind != self.network.kind {
-            self.push.reset_active();
+            self.push.on_network_change();
         }
         self.here = self.state.plan.as_ref().map(|plan| plan.at(&self.network));
         if old != self.network {
@@ -652,6 +709,15 @@ impl Engine {
             self.habits.retain(|habit| habit.place != place);
             self.habits.truncate(PLACES - 1);
             self.habits.insert(0, Habit { place, best, used: name });
+            let stored: Vec<StoredHabit> = self
+                .habits
+                .iter()
+                .map(|habit| StoredHabit { place: habit.place.clone(), best: habit.best.clone(), used: habit.used.clone() })
+                .collect();
+            if stored != self.state.habits {
+                self.state.habits = stored;
+                self.save();
+            }
         }
     }
 
@@ -672,17 +738,30 @@ impl Engine {
     /// When there is something to do again.
     pub fn deadline(&self) -> Option<Instant> {
         let grace = self.old.as_ref().map(|(_, until)| *until);
+        let tether = if let Way::Root(root) = &self.way { root.tether_due() } else { None };
         let look = self.look.map(|(at, _)| at).into_iter().chain(self.sims.due().filter(|_| self.state.on)).min();
-        look.into_iter().chain(self.retry).chain(grace).min()
+        look.into_iter().chain(self.retry).chain(grace).chain(tether).min()
     }
 
     /// Does what is due.
     pub fn work(&mut self) {
         let due = |at: Option<Instant>| at.is_some_and(|at| at <= Instant::now());
-        if (due(self.look.map(|(at, _)| at)) || self.state.on && due(self.sims.due()))
+        if due(self.look.map(|(at, _)| at)) {
+            if let Some(network) = self.pending_network.take() {
+                self.look = None;
+                self.apply_vpn_network(network);
+            } else if let Err(e) = self.look_around() {
+                self.fail(format!("{e:#}"));
+            }
+        } else if self.state.on && due(self.sims.due())
             && let Err(e) = self.look_around()
         {
             self.fail(format!("{e:#}"));
+        }
+        if let Way::Root(root) = &mut self.way
+            && due(root.tether_due())
+        {
+            root.retry_tether();
         }
         if due(self.retry) {
             self.revive();

@@ -1,6 +1,7 @@
 //! Keeps the kernel in line with a policy: routes, firewall, hotspot shortcuts and TCP settings.
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 use std::{fs, io};
 
 use anyhow::{Context, Result};
@@ -23,6 +24,10 @@ pub struct Kernel {
     pub stale: bool,
     /// Interfaces of hotspots whose clients use the proxy, and whether they do so by way of bpf2socks.
     held: Vec<(String, bool)>,
+    /// Hotspot interfaces waiting for Android's `clsact` qdisc to appear.
+    deferred: Vec<(String, bool)>,
+    tether_retry: Option<Instant>,
+    tether_tries: u32,
     /// The device that marked packets leave through, if any. None if nobody knows what an earlier daemon
     /// has done.
     device: Option<Option<u32>>,
@@ -42,6 +47,9 @@ impl Kernel {
             current: None,
             stale: true,
             held: Vec::new(),
+            deferred: Vec::new(),
+            tether_retry: None,
+            tether_tries: 0,
             device: None,
             generation: 0,
             judged: None,
@@ -77,7 +85,12 @@ impl Kernel {
 
     /// Makes the kernel follow `policy`. None removes every trace.
     pub fn follow(&mut self, policy: Option<(&Policy, &Network)>) -> Result<()> {
-        if !self.stale && policy == self.current.as_ref().map(|(policy, network)| (policy, network)) {
+        let same = match (policy, &self.current) {
+            (None, None) => true,
+            (Some((p1, n1)), Some((p2, n2))) => p1 == p2 && n1.same_for_firewall(n2),
+            _ => false,
+        };
+        if !self.stale && same {
             return Ok(());
         }
         info!("rules for {policy:?}");
@@ -131,14 +144,44 @@ impl Kernel {
             }
         }
         self.held.clear();
+        self.deferred.clear();
+        self.tether_retry = None;
+        self.tether_tries = 0;
         for (name, bridge) in held {
             if tether::hold(&mut self.netlink, &name, bridge).with_context(|| format!("cannot take over {name}"))? {
                 self.held.push((name, bridge));
+            } else {
+                self.deferred.push((name, bridge));
             }
+        }
+        if !self.deferred.is_empty() {
+            self.tether_retry = Some(Instant::now() + Duration::from_millis(200));
         }
         self.current = policy.map(|(policy, network)| (policy.clone(), network.clone()));
         self.stale = false;
         Ok(())
+    }
+
+    pub fn tether_due(&self) -> Option<Instant> {
+        self.tether_retry
+    }
+
+    pub fn retry_tether(&mut self) {
+        self.tether_retry = None;
+        let mut remaining = Vec::new();
+        for (name, bridge) in std::mem::take(&mut self.deferred) {
+            match tether::hold(&mut self.netlink, &name, bridge) {
+                Ok(true) => self.held.push((name, bridge)),
+                Ok(false) => remaining.push((name, bridge)),
+                Err(e) => warn!("cannot retry taking over {name}: {e}"),
+            }
+        }
+        self.deferred = remaining;
+        if !self.deferred.is_empty() && self.tether_tries < 6 {
+            let pause = (200u64 << self.tether_tries).min(4_000);
+            self.tether_tries += 1;
+            self.tether_retry = Some(Instant::now() + Duration::from_millis(pause));
+        }
     }
 
     fn enforce(&mut self, family: Family, policy: &Policy, network: &Network) -> Result<()> {
@@ -174,7 +217,20 @@ pub fn tune(before: &mut BTreeMap<String, String>, has_device: bool) {
     if let Some(value) = (!has_device).then(|| before.remove(FOR_DEVICE.0)).flatten() {
         let _ = fs::write(FOR_DEVICE.0, value);
     }
-    for (path, wanted) in SETTINGS.into_iter().chain(has_device.then_some(FOR_DEVICE)) {
+    let ram_mib = total_ram_mib().unwrap_or(4096);
+    let notsent = if ram_mib < 4096 { "131072" } else { "262144" };
+    let mem_max = if ram_mib < 4096 {
+        4_194_304
+    } else if ram_mib < 8192 {
+        6_291_456
+    } else {
+        8_388_608
+    };
+    let all = SETTINGS
+        .into_iter()
+        .chain([("/proc/sys/net/ipv4/tcp_notsent_lowat", notsent)])
+        .chain(has_device.then_some(FOR_DEVICE));
+    for (path, wanted) in all {
         // Not every kernel has all of them.
         if let Ok(value) = fs::read_to_string(path)
             && value.trim() != wanted
@@ -184,11 +240,45 @@ pub fn tune(before: &mut BTreeMap<String, String>, has_device: bool) {
             before.entry(path.to_owned()).or_insert(value.trim().to_owned());
         }
     }
+    for path in ["/proc/sys/net/ipv4/tcp_rmem", "/proc/sys/net/ipv4/tcp_wmem"] {
+        if let Ok(value) = fs::read_to_string(path)
+            && let Some(wanted) = raise_mem_max(&value, mem_max)
+            && fs::write(path, &wanted).is_ok()
+        {
+            debug!("{path} is now {wanted} instead of {}", value.trim());
+            before.entry(path.to_owned()).or_insert(value.trim().to_owned());
+        }
+    }
+}
+
+fn total_ram_mib() -> Option<u64> {
+    let text = fs::read_to_string("/proc/meminfo").ok()?;
+    let kib: u64 = text.lines().find_map(|line| line.strip_prefix("MemTotal:"))?.split_whitespace().next()?.parse().ok()?;
+    Some(kib / 1024)
+}
+
+fn raise_mem_max(current: &str, target: u64) -> Option<String> {
+    let mut parts = current.split_whitespace();
+    let (min, default, max) = (parts.next()?, parts.next()?, parts.next()?);
+    let max_val: u64 = max.parse().ok()?;
+    (max_val < target).then(|| format!("{min} {default} {target}"))
 }
 
 pub fn restore(before: &mut BTreeMap<String, String>) {
     for (path, value) in std::mem::take(before) {
         debug!("{path} is {value} again");
         let _ = fs::write(path, value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raises_tcp_mem_max_only_when_below_target() {
+        assert_eq!(raise_mem_max("4096 87380 2097152\n", 6_291_456), Some("4096 87380 6291456".to_owned()));
+        assert_eq!(raise_mem_max("4096 87380 8388608", 6_291_456), None);
+        assert_eq!(raise_mem_max("invalid", 6_291_456), None);
     }
 }

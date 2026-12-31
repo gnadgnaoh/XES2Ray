@@ -150,7 +150,16 @@ impl Names {
         poll.add(&end, END)?;
         // A thread of its own answers also while the engine has something else to do.
         thread::Builder::new().name("names".into()).spawn(move || {
-            Desk { socket, poll, waiting: BTreeMap::new(), newest: END, memory: Memory::default() }.work();
+            Desk {
+                socket,
+                poll,
+                waiting: BTreeMap::new(),
+                newest: END,
+                memory: Memory::default(),
+                srtt_ms: 0,
+                rttvar_ms: 0,
+            }
+            .work();
             drop(end);
         })?;
         Ok(Self { address, _end: ours })
@@ -167,6 +176,34 @@ struct Desk {
     waiting: BTreeMap<u64, Waiting>,
     newest: u64,
     memory: Memory,
+    srtt_ms: u64,
+    rttvar_ms: u64,
+}
+
+impl Desk {
+    fn usual(&self) -> Duration {
+        usual_from_rtt(self.srtt_ms, self.rttvar_ms)
+    }
+
+    fn note_rtt(&mut self, sample_ms: u64) {
+        let sample_ms = sample_ms.max(1);
+        if self.srtt_ms == 0 {
+            self.srtt_ms = sample_ms;
+            self.rttvar_ms = sample_ms / 2;
+        } else {
+            let diff = self.srtt_ms.abs_diff(sample_ms);
+            self.rttvar_ms = (3 * self.rttvar_ms + diff) / 4;
+            self.srtt_ms = (7 * self.srtt_ms + sample_ms) / 8;
+        }
+    }
+}
+
+fn usual_from_rtt(srtt_ms: u64, rttvar_ms: u64) -> Duration {
+    if srtt_ms == 0 {
+        Waiting::USUAL
+    } else {
+        Duration::from_millis(srtt_ms.saturating_add(4 * rttvar_ms).clamp(350, 2_500))
+    }
 }
 
 /// A question that Android has not answered yet.
@@ -176,6 +213,7 @@ struct Waiting {
     /// None if the answer was one from memory. What Android finds is of use all the same.
     from: Option<SocketAddr>,
     since: Instant,
+    usual: Duration,
     /// Whether it takes longer than usual.
     late: bool,
     android: UnixStream,
@@ -190,7 +228,7 @@ impl Waiting {
 
     /// When something has to happen without an answer of Android.
     fn due(&self) -> Instant {
-        self.since + if self.late { Self::LONGEST } else { Self::USUAL }
+        self.since + if self.late { Self::LONGEST } else { self.usual }
     }
 }
 
@@ -249,7 +287,8 @@ impl Desk {
             self.waiting.pop_first();
         }
         let (question, from, since) = (question.clone(), Some(from), Instant::now());
-        let waiting = Waiting { question, kind, from, since, late: false, android, heard: Vec::new() };
+        let usual = self.usual();
+        let waiting = Waiting { question, kind, from, since, usual, late: false, android, heard: Vec::new() };
         self.waiting.insert(self.newest, waiting);
         Ok(())
     }
@@ -280,9 +319,13 @@ impl Desk {
             None => Answer::Nothing,
         };
         let Some(Waiting { question, kind, from, since, .. }) = self.waiting.remove(&number) else { return };
-        debug!("Android says about {} ({kind:?}) after {:?}: {answer:?}", question.name, since.elapsed());
+        let elapsed = since.elapsed();
+        debug!("Android says about {} ({kind:?}) after {elapsed:?}: {answer:?}", question.name);
         match &answer {
-            Answer::Addresses(found) if !found.is_empty() => self.memory.keep(&question.name, kind, found),
+            Answer::Addresses(found) if !found.is_empty() => {
+                self.note_rtt(elapsed.as_millis() as u64);
+                self.memory.keep(&question.name, kind, found);
+            }
             // Some versions of Android do not tell whether anybody has answered.
             _ => answer = self.memory.recall(&question.name, kind).map_or(answer, Answer::Addresses),
         }
@@ -469,5 +512,13 @@ mod tests {
         for name in ["", "a b", "a\0", "a\n", "\"", &"a".repeat(256)] {
             assert!(!question(name).is_simple(), "{name}");
         }
+    }
+
+    #[test]
+    fn usual_deadline_clamps_ewma_rtt() {
+        assert_eq!(usual_from_rtt(0, 0), Waiting::USUAL);
+        assert_eq!(usual_from_rtt(20, 10), Duration::from_millis(350));
+        assert_eq!(usual_from_rtt(200, 100), Duration::from_millis(600));
+        assert_eq!(usual_from_rtt(1_000, 500), Duration::from_millis(2_500));
     }
 }

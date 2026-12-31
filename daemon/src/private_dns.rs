@@ -85,10 +85,6 @@ const MOMENT: Duration = Duration::from_secs(5);
 /// How long an answer may take. If one gets lost Android asks again after five seconds.
 const PATIENCE: Duration = Duration::from_secs(8);
 
-/// How long apps may still wait for theirs when the DNS servers of the network already have one. Until
-/// Android knows the provider it lets them wait for about four seconds.
-const HEAD_START: Duration = Duration::from_millis(4500);
-
 /// How long Android may need to start over. If it has only just begun to look at the network, it does not
 /// let itself be disturbed.
 const NEW_START: Duration = Duration::from_secs(20);
@@ -289,6 +285,7 @@ fn comes_back() -> bool {
 /// Whether apps do, and whether they would without private DNS. The proxy works if they would, so then
 /// Android looks at the network again. It may have been told that one has to log in there.
 fn who_finds_names() -> (bool, bool) {
+    let started = Instant::now();
     let (answers, heard) = channel();
     for source in [Source::Usual, Source::Network] {
         let answers = answers.clone();
@@ -303,7 +300,8 @@ fn who_finds_names() -> (bool, bool) {
             Source::Usual => return (true, network),
             Source::Network => {
                 thread::spawn(|| run(RECHECK));
-                (network, end) = (true, Instant::now() + HEAD_START);
+                let head = started.elapsed().saturating_mul(3).clamp(Duration::from_secs(3), Duration::from_secs(8));
+                (network, end) = (true, Instant::now() + head);
             }
         }
     }
