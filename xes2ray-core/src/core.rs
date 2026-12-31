@@ -33,7 +33,7 @@ use crate::kcp::Kcp;
 use crate::keep::Store;
 use crate::mux::Bus;
 use crate::names::{Ask, Lookup, Names, Origin};
-use crate::pipe::Pipe;
+use crate::pipe::{DirectMemory, Pipe};
 use crate::route::{Rules, Target, Way};
 use crate::session::{Back, Relay, Session, Voice};
 use crate::side::Side;
@@ -69,7 +69,10 @@ pub const GROUP: u64 = 15;
 pub const STREAM: u64 = 16;
 
 /// Milliseconds between two looks at what nobody uses any more.
-const SWEEP_TIME: u64 = 60_000;
+const SWEEP_FAST: u64 = 15_000;
+const SWEEP_IDLE: u64 = 30_000;
+const SWEEP_QUIET: u64 = 300_000;
+const IDLE_TRIM: u64 = 30_000;
 /// How long a connection may be quiet.
 const QUIET: u64 = 3_600_000;
 /// The same after one side has said everything.
@@ -150,8 +153,14 @@ pub struct Core {
     pub counters: Vec<(String, Rc<Counter>)>,
     pub direct: Rc<Counter>,
     pub direct_options: Options,
-    /// Until then nobody tries to go directly who has another way.
-    pub detour: u64,
+    /// Scoped per-destination and global fallback state for `Way::Either`.
+    pub direct_mem: DirectMemory,
+    /// Learned server-speaks-first ports (port, net confidence score).
+    pub quiet_ports: Vec<(u16, u8)>,
+    /// Last time I/O bytes changed, total bytes snapshot, and last idle trim time.
+    last_active: u64,
+    last_io_bytes: u64,
+    trimmed_at: u64,
 
     pub flows: Slab<Flow>,
     pub buses: Slab<Bus>,
@@ -375,7 +384,11 @@ impl Core {
             servers,
             direct: Rc::default(),
             direct_options: config.direct,
-            detour: 0,
+            direct_mem: DirectMemory::default(),
+            quiet_ports: Vec::new(),
+            last_active: 1,
+            last_io_bytes: 0,
+            trimmed_at: 0,
             flows: Slab::default(),
             buses: Slab::default(),
             kcps: Slab::default(),
@@ -519,6 +532,11 @@ impl Core {
                 self.flush(token);
             }
             self.settle_streams();
+            let total = self.total_bytes();
+            if total != self.last_io_bytes {
+                self.last_io_bytes = total;
+                self.last_active = self.now;
+            }
             #[cfg(feature = "mistakes")]
             self.audit();
         }
@@ -730,11 +748,60 @@ impl Core {
         }
     }
 
+    fn total_bytes(&self) -> u64 {
+        let direct = self.direct.up.get() + self.direct.down.get();
+        self.counters.iter().fold(direct, |sum, (_, c)| sum + c.up.get() + c.down.get())
+    }
+
+    pub fn is_quiet_port(&self, port: u16) -> bool {
+        crate::flow::QUIET_PORTS.contains(&port)
+            || self.quiet_ports.iter().any(|&(p, score)| p == port && score >= 2)
+    }
+
+    pub fn note_server_first(&mut self, port: u16) {
+        if crate::flow::QUIET_PORTS.contains(&port) {
+            return;
+        }
+        if let Some((_, score)) = self.quiet_ports.iter_mut().find(|(p, _)| *p == port) {
+            *score = (*score + 1).min(8);
+        } else {
+            if self.quiet_ports.len() >= 64 {
+                self.quiet_ports.remove(0);
+            }
+            self.quiet_ports.push((port, 1));
+        }
+    }
+
+    pub fn note_client_first(&mut self, port: u16) {
+        if let Some(at) = self.quiet_ports.iter().position(|(p, _)| *p == port) {
+            if self.quiet_ports[at].1 <= 1 {
+                self.quiet_ports.remove(at);
+            } else {
+                self.quiet_ports[at].1 -= 1;
+            }
+        }
+    }
+
+    /// Resets per-network learned state when the phone switches networks.
+    pub fn on_network_change(&mut self) {
+        self.direct_mem.reset_network();
+        self.names.reset_all_health();
+        if let Some(group) = &mut self.group
+            && group.reset_network(self.now + sys::asleep())
+        {
+            self.wake_at(self.now + 1, GROUP);
+        }
+    }
+
     /// From now on this process looks from time to time at what nobody uses any more.
     pub fn keep_clean(&mut self) {
+        self.keep_clean_in(SWEEP_IDLE);
+    }
+
+    fn keep_clean_in(&mut self, delay: u64) {
         if !self.sweeps {
             self.sweeps = true;
-            self.timers.push(Reverse((self.now + SWEEP_TIME, SWEEP, Token::default())));
+            self.timers.push(Reverse((self.now + delay, SWEEP, Token::default())));
         }
     }
 
@@ -760,13 +827,15 @@ impl Core {
         self.sweep_sessions();
         self.sweep_names();
         self.sweeps = false;
-        if self.flows.len() + self.pipes.len() + self.sessions.len() + self.voices.len() > 0 || self.has_names() {
-            self.keep_clean();
-        }
-        // Only hand hot pages back to the kernel when nothing active needs them.
-        if self.flows.len() + self.pipes.len() + self.sessions.len() == 0 {
-            self.clients.shrink_to(64);
-            self.places.shrink_to(64);
+        let all_empty = self.flows.len() + self.pipes.len() + self.sessions.len() == 0;
+        let idle_quiet = now.saturating_sub(self.last_active) >= IDLE_TRIM
+            && self.held == 0
+            && self.device.as_ref().is_none_or(|d| d.held.get() == 0);
+        if (all_empty || idle_quiet) && self.trimmed_at < self.last_active {
+            if all_empty {
+                self.clients.shrink_to(64);
+                self.places.shrink_to(64);
+            }
             if let Some(device) = &self.device {
                 device.tidy();
             }
@@ -774,7 +843,27 @@ impl Core {
             sys::give_back(&mut self.inbox);
             sys::give_back(&mut self.wire);
             self.said.tidy();
+            self.begun.tidy();
             unsafe { trim() };
+            self.trimmed_at = now;
+        }
+        let has_anything =
+            self.flows.len() + self.pipes.len() + self.sessions.len() + self.voices.len() > 0 || self.has_names();
+        if has_anything {
+            let has_half_pipe = self.pipes.tokens().into_iter().any(|t| self.pipes.get(t).is_some_and(Pipe::is_half));
+            let delay = if self.has_unanswered_sessions() {
+                SWEEP_FAST
+            } else if self.sessions.len() > 0
+                || !self.voices.is_empty()
+                || self.has_names()
+                || has_half_pipe
+                || now.saturating_sub(self.last_active) < IDLE_TRIM
+            {
+                SWEEP_IDLE
+            } else {
+                SWEEP_QUIET
+            };
+            self.keep_clean_in(delay);
         }
     }
 

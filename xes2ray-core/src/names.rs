@@ -161,6 +161,11 @@ struct Ready {
     options: Option<Options>,
     /// What it is only asked for: the key of a server.
     label: Option<String>,
+    srtt: u64,
+    failures: u8,
+    cool_until: u64,
+    udp_broken: bool,
+    doh_flows: Vec<(u16, Token)>,
 }
 
 impl Ready {
@@ -181,6 +186,11 @@ impl Ready {
             waiting: Vec::new(),
             options: None,
             label: None,
+            srtt: 0,
+            failures: 0,
+            cool_until: 0,
+            udp_broken: false,
+            doh_flows: Vec::new(),
         };
         if way == Way::Proxy {
             made.connect(Via::Chosen, &Options::default())?;
@@ -228,7 +238,7 @@ pub struct Names {
     passes_through: bool,
     memory: HashMap<(Rc<str>, u16), Memory>,
     running: HashMap<(Rc<str>, u16, Reach), Token>,
-    asked: HashMap<(usize, u16), (Purpose, u64)>,
+    asked: HashMap<(usize, u16), (Purpose, u64, u64)>,
     /// Whether there is a way to addresses of IPv6, and since when that is known.
     v6: (bool, u64),
     shows: bool,
@@ -263,8 +273,44 @@ impl Names {
         self.servers.iter().filter_map(|ready| ready.web.clone())
     }
 
+    /// Records an in-flight DoH flow so it can be cancelled if another upstream answers first.
+    pub fn track_doh(&mut self, server: usize, id: u16, flow: Token) {
+        if let Some(ready) = self.servers.get_mut(server) {
+            ready.doh_flows.push((id, flow));
+        }
+    }
+
+    pub fn reset_proxy_health(&mut self) {
+        for r in &mut self.servers {
+            if r.way == Way::Proxy {
+                r.failures = 0;
+                r.cool_until = 0;
+                r.srtt = 0;
+                r.udp_broken = false;
+            }
+        }
+    }
+
+    pub fn reset_all_health(&mut self) {
+        for r in &mut self.servers {
+            r.failures = 0;
+            r.cool_until = 0;
+            r.udp_broken = false;
+        }
+        self.v6 = (false, 0);
+    }
+
+    fn record_failure(&mut self, server: usize, now: u64, immediate: bool) {
+        let Some(r) = self.servers.get_mut(server) else { return };
+        r.failures = r.failures.saturating_add(1);
+        if immediate || r.failures >= 2 {
+            let cool = (15_000u64 << r.failures.saturating_sub(1).min(3)).min(120_000);
+            r.cool_until = now.saturating_add(cool);
+        }
+    }
+
     /// The servers for a name in the order in which they are asked: first those that are for this name.
-    fn order(&self, name: &str, reach: Reach) -> Vec<usize> {
+    fn order(&self, name: &str, reach: Reach, now: u64) -> Vec<usize> {
         let mut order = Vec::new();
         let can_ask = |ready: &Ready| {
             let is_known = !matches!(ready.server.place, Site::Name(..));
@@ -274,19 +320,33 @@ impl Names {
                 _ => false,
             }
         };
+        let sort_tier = |tier: &mut Vec<usize>| {
+            tier.sort_by_key(|&at| {
+                let r = &self.servers[at];
+                let cooling = now < r.cool_until;
+                let broken_udp = r.way == Way::Proxy && r.server.speech == Speech::Datagrams && r.udp_broken;
+                let rtt = if r.srtt == 0 { 200 } else { r.srtt };
+                (cooling, broken_udp, rtt)
+            });
+        };
         for special in [true, false] {
+            let mut tier = Vec::new();
             for (at, ready) in self.servers.iter().enumerate() {
                 let server = &ready.server;
                 let fits = server.names.as_ref().is_some_and(|names| names.has(name));
                 if if special { fits } else { !fits && !server.special } {
                     if can_ask(ready) {
-                        order.push(at);
+                        tier.push(at);
                     }
                     if server.last {
+                        sort_tier(&mut tier);
+                        order.extend(tier);
                         return order;
                     }
                 }
             }
+            sort_tier(&mut tier);
+            order.extend(tier);
         }
         order
     }
@@ -419,7 +479,7 @@ impl Core {
             }
         }
         // Nobody can use addresses that lead nowhere.
-        let order = self.names.order(&name, reach);
+        let order = self.names.order(&name, reach, self.now);
         let is_wanted = |core: &mut Self, at: usize| {
             let server = &core.names.servers[at].server;
             if kind == dns::A { server.v4 } else { server.v6 && (!server.looks_for_ways || core.has_v6()) }
@@ -451,7 +511,7 @@ impl Core {
             lookup.waiters.extend(waiter);
             return;
         }
-        let order = self.names.order(&name, reach);
+        let order = self.names.order(&name, reach, self.now);
         self.begin_search(key, order, waiter);
     }
 
@@ -548,15 +608,23 @@ impl Core {
                     let ready = &self.names.servers[server];
                     let patience = ready.server.patience;
                     lookup.until = lookup.until.max(self.now + patience);
-                    lookup.timer.wake = match (lookup.next < lookup.order.len(), ready.way) {
-                        (true, Way::Proxy) => self.now + patience.min(HURRY),
-                        (true, _) => self.now + patience,
-                        _ => lookup.until,
+                    lookup.timer.wake = if lookup.next < lookup.order.len() {
+                        let hedge = if ready.srtt > 0 {
+                            (2 * ready.srtt + 150).clamp(250, 1_500)
+                        } else if ready.way == Way::Proxy {
+                            HURRY
+                        } else {
+                            patience.min(1_500)
+                        };
+                        self.now + patience.min(hedge)
+                    } else {
+                        lookup.until
                     };
                     self.arm(&mut lookup.timer, LOOKUP, token);
                     return self.lookups.put(token, lookup);
                 }
                 Err(error) => {
+                    self.names.record_failure(server, self.now, true);
                     note!(Info, "{} cannot be asked for {}: {error:#}", self.names.servers[server], lookup.name)
                 }
             }
@@ -565,6 +633,9 @@ impl Core {
             lookup.timer.wake = lookup.until;
             self.arm(&mut lookup.timer, LOOKUP, token);
             return self.lookups.put(token, lookup);
+        }
+        for &(srv, _) in &lookup.open {
+            self.names.record_failure(srv, self.now, false);
         }
         self.names.tell(&"nobody", "got answer", &lookup.name, lookup.kind, FAILED, &[], Some(self.now - lookup.since));
         self.conclude(token, *lookup, &(FAILED, Rc::new([]), OLD));
@@ -591,7 +662,7 @@ impl Core {
         let message = dns::ask(id, &lookup.name, lookup.kind, padding)?;
         self.send_question(server, id, message)?;
         let patience = self.names.servers[server].server.patience;
-        self.names.asked.insert((server, id), (Purpose::Lookup(token), self.now + patience));
+        self.names.asked.insert((server, id), (Purpose::Lookup(token), self.now, self.now + patience));
         Ok(id)
     }
 
@@ -599,7 +670,8 @@ impl Core {
     fn send_question(&mut self, server: usize, id: u16, message: Vec<u8>) -> Result<()> {
         let ready = &self.names.servers[server];
         if let Some(web) = ready.web.clone() {
-            return self.ask_over_web(server, web, id, message);
+            let patience = ready.server.patience;
+            return self.ask_over_web(server, web, id, message, patience);
         }
         if ready.way == Way::Proxy {
             return self.ask_through(server, &message);
@@ -663,7 +735,7 @@ impl Core {
         let new = self.fresh_id(server)?;
         message[..2].copy_from_slice(&new.to_be_bytes());
         self.send_question(server, new, message)?;
-        self.names.asked.insert((server, new), (Purpose::Pass(origin, id), self.now + PATIENCE));
+        self.names.asked.insert((server, new), (Purpose::Pass(origin, id), self.now, self.now + PATIENCE));
         self.keep_clean();
         Ok(())
     }
@@ -763,7 +835,7 @@ impl Core {
     /// A DNS server has answered.
     pub fn hear(&mut self, server: usize, message: &[u8]) {
         let Some(id) = dns::id(message) else { return };
-        let Some(&(purpose, _)) = self.names.asked.get(&(server, id)) else { return };
+        let Some(&(purpose, sent_at, _)) = self.names.asked.get(&(server, id)) else { return };
         let token = match purpose {
             Purpose::Lookup(token) => token,
             Purpose::Pass(origin, own) => {
@@ -788,6 +860,31 @@ impl Core {
                         _ => {}
                     }
                 }
+                let sample = self.now.saturating_sub(sent_at).max(1);
+                let (is_proxy_udp, is_proxy_other) = {
+                    let ready = &mut self.names.servers[server];
+                    ready.srtt = if ready.srtt == 0 { sample } else { (ready.srtt * 7 + sample) / 8 };
+                    ready.failures = 0;
+                    ready.cool_until = 0;
+                    let is_proxy_udp = ready.way == Way::Proxy && ready.server.speech == Speech::Datagrams;
+                    let is_proxy_other = ready.way == Way::Proxy && ready.server.speech != Speech::Datagrams;
+                    if is_proxy_udp {
+                        ready.udp_broken = false;
+                    }
+                    (is_proxy_udp, is_proxy_other)
+                };
+                if is_proxy_other && !is_proxy_udp {
+                    for &(other, _) in &lookup.open {
+                        if other != server
+                            && let Some(o) = self.names.servers.get_mut(other)
+                            && o.way == Way::Proxy
+                            && o.server.speech == Speech::Datagrams
+                            && o.failures >= 2
+                        {
+                            o.udp_broken = true;
+                        }
+                    }
+                }
                 let ready = &self.names.servers[server];
                 self.names.tell(ready, "got answer", &lookup.name, lookup.kind, answer.code, &addresses, Some(time));
                 let seconds = if addresses.is_empty() { answer.seconds.min(NOTHING) } else { answer.seconds };
@@ -809,7 +906,11 @@ impl Core {
 
     /// A server will not answer this question. The next one is asked at once.
     fn fail(&mut self, server: usize, id: u16) {
-        if let Some((Purpose::Lookup(token), _)) = self.names.asked.remove(&(server, id))
+        self.names.record_failure(server, self.now, false);
+        if let Some(ready) = self.names.servers.get_mut(server) {
+            ready.doh_flows.retain(|&(qid, _)| qid != id);
+        }
+        if let Some((Purpose::Lookup(token), ..)) = self.names.asked.remove(&(server, id))
             && let Some(lookup) = self.lookups.get(token)
         {
             lookup.open.retain(|open| *open != (server, id));
@@ -820,9 +921,19 @@ impl Core {
     /// The connection for questions to a server has ended, and with it those that are open, or only the one with
     /// this number.
     pub fn ask_others(&mut self, server: usize, only: Option<u16>) {
+        if let Some(only_id) = only {
+            if let Some(ready) = self.names.servers.get_mut(server) {
+                ready.doh_flows.retain(|&(qid, _)| qid != only_id);
+            }
+            if let Some(web) = self.names.servers.get(server).and_then(|r| r.web.clone()) {
+                self.check_all(&web);
+            }
+        } else if let Some(ready) = self.names.servers.get_mut(server) {
+            ready.doh_flows.clear();
+        }
         let asked = self.names.asked.iter();
         let lost = asked.filter(|((at, id), _)| *at == server && only.is_none_or(|only| only == *id));
-        let lost = lost.map(|((_, id), (purpose, _))| (*id, *purpose));
+        let lost = lost.map(|((_, id), (purpose, ..))| (*id, *purpose));
         for (id, purpose) in lost.collect::<Vec<_>>() {
             if let Purpose::Lookup(token) = purpose
                 && let Some(lookup) = self.lookups.get(token)
@@ -838,8 +949,15 @@ impl Core {
     /// Tells everyone who has waited for the addresses of a name.
     fn conclude(&mut self, token: Token, lookup: Lookup, known: &Known) {
         self.lookups.release(token);
-        for open in &lookup.open {
-            self.names.asked.remove(open);
+        for &(srv, id) in &lookup.open {
+            self.names.asked.remove(&(srv, id));
+            let flow_tok = self.names.servers.get_mut(srv).and_then(|ready| {
+                let pos = ready.doh_flows.iter().position(|&(qid, _)| qid == id)?;
+                Some(ready.doh_flows.swap_remove(pos).1)
+            });
+            if let Some(flow_tok) = flow_tok {
+                self.finish(flow_tok, "another DNS server answered first");
+            }
         }
         self.names.running.remove(&(lookup.name, lookup.kind, lookup.reach));
         for waiter in lookup.waiters {
@@ -856,12 +974,19 @@ impl Core {
 
     pub fn sweep_names(&mut self) {
         let now = self.now;
-        self.names.asked.retain(|_, (purpose, until)| matches!(purpose, Purpose::Lookup(_)) || now < *until);
+        self.names.asked.retain(|_, (purpose, _, until)| matches!(purpose, Purpose::Lookup(_)) || now < *until);
         for at in 0..self.names.servers.len() {
             let token = self.names.servers[at].flow;
             if self.flows.get(token).is_some_and(|flow| now - flow.last > UNUSED) {
                 self.finish(token, "there are no questions");
             }
+            let alive: Vec<_> = self.names.servers[at]
+                .doh_flows
+                .iter()
+                .copied()
+                .filter(|&(_, tok)| self.flows.get(tok).is_some())
+                .collect();
+            self.names.servers[at].doh_flows = alive;
         }
         let (time, stale) = (sys::time(), self.names.stale);
         self.names.memory.retain(|_, memory| time < memory.until + stale);
@@ -913,5 +1038,95 @@ impl Ask {
             }
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_ready(ip: [u8; 4], speech: Speech, way: Way, special: bool, last: bool, domain: Option<&str>) -> Ready {
+        let names = domain.map(|d| route::Names::read([d].into_iter()).unwrap());
+        let server = NameServer {
+            place: Site::Address(SocketAddr::from((ip, 53))),
+            speech,
+            tag: String::new(),
+            patience: 3_000,
+            v4: true,
+            v6: true,
+            looks_for_ways: false,
+            names,
+            special,
+            last,
+            keeps: true,
+        };
+        Ready {
+            server,
+            way,
+            flow: Token::default(),
+            web: None,
+            address: None,
+            waiting: Vec::new(),
+            options: None,
+            label: None,
+            srtt: 0,
+            failures: 0,
+            cool_until: 0,
+            udp_broken: false,
+            doh_flows: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn order_ranks_by_rtt_and_cooldown_within_tiers() {
+        let mut s0 = test_ready([1, 1, 1, 1], Speech::Datagrams, Way::Direct, true, false, Some("domain:local.test"));
+        s0.srtt = 180;
+        let mut s1 = test_ready([1, 0, 0, 1], Speech::Datagrams, Way::Direct, true, true, Some("domain:local.test"));
+        s1.srtt = 40;
+        let mut s2 = test_ready([8, 8, 8, 8], Speech::Datagrams, Way::Direct, false, false, None);
+        s2.srtt = 25;
+        s2.cool_until = 50_000;
+        let mut s3 = test_ready([9, 9, 9, 9], Speech::Datagrams, Way::Direct, false, false, None);
+        s3.srtt = 120;
+        let names = Names {
+            hosts: Vec::new(),
+            servers: vec![s0, s1, s2, s3],
+            stale: 0,
+            rules: Vec::new(),
+            passes_through: false,
+            memory: HashMap::new(),
+            running: HashMap::new(),
+            asked: HashMap::new(),
+            v6: (false, 0),
+            shows: false,
+        };
+        // Special tier stops at s1 (`last = true`) and sorts faster srtt first.
+        assert_eq!(names.order("a.local.test", Reach::All, 1_000), vec![1, 0]);
+        // General tier puts healthy s3 ahead of cooling s2.
+        assert_eq!(names.order("example.com", Reach::All, 1_000), vec![3, 2]);
+        // After cooldown expires, faster s2 returns ahead of s3.
+        assert_eq!(names.order("example.com", Reach::All, 60_000), vec![2, 3]);
+    }
+
+    #[test]
+    fn broken_proxy_udp_is_deprioritized_behind_tcp() {
+        let mut udp = test_ready([1, 1, 1, 1], Speech::Datagrams, Way::Proxy, false, false, None);
+        udp.srtt = 30;
+        udp.udp_broken = true;
+        let mut tcp = test_ready([8, 8, 8, 8], Speech::Stream, Way::Proxy, false, false, None);
+        tcp.srtt = 150;
+        let names = Names {
+            hosts: Vec::new(),
+            servers: vec![udp, tcp],
+            stale: 0,
+            rules: Vec::new(),
+            passes_through: false,
+            memory: HashMap::new(),
+            running: HashMap::new(),
+            asked: HashMap::new(),
+            v6: (false, 0),
+            shows: false,
+        };
+        assert_eq!(names.order("example.com", Reach::All, 1_000), vec![1, 0]);
     }
 }

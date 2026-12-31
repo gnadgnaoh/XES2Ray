@@ -37,6 +37,10 @@ const HELD: usize = 8;
 /// Milliseconds after which something quiet ends: a session, a flow for one place, and a voice.
 const QUIET: u64 = 300_000;
 const QUIET_FLOW: u64 = 180_000;
+const QUIET_UNANSWERED: u64 = 20_000;
+const QUIET_SHORT: u64 = 45_000;
+const QUIET_QUIC: u64 = 75_000;
+const QUIET_SESSION_UNANSWERED: u64 = 30_000;
 const QUIET_VOICE: u64 = 60_000;
 /// More of them at once are too many.
 const SESSIONS: usize = 4096;
@@ -111,6 +115,22 @@ struct Course {
     /// The flow that carries them.
     flow: Token,
     last: u64,
+    answered: bool,
+    packets: u32,
+}
+
+fn course_timeout(course: &Course) -> u64 {
+    if !course.answered {
+        QUIET_UNANSWERED
+    } else if course.target.port == 443 {
+        QUIET_QUIC
+    } else if course.packets <= 4 {
+        QUIET_SHORT
+    } else if matches!(course.road, Road::Proxy) {
+        QUIET_FLOW
+    } else {
+        QUIET
+    }
 }
 
 /// What comes from one socket of an app.
@@ -130,6 +150,7 @@ pub struct Session {
     v4: Option<Socket>,
     v6: Option<Socket>,
     last: u64,
+    answered: bool,
     pub timer: Timer,
 }
 
@@ -228,6 +249,7 @@ impl Core {
         let road = match session.courses.get_mut(&target) {
             Some(course) => {
                 course.last = self.now;
+                course.packets = course.packets.saturating_add(1);
                 course.road
             }
             None => self.set_out(&mut session, &target, data),
@@ -239,6 +261,18 @@ impl Core {
     fn open_session(&mut self, door: usize, back: Back, client: SocketAddr) -> Option<Token> {
         if self.sessions.len() >= SESSIONS {
             self.sweep_sessions();
+        }
+        if self.sessions.len() >= SESSIONS {
+            let victim = self
+                .sessions
+                .tokens()
+                .into_iter()
+                .filter_map(|tok| self.sessions.get(tok).map(|s| (s.answered, s.last, tok)))
+                .min()
+                .map(|(_, _, tok)| tok);
+            if let Some(victim) = victim {
+                self.end_session(victim, "making room for another app");
+            }
         }
         let mut id = [0; 8];
         if self.sessions.len() >= SESSIONS || self.random.fill(&mut id).is_err() {
@@ -258,6 +292,7 @@ impl Core {
             v4: None,
             v6: None,
             last: self.now,
+            answered: false,
             timer: Timer::default(),
         };
         self.sessions.put(token, Box::new(session));
@@ -276,7 +311,8 @@ impl Core {
         } else {
             self.find_road(session, target)
         };
-        let course = Course { road, target: target.clone(), flow: Token::default(), last: self.now };
+        let course =
+            Course { road, target: target.clone(), flow: Token::default(), last: self.now, answered: false, packets: 1 };
         session.courses.insert(target.clone(), course);
         road
     }
@@ -446,6 +482,7 @@ impl Core {
     pub fn datagrams(&mut self, flow: &mut Flow, session: Token, parts: &[libc::iovec]) -> Result<()> {
         let session = self.sessions.get(session).context("nobody waits for it")?;
         session.last = self.now;
+        session.answered = true;
         let (back, client, shared) = (session.back, session.client, flow.is_shared());
         // Frames that are cut are put together. They have to stay where they are until they are sent.
         let mut cut: Vec<Vec<u8>> = Vec::new();
@@ -453,7 +490,16 @@ impl Core {
         let usual = SocketAddr::new(flow.target.ip.unwrap_or(Ipv4Addr::UNSPECIFIED.into()), flow.target.port);
         let mut add = |frame: &[u8]| -> Result<()> {
             if let Some((from, data)) = read_frame(frame, shared)?.filter(|(_, data)| !data.is_empty()) {
-                found.push((from.unwrap_or(usual), part(data)));
+                let addr = from.unwrap_or(usual);
+                for course in session.courses.values_mut() {
+                    if course.target.port == addr.port()
+                        && (course.target.ip.is_none() || course.target.ip == Some(addr.ip()))
+                    {
+                        course.answered = true;
+                        course.packets = course.packets.saturating_add(1);
+                    }
+                }
+                found.push((addr, part(data)));
             }
             Ok(())
         };
@@ -494,9 +540,20 @@ impl Core {
             match batch.receive(socket, &mut inbox, sys::SLOT) {
                 Ok(count) => {
                     session.last = self.now;
+                    session.answered = true;
                     let slots = (0..count).filter_map(|slot| batch.get(slot).map(|datagram| (slot, datagram)));
                     let found: Vec<_> = slots
-                        .map(|(slot, datagram)| (datagram.from, part(&inbox[slot * sys::SLOT..][..datagram.size])))
+                        .map(|(slot, datagram)| {
+                            for course in session.courses.values_mut() {
+                                if course.target.port == datagram.from.port()
+                                    && (course.target.ip.is_none() || course.target.ip == Some(datagram.from.ip()))
+                                {
+                                    course.answered = true;
+                                    course.packets = course.packets.saturating_add(1);
+                                }
+                            }
+                            (datagram.from, part(&inbox[slot * sys::SLOT..][..datagram.size]))
+                        })
                         .collect();
                     self.direct.add(0, found.iter().map(|(_, data)| data.iov_len).sum());
                     self.hand_out(session.back, session.client, &found);
@@ -621,7 +678,14 @@ impl Core {
         let Some(mut session) = self.sessions.take(token) else { return };
         session.last = self.now;
         session.server.get_or_insert_with(|| server.clone());
-        let new = || Course { road: Road::Proxy, target: target.clone(), flow: Token::default(), last: 0 };
+        let new = || Course {
+            road: Road::Proxy,
+            target: target.clone(),
+            flow: Token::default(),
+            last: 0,
+            answered: false,
+            packets: 1,
+        };
         session.courses.entry(target.clone()).or_insert_with(new).last = self.now;
         self.travel(token, &mut session, target, Road::Proxy, data);
         self.sessions.put(token, session);
@@ -692,6 +756,11 @@ impl Core {
         }
     }
 
+    /// Whether any session is still waiting for its first answer.
+    pub fn has_unanswered_sessions(&mut self) -> bool {
+        self.sessions.tokens().into_iter().any(|tok| self.sessions.get(tok).is_some_and(|s| !s.answered))
+    }
+
     /// Ends what was quiet for long.
     pub fn sweep_sessions(&mut self) {
         let now = self.now;
@@ -707,17 +776,18 @@ impl Core {
                         used = used.max(flow.last);
                     }
                 }
-                let stays = now - used < if matches!(course.road, Road::Proxy) { QUIET_FLOW } else { QUIET };
+                let stays = now - used < course_timeout(course);
                 if !stays && course.flow != session.shared {
                     quiet.push(course.flow);
                 }
                 stays
             });
+            let session_limit = if session.answered { QUIET } else { QUIET_SESSION_UNANSWERED };
             self.sessions.put(token, session);
             for flow in quiet {
                 self.finish(flow, "it was quiet for too long");
             }
-            if now - last > QUIET {
+            if now - last > session_limit {
                 self.end_session(token, "it was quiet for too long");
             }
         }
@@ -767,5 +837,22 @@ mod tests {
         assert_eq!(frame_size(b"\x00", false).unwrap(), 2);
         assert_eq!(frame_size(b"\x00\x03ab", false).unwrap(), 5);
         assert_eq!(read_frame(b"\x00\x03abc", false).unwrap(), Some((None, &b"abc"[..])));
+    }
+
+    #[test]
+    fn course_timeouts_adapt_to_traffic() {
+        let make = |port, road, answered, packets| Course {
+            road,
+            target: Target::at(Ipv4Addr::new(1, 1, 1, 1).into(), port),
+            flow: Token::default(),
+            last: 0,
+            answered,
+            packets,
+        };
+        assert_eq!(course_timeout(&make(1234, Road::Proxy, false, 1)), QUIET_UNANSWERED);
+        assert_eq!(course_timeout(&make(443, Road::Proxy, true, 10)), QUIET_QUIC);
+        assert_eq!(course_timeout(&make(53, Road::Proxy, true, 2)), QUIET_SHORT);
+        assert_eq!(course_timeout(&make(3478, Road::Proxy, true, 10)), QUIET_FLOW);
+        assert_eq!(course_timeout(&make(3478, Road::Direct(SocketAddr::from((Ipv4Addr::LOCALHOST, 3478))), true, 10)), QUIET);
     }
 }

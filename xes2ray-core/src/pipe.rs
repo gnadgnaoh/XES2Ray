@@ -1,8 +1,10 @@
 //! Connections that do not go through a server.
 
+use std::collections::VecDeque;
 use std::io::{self, ErrorKind};
 use std::mem;
 use std::net::{IpAddr, SocketAddr};
+use std::rc::Rc;
 
 use anyhow::{Result, anyhow, ensure};
 use socket2::SockRef;
@@ -25,6 +27,112 @@ const STEP: usize = 128 << 10;
 const PATIENCE: u64 = 3000;
 /// So long everyone takes that one at once if nobody has.
 const DETOUR: u64 = 600_000;
+const HOST_DETOUR_BASE: u64 = 30_000;
+const HOST_DETOUR_MAX: u64 = 1_800_000;
+const HOST_CACHE_CAP: usize = 256;
+const GLOBAL_WINDOW: u64 = 15_000;
+const GLOBAL_HOSTS: usize = 3;
+const CANARY_INTERVAL: u64 = 60_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HostKey {
+    Name(Rc<str>),
+    V4([u8; 3]),
+    V6([u8; 8]),
+}
+
+impl HostKey {
+    fn of(target: &Target) -> Self {
+        if let Some(name) = target.name() {
+            return Self::Name(Rc::from(name));
+        }
+        match target.ip {
+            Some(IpAddr::V4(ip)) => {
+                let o = ip.octets();
+                Self::V4([o[0], o[1], o[2]])
+            }
+            Some(IpAddr::V6(ip)) => {
+                let o = ip.octets();
+                Self::V6([o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7]])
+            }
+            None => Self::Name(Rc::from("")),
+        }
+    }
+}
+
+/// Scoped per-destination detour cache and adaptive patience for `Way::Either`.
+#[derive(Default)]
+pub struct DirectMemory {
+    hosts: VecDeque<(HostKey, u64, u8)>,
+    recent_failures: VecDeque<(HostKey, u64)>,
+    global_until: u64,
+    canary_at: u64,
+    ewma_ms: u64,
+}
+
+impl DirectMemory {
+    pub fn should_detour(&mut self, target: &Target, now: u64) -> bool {
+        if now < self.global_until {
+            if now >= self.canary_at {
+                // Allow a single canary probe through to detect recovery early.
+                self.canary_at = now.saturating_add(CANARY_INTERVAL);
+                return false;
+            }
+            return true;
+        }
+        self.hosts.retain(|&(_, until, _)| now < until);
+        let key = HostKey::of(target);
+        self.hosts.iter().any(|(known, until, _)| *known == key && now < *until)
+    }
+
+    pub fn record_failure(&mut self, target: &Target, now: u64) {
+        let key = HostKey::of(target);
+        let strikes = match self.hosts.iter().position(|(known, _, _)| *known == key) {
+            Some(at) => {
+                let (_, _, prev) = self.hosts.remove(at).unwrap();
+                prev.saturating_add(1).min(4)
+            }
+            None => 1,
+        };
+        let duration = HOST_DETOUR_BASE.saturating_mul(1u64 << (strikes.saturating_sub(1) * 2)).min(HOST_DETOUR_MAX);
+        if self.hosts.len() >= HOST_CACHE_CAP {
+            self.hosts.pop_front();
+        }
+        self.hosts.push_back((key.clone(), now.saturating_add(duration), strikes));
+
+        self.recent_failures.retain(|&(_, at)| now.saturating_sub(at) <= GLOBAL_WINDOW);
+        if !self.recent_failures.iter().any(|(known, _)| *known == key) {
+            self.recent_failures.push_back((key, now));
+        }
+        if self.recent_failures.len() >= GLOBAL_HOSTS {
+            self.global_until = self.global_until.max(now.saturating_add(DETOUR));
+            self.canary_at = now.saturating_add(CANARY_INTERVAL);
+        }
+    }
+
+    pub fn record_success(&mut self, target: &Target, rtt_ms: u64, now: u64) {
+        let key = HostKey::of(target);
+        self.hosts.retain(|(known, _, _)| *known != key);
+        self.recent_failures.retain(|(known, _)| *known != key);
+        if now < self.global_until || self.global_until != 0 {
+            self.global_until = 0;
+            self.canary_at = 0;
+        }
+        let sample = rtt_ms.max(1);
+        self.ewma_ms = if self.ewma_ms == 0 { sample } else { (self.ewma_ms * 3 + sample) / 4 };
+    }
+
+    pub fn patience(&self) -> u64 {
+        if self.ewma_ms == 0 { PATIENCE } else { (4 * self.ewma_ms + 400).clamp(800, 4_000) }
+    }
+
+    pub fn reset_network(&mut self) {
+        self.hosts.clear();
+        self.recent_failures.clear();
+        self.global_until = 0;
+        self.canary_at = 0;
+    }
+}
 
 struct End {
     side: Side,
@@ -285,7 +393,8 @@ impl Core {
         });
         match (made, trial) {
             (Ok(peer), trial) => {
-                let mut timer = Timer::until(if has_other_way { self.now + PATIENCE } else { 0 });
+                let patience = self.direct_mem.patience();
+                let mut timer = Timer::until(if has_other_way { self.now + patience } else { 0 });
                 self.arm(&mut timer, APP, token);
                 let (peer, last) = (End::new(peer, false, false), self.now);
                 let pipe = Pipe { app, peer, open: false, target, trial, timer, since, last, up: 0, down: 0 };
@@ -317,11 +426,13 @@ impl Core {
         }
     }
 
-    /// Has a connection go through the server, and all that follow within the next `time`.
+    /// Has a connection go through the server, and records the failure in `direct_mem` when `time > 0`.
     fn take_other_way(&mut self, token: Token, trial: Trial, app: End, time: u64, why: &anyhow::Error) {
         note!(Info, "{} cannot be reached directly, and goes through the server: {why:#}", trial.flow.target);
         self.pipes.release(token);
-        self.detour = self.detour.max(self.now + time);
+        if time > 0 {
+            self.direct_mem.record_failure(&trial.flow.target, self.now);
+        }
         self.place_again(trial.flow, app.side);
     }
 
@@ -329,11 +440,17 @@ impl Core {
         let Some(mut pipe) = self.pipes.take(token) else { return };
         stumble();
         let (up, down) = (pipe.up, pipe.down);
+        let had_trial = pipe.trial.is_some();
         let result = match pipe.is_settled(&mut self.inbox[..STEP]) {
-            Ok(true) => pipe.pump(&mut self.inbox[..STEP], &mut self.splice),
+            Ok(true) => {
+                if had_trial && pipe.trial.is_none() {
+                    self.direct_mem.record_success(&pipe.target, self.now.saturating_sub(pipe.since), self.now);
+                }
+                pipe.pump(&mut self.inbox[..STEP], &mut self.splice)
+            }
             Ok(false) => {
                 if pipe.timer.deadline == 0 && pipe.trial.as_ref().is_some_and(|trial| trial.said > 0) {
-                    pipe.timer.deadline = self.now + PATIENCE;
+                    pipe.timer.deadline = self.now + self.direct_mem.patience();
                     self.arm(&mut pipe.timer, APP, token);
                 }
                 return self.pipes.put(token, pipe);
@@ -546,5 +663,32 @@ mod tests {
         let mut words = Vec::new();
         let _ = server.read_to_end(&mut words);
         assert_eq!(words, b"goodbye");
+    }
+
+    #[test]
+    fn direct_memory_scopes_failures_and_recovers_with_canary() {
+        let mut mem = DirectMemory::default();
+        let a = Target::named("a.example", 443);
+        let b = Target::named("b.example", 443);
+        let c = Target::named("c.example", 443);
+        let d = Target::named("d.example", 443);
+
+        mem.record_failure(&a, 1_000);
+        assert!(mem.should_detour(&a, 2_000));
+        assert!(!mem.should_detour(&b, 2_000));
+        // Expires after base 30s on first strike.
+        assert!(!mem.should_detour(&a, 32_000));
+
+        // 3 distinct failures in 15s trigger global detour.
+        mem.record_failure(&a, 40_000);
+        mem.record_failure(&b, 41_000);
+        mem.record_failure(&c, 42_000);
+        assert!(mem.should_detour(&d, 43_000));
+        // Canary allowed after 60s.
+        assert!(!mem.should_detour(&d, 42_000 + CANARY_INTERVAL));
+        assert!(mem.should_detour(&d, 42_000 + CANARY_INTERVAL + 1));
+        mem.record_success(&d, 50, 42_000 + CANARY_INTERVAL + 2);
+        assert!(!mem.should_detour(&d, 42_000 + CANARY_INTERVAL + 3));
+        assert_eq!(mem.patience(), 800);
     }
 }

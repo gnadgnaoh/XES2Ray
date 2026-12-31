@@ -262,6 +262,9 @@ impl Core {
     /// Whether to wait a moment for the app. What it says will probably follow at once, and can go together
     /// with the header.
     pub fn is_too_early(&mut self, flow: &mut Flow) -> bool {
+        if matches!(flow.near, Near::App(_)) && self.is_quiet_port(flow.target.port) {
+            return false;
+        }
         let end = flow.since + SILENT_APP;
         if self.now < end {
             flow.timer.wake = end;
@@ -681,6 +684,9 @@ impl Core {
     /// The same for a flow that only shares a connection.
     pub fn note_sent(&mut self, flow: &mut Flow, words: &[u8], count: usize) {
         flow.up += count as u64;
+        if count > 0 && flow.down == 0 && matches!(flow.near, Near::App(_)) {
+            self.note_client_first(flow.target.port);
+        }
         (flow.started, flow.last) = (true, self.now);
         if count > 0
             && let Some(mut sent) = flow.sent.take()

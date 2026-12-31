@@ -260,8 +260,15 @@ impl Core {
                 && bus.blocked.is_none()
                 && !bus.is_over
         };
-        let found =
-            self.buses.tokens().into_iter().find(|token| self.buses.get(*token).is_some_and(|bus| has_room(bus)));
+        let found = self
+            .buses
+            .tokens()
+            .into_iter()
+            .filter(|token| self.buses.get(*token).is_some_and(has_room))
+            .min_by_key(|token| {
+                let bus = self.buses.get(*token).unwrap();
+                (bus.queue.len() / 8192, bus.riders.len(), bus.last)
+            });
         let token = match found {
             Some(token) => token,
             None => self.open_bus(flow, &server, size, is_for_datagrams)?,

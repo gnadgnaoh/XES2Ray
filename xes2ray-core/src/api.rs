@@ -138,6 +138,8 @@ impl Core {
                     note!(Info, "the server {tag} is gone");
                 }
             }
+            // The phone moved to a different network.
+            "net" => self.on_network_change(),
             action => bail!("the command {action} is unknown"),
         }
         Ok(())

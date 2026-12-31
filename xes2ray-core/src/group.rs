@@ -69,6 +69,7 @@ pub struct Group {
     pub members: Vec<Rc<Server>>,
     /// The one in use.
     pub used: usize,
+    failed: Vec<u32>,
     rest: (u64, u64),
     search: Option<Search>,
     /// When the next timer is due, or 0.
@@ -120,9 +121,11 @@ pub enum Step {
 impl Group {
     /// If it does not begin with the best one, that one has failed a moment before `clock`.
     pub fn new(members: Vec<Rc<Server>>, used: usize, rest: (u64, u64), clock: u64) -> Self {
+        let count = members.len();
         Self {
             members,
             used,
+            failed: vec![0; count],
             rest,
             search: None,
             wake: 0,
@@ -164,11 +167,17 @@ impl Group {
         let Some(search) = &mut self.search else { return };
         let Some(at) = search.asked.iter().position(|asked| asked.2 == token) else { return };
         let (member, since, _) = search.asked.swap_remove(at);
+        if works {
+            self.failed[member] = 0;
+        } else {
+            self.failed[member] = self.failed[member].saturating_add(1);
+        }
         search.note(member, self.used, works.then(|| now - since), now);
     }
 
     /// Nobody could even be asked.
     fn fails(&mut self, member: usize, now: u64) {
+        self.failed[member] = self.failed[member].saturating_add(1);
         if let Some(search) = &mut self.search {
             search.note(member, self.used, None, now);
         }
@@ -179,9 +188,21 @@ impl Group {
         let Some(search) = &mut self.search else { return Vec::new() };
         let late: Vec<_> = search.asked.extract_if(.., |asked| now >= asked.1 + PATIENCE).collect();
         for (member, ..) in &late {
+            self.failed[*member] = self.failed[*member].saturating_add(1);
             search.note(*member, self.used, None, now);
         }
         late.into_iter().map(|asked| asked.2).collect()
+    }
+
+    /// Resets failure and backoff state after a network change. Returns whether a return probe can run right away.
+    pub fn reset_network(&mut self, clock: u64) -> bool {
+        self.backs = 0;
+        self.vain = 0;
+        self.calm = 0;
+        self.trusted = 0;
+        self.back = clock;
+        self.failed.fill(0);
+        self.used != 0 && self.search.is_none()
     }
 
     fn end_search(&mut self) -> Vec<Token> {
@@ -209,7 +230,11 @@ impl Group {
         }
         if self.search.is_none() {
             let left = match due {
-                _ if is_due => (0..self.members.len()).filter(|at| *at != self.used).collect(),
+                _ if is_due => {
+                    let mut others: Vec<usize> = (0..self.members.len()).filter(|at| *at != self.used).collect();
+                    others.sort_by_key(|&at| (self.failed[at] > 0, self.failed[at], at));
+                    others.into()
+                }
                 _ if self.used != 0 && clock >= self.back => (0..self.used).collect(),
                 Some(due) => return Step::Wait(due),
                 None => return Step::Rest,
@@ -738,5 +763,33 @@ mod tests {
         world.doubt(1, true);
         assert_eq!(world.after(0).0, [1]);
         assert_eq!(world.over.pop(), Some(token(0)));
+    }
+
+    #[test]
+    fn failover_orders_healthy_backups_ahead_of_failed_ones() {
+        let mut world = World::new(3);
+        world.group.failed[1] = 2;
+        world.doubt(0, true);
+        assert_eq!(world.after(0).0, [0]);
+        world.fails(0);
+        // Member 2 has fewer failures than member 1, so it is tried first.
+        assert_eq!(world.after(0).0, [2]);
+        world.answers(2);
+        assert_eq!(world.after(0).0, [0]);
+        world.fails(0);
+        assert_eq!(world.after(0).1, Step::Use { before: 0, is_better: false });
+        assert_eq!(world.group.used, 2);
+    }
+
+    #[test]
+    fn reset_network_clears_backoff_and_schedules_return_probe() {
+        let mut world = World::new(3);
+        world.moves_on(1);
+        world.group.backs = 4;
+        world.group.vain = 3;
+        world.group.failed[0] = 2;
+        assert!(world.group.reset_network(world.now));
+        assert_eq!((world.group.backs, world.group.vain, world.group.failed[0]), (0, 0, 0));
+        assert_eq!(world.after(0).0, [0]);
     }
 }

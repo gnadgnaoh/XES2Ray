@@ -29,7 +29,7 @@ use crate::{dns, grpc, handshake, mux, note, vision};
 const PATIENCE: u64 = 200;
 /// Where the server speaks first, so that nobody has to wait for the name: FTP, SSH, Telnet, mail, news,
 /// MySQL, VNC.
-const QUIET_PORTS: [u16; 11] = [21, 22, 23, 25, 110, 119, 143, 587, 2222, 3306, 5900];
+pub const QUIET_PORTS: [u16; 11] = [21, 22, 23, 25, 110, 119, 143, 587, 2222, 3306, 5900];
 /// How long an app may go on after the server has ended.
 const AFTER_DOWNLOAD: u64 = 2_000;
 /// The most that an app may have said right before it has reset its connection.
@@ -713,7 +713,7 @@ impl Core {
 
     /// Finds out the name that a connection is for.
     fn look(&mut self, flow: &mut Flow) -> Result<bool> {
-        if QUIET_PORTS.contains(&flow.target.port) {
+        if self.is_quiet_port(flow.target.port) {
             return Ok(true);
         }
         let late = self.now >= flow.since + PATIENCE;
@@ -933,7 +933,7 @@ impl Core {
             let door = &self.doors[flow.door];
             let user = door.accounts.get(flow.user).map_or("", |(name, _)| name);
             let mut way = self.rules.way(&door.tag, user, false, &flow.target);
-            if way == Way::Either && self.now < self.detour {
+            if way == Way::Either && self.direct_mem.should_detour(&flow.target, self.now) {
                 way = Way::Proxy;
             }
             if matches!(way, Way::Direct | Way::Either) && self.find_address(&mut flow) {

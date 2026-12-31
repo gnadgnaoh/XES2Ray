@@ -106,11 +106,6 @@ impl Plan {
         })
     }
 
-    /// The data in a segment.
-    fn size(&self) -> usize {
-        self.mtu - DATA_HEAD
-    }
-
     /// A round has several steps, so that not everything goes out at once.
     fn step(&self) -> u64 {
         (self.round / 4).max(5)
@@ -214,6 +209,8 @@ fn is_after(one: u32, other: u32) -> bool {
 /// What the two sides of a stream say to each other. All times are milliseconds since its beginning.
 struct Talk {
     plan: Rc<Plan>,
+    mtu: usize,
+    emsgsize: u8,
     /// Both sides know the stream by this number.
     number: u16,
     state: State,
@@ -274,6 +271,8 @@ impl Talk {
     fn new(plan: &Rc<Plan>, number: u16) -> Self {
         Self {
             number,
+            mtu: plan.mtu,
+            emsgsize: 0,
             state: State::Open,
             since: 0,
             heard: None,
@@ -399,9 +398,20 @@ impl Talk {
         }
     }
 
+    fn size(&self) -> usize {
+        self.mtu.saturating_sub(DATA_HEAD).max(1)
+    }
+
+    fn note_emsgsize(&mut self) {
+        self.emsgsize = self.emsgsize.saturating_add(1);
+        if self.emsgsize >= 2 {
+            self.mtu = self.mtu.saturating_sub(64).max(576);
+        }
+    }
+
     /// Has the other side show at this time whether it still knows the stream, unless something else tells it before.
     fn ask(&mut self, at: u64) {
-        if self.plan.mtu >= DATA_HEAD + SIGN {
+        if self.mtu >= DATA_HEAD + SIGN {
             self.question = Some(self.question.map_or(at, |other| other.min(at)));
         }
     }
@@ -562,7 +572,7 @@ impl Talk {
         let waiting = self.out.len() - self.sent;
         let most =
             (2 * self.window() as usize).saturating_sub(waiting).min(self.plan.most.saturating_sub(self.out.len()));
-        if self.state == State::Open || self.state == State::Closing { most * self.plan.size() } else { usize::MAX }
+        if self.state == State::Open || self.state == State::Closing { most * self.size() } else { usize::MAX }
     }
 
     fn push(&mut self, mut data: Bytes) {
@@ -570,7 +580,7 @@ impl Talk {
             return;
         }
         while !data.is_empty() {
-            let data = data.split_to(data.len().min(self.plan.size()));
+            let data = data.split_to(data.len().min(self.size()));
             self.out.push_back(Segment::new(data));
         }
     }
@@ -594,7 +604,7 @@ impl Talk {
     /// Says everything that has to be said now. `send` gets datagrams that are so long, and tells whether there is
     /// room for more.
     fn speak(&mut self, now: u64, room: Vec<u8>, send: &mut dyn FnMut(&[u8], usize) -> bool) -> Vec<u8> {
-        let mut bundle = Bundle { data: room, each: 0, last: 0, mtu: self.plan.mtu, send, is_full: false };
+        let mut bundle = Bundle { data: room, each: 0, last: 0, mtu: self.mtu, send, is_full: false };
         bundle.data.clear();
         if self.state == State::Closing && (self.out.is_empty() || now - self.since > FAREWELL) {
             self.turn(State::Ending, now);
@@ -662,7 +672,7 @@ impl Talk {
     }
 
     fn tell_news(&mut self, now: u64, bundle: &mut Bundle) {
-        let most = NUMBERS.min((self.plan.mtu - ACK_HEAD) / 4).max(1);
+        let most = NUMBERS.min((self.mtu - ACK_HEAD) / 4).max(1);
         let mut due: Vec<usize> = (0..self.news.len()).filter(|at| self.news[*at].next <= now).collect();
         // The last ones may have got lost, so they fill up what is empty.
         let more = (most - due.len() % most) % most;
@@ -714,7 +724,7 @@ impl Talk {
         if now >= self.judged + self.plan.round && self.tried > 0 {
             let rate = self.again * 100 / self.tried.max(1);
             if rate >= 15 {
-                self.control = (self.control * 3 / 4).max(16);
+                self.control = (self.control * 3 / 4).max(4);
             } else if rate <= 5 {
                 self.control = (self.control + (self.control / 4).max(1)).min(self.plan.ours);
             }
@@ -1002,8 +1012,13 @@ impl Core {
 
         let (talk, line) = (&mut kcp.talk, &mut kcp.line);
         let mut problem = None;
-        let mut judge = |result: std::io::Result<bool>, line: &Line, is_known: bool| match result {
+        let mut judge = |result: std::io::Result<bool>, talk: &mut Talk, line: &mut Line, is_known: bool| match result {
             Ok(is_free) => is_free,
+            Err(error) if error.raw_os_error() == Some(libc::EMSGSIZE) => {
+                line.disable_cuts();
+                talk.note_emsgsize();
+                true
+            }
             Err(error) if is_harmless(&error, line, is_known) => true,
             Err(error) => {
                 problem = Some(error);
@@ -1012,11 +1027,11 @@ impl Core {
         };
         let is_known = talk.heard.is_some();
         let sent = line.flush(moment);
-        let mut is_free = judge(sent, line, is_known);
+        let mut is_free = judge(sent, talk, line, is_known);
         if is_free {
             self.front = talk.speak(now, mem::take(&mut self.front), &mut |data, each| {
                 let sent = line.send(data, each, moment);
-                is_free = judge(sent, line, is_known);
+                is_free = judge(sent, talk, line, is_known);
                 is_free
             });
         }

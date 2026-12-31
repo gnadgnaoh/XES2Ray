@@ -50,8 +50,6 @@ const TRIES: u8 = 8;
 /// What nobody needs any more ends after so long: if the app does not take the rest, and if it only does not close it.
 const LAST_WORDS: u64 = 300_000;
 const FAREWELL: u64 = 60_000;
-/// If it takes longer than this until something is confirmed, more would only wait somewhere on the way.
-const LATE: u64 = 40;
 /// So many gaps there may be in what an app says, or hears.
 const GAPS: usize = 64;
 
@@ -239,6 +237,7 @@ pub struct Stream {
     /// The most in one packet on its way, and what the device takes at once.
     mss: usize,
     largest: usize,
+    clean_writes: u16,
     /// How much may be on its way so that nothing gets lost, and from where on this grows slowly.
     pace: usize,
     limit: usize,
@@ -252,6 +251,7 @@ pub struct Stream {
     again: Option<u32>,
     /// How long it takes until something is confirmed: the last time, on average, and how much that differs.
     took: u64,
+    min_took: u64,
     delay: Option<(u64, u64)>,
     timed: Option<(u32, u64)>,
     patience: u64,
@@ -315,6 +315,7 @@ impl Stream {
             told: segment.number,
             mss,
             largest: device.largest(mss),
+            clean_writes: 0,
             pace: START.max(10 * mss),
             limit: MOST,
             repeats: 0,
@@ -323,6 +324,7 @@ impl Stream {
             filled: sent,
             again: None,
             took: 0,
+            min_took: u64::MAX,
             delay: None,
             timed: Some((sent, device.now.get())),
             patience: FIRST,
@@ -467,8 +469,17 @@ impl Stream {
             let flags = if is_last { FIN } else { 0 } | if count > 0 && count == left { PSH } else { 0 };
             if !self.say(flags, self.sent, done..done + count) && count > self.mss {
                 // The kernel has no piece of memory of that size, but it has smaller ones.
-                self.largest = self.mss;
+                self.largest = (self.largest / 2).max(self.mss);
+                self.clean_writes = 0;
                 continue;
+            }
+            let max_largest = self.device.largest(self.mss);
+            if count >= self.largest && self.largest < max_largest {
+                self.clean_writes = self.clean_writes.saturating_add(1);
+                if self.clean_writes >= 16 {
+                    self.largest = (self.largest * 2).min(max_largest);
+                    self.clean_writes = 0;
+                }
             }
             self.sent = self.sent.wrapping_add(count as u32 + u32::from(is_last));
             if after(self.sent, self.highest) > 0 {
@@ -642,6 +653,7 @@ impl Stream {
     /// Learns how long the app takes to confirm something, as in RFC 6298.
     fn measure(&mut self, time: u64) {
         self.took = time;
+        self.min_took = self.min_took.min(time);
         // Eighths and quarters of a millisecond.
         let (delay, differs) = match self.delay {
             None => (8 * time, 2 * time),
@@ -653,6 +665,8 @@ impl Stream {
 
     /// So much more is confirmed, and so much has `arrived` that we did not know.
     fn speed_up(&mut self, count: usize, arrived: usize) {
+        let late = if self.min_took == u64::MAX { 60 } else { (2 * self.min_took + 25).max(60) };
+        let stalled = self.pace > 4 * self.mss && self.took > late;
         match self.recovers {
             Some(end) if after(self.first, end) < 0 => {
                 self.pace = self.pace.saturating_sub(count);
@@ -661,7 +675,7 @@ impl Stream {
             }
             Some(_) => (self.pace, self.recovers) = (self.limit, None),
             // It says nothing about the way if there was not much on it.
-            None if self.flight() + count < self.pace / 2 || self.took > LATE => {}
+            None if self.flight() + count < self.pace / 2 || stalled => {}
             None if self.pace < self.limit => self.pace += count,
             None => self.pace += (self.mss * count / self.pace).max(1),
         }
@@ -833,6 +847,7 @@ impl Stream {
                     // Perhaps everything is lost, or it was too large.
                     self.limit = (self.flight() / 2).max(2 * self.mss);
                     (self.pace, self.largest) = (self.mss, self.device.largest_again(self.mss));
+                    self.clean_writes = 0;
                 }
                 (self.recovers, self.repeats, self.timed) = (None, 0, None);
                 // An app may forget what comes after a gap.
@@ -1875,6 +1890,49 @@ mod tests {
                 app.device.busy.borrow_mut().clear();
             }
             read_all(&app.file, false);
+        });
+    }
+
+    #[test]
+    fn delayed_ack_does_not_stall_low_pace_and_largest_recovers() {
+        let app = App::new();
+        app.stream.change(|stream| {
+            stream.pace = 4 * stream.mss;
+            stream.limit = 32 * stream.mss;
+            stream.min_took = 5;
+            stream.took = 45;
+            stream.first = 1000;
+            stream.sent = 1000 + (stream.pace / 2) as u32;
+            let before = stream.pace;
+            stream.speed_up(stream.mss, 0);
+            assert!(stream.pace > before);
+
+            // Above 4*mss, 45ms is still under late=60 so pace grows; 80ms stalls.
+            stream.pace = 8 * stream.mss;
+            stream.sent = 1000 + (stream.pace / 2) as u32;
+            let before = stream.pace;
+            stream.speed_up(stream.mss, 0);
+            assert!(stream.pace > before);
+
+            stream.took = 80;
+            let before = stream.pace;
+            stream.speed_up(stream.mss, 0);
+            assert_eq!(stream.pace, before);
+
+            // Verify clean_writes doubles largest back after 16 clean bursts.
+            let max_largest = stream.device.largest(stream.mss);
+            stream.largest = stream.mss;
+            stream.clean_writes = 0;
+            stream.kept = VecDeque::from(vec![1u8; max_largest * 2]);
+            stream.window = max_largest * 2;
+            stream.pace = max_largest * 2;
+            stream.first = stream.sent;
+            for _ in 0..16 {
+                stream.kept.resize(stream.kept.len() + stream.mss, 1);
+                stream.push(true);
+                stream.first = stream.sent;
+            }
+            assert!(stream.largest > stream.mss && stream.largest <= max_largest);
         });
     }
 }

@@ -364,6 +364,9 @@ impl Core {
         }
         let rest = &parts[first..];
         let size = sys::size(rest);
+        if size > 0 && flow.up == 0 && matches!(flow.near, Near::App(_)) {
+            self.note_server_first(flow.target.port);
+        }
         flow.down += size as u64;
         if let Some(server) = &flow.server {
             server.counter.add(0, size);

@@ -550,6 +550,24 @@ impl Line {
         Ok(true)
     }
 
+    /// Disables UDP GSO/segmentation coalescing on this line.
+    pub fn disable_cuts(&mut self) {
+        self.cuts = false;
+    }
+
+    /// Clears DF / PMTUD probing flags so the kernel can fragment if the path MTU is smaller.
+    pub fn clear_dontfrag(&self) {
+        if self.is_inside {
+            return;
+        }
+        if self.address.is_ipv6() {
+            let _ = sys::set(&self.end.socket, libc::SOL_IPV6, libc::IPV6_DONTFRAG, &0i32);
+            let _ = sys::set(&self.end.socket, libc::SOL_IPV6, libc::IPV6_MTU_DISCOVER, &libc::IPV6_PMTUDISC_DONT);
+        } else {
+            let _ = sys::set(&self.end.socket, libc::SOL_IP, libc::IP_MTU_DISCOVER, &libc::IP_PMTUDISC_DONT);
+        }
+    }
+
     /// Whether this phone still has the address from which the datagrams come.
     pub fn has_place(&self) -> bool {
         if self.is_inside {

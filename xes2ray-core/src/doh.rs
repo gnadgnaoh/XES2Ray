@@ -88,7 +88,14 @@ pub fn server(place: &Site, path: &str, is_secret: bool, via: Via, options: &Opt
 
 impl Core {
     /// Asks a server over HTTPS. It does not get to see the number of the question, but its answer has that again.
-    pub fn ask_over_web(&mut self, at: usize, server: Rc<Server>, id: u16, mut message: Vec<u8>) -> Result<()> {
+    pub fn ask_over_web(
+        &mut self,
+        at: usize,
+        server: Rc<Server>,
+        id: u16,
+        mut message: Vec<u8>,
+        patience: u64,
+    ) -> Result<()> {
         message[..2].fill(0);
         let nobody = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0);
         let target = match &server.host {
@@ -98,13 +105,14 @@ impl Core {
         let token = self.flows.reserve();
         let mut flow = Flow::new(token, Near::Question(at, id), 0, nobody, target, self.now);
         (flow.server, flow.queue) = (Some(server), message);
-        flow.timer.deadline = self.now + PATIENCE;
+        flow.timer.deadline = self.now + patience.clamp(2_000, PATIENCE);
         self.arm(&mut flow.timer, FLOW, token);
         if let Err(error) = self.send_to_server(&mut flow, TCP) {
             self.flows.release(token);
             return Err(error);
         }
         self.flows.put(token, Box::new(flow));
+        self.names.track_doh(at, id, token);
         self.again.push((FLOW, token));
         Ok(())
     }
@@ -119,6 +127,7 @@ impl Core {
                 }
             }
         }
+        self.names.reset_proxy_health();
     }
 }
 
