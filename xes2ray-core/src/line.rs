@@ -228,6 +228,9 @@ impl Line {
         let is_whole = is_quic && plan.is_none_or(|plan| plan.growth().is_some());
         let end = End::open(to, options, hop.is_some(), is_whole)?;
         let own = end.socket.local_addr()?.as_socket().context("there is no way for datagrams")?;
+        if plan.is_some_and(|plan| plan.fake.is_some()) {
+            sys::enable_recv_ttl(&end.socket, to.is_ipv6());
+        }
         Ok(Self {
             address: to,
             cuts: sys::cuts_datagrams(&end.socket),
@@ -530,7 +533,27 @@ impl Line {
                 Err(error) => return Err(error),
             };
             for at in 0..count {
-                let Some((size, each)) = batch.measure(at) else { continue };
+                let Some((size, each, ttl)) = batch.measure_with_ttl(at) else { continue };
+                if let Some(ttl) = ttl
+                    && let Some(fake) = self.veils.as_ref().and_then(|v| v.plan().fake.as_ref())
+                    && let Some(lure) = &self.lure
+                    && let Some(ends) = lure.last_ends
+                {
+                    let initial = if ttl <= 64 {
+                        64
+                    } else if ttl <= 128 {
+                        128
+                    } else {
+                        255
+                    };
+                    let hops = initial.saturating_sub(ttl);
+                    if hops > 0 {
+                        let boot = sys::time();
+                        if fake.known.borrow_mut().get(ends, boot).is_none() {
+                            fake.known.borrow_mut().put(ends, Some(hops), boot);
+                        }
+                    }
+                }
                 if size == 0 && self.is_inside {
                     return Err(io::ErrorKind::BrokenPipe.into());
                 }

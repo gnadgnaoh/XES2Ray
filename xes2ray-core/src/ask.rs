@@ -199,18 +199,36 @@ pub fn make(
 }
 
 impl Ask {
-    /// The fields as HTTP/2 and HTTP/3 have them.
-    fn fields<'a>(&'a self, origin: &'a str, is_secret: bool) -> Vec<(String, &'a str)> {
+    /// The fields as HTTP/2 and HTTP/3 have them, ordered for the chosen browser family.
+    fn fields<'a>(&'a self, origin: &'a str, is_secret: bool, browser: &str) -> Vec<(String, &'a str)> {
         let scheme = if is_secret { "https" } else { "http" };
-        let front = [(":method", &self.method[..]), (":authority", origin), (":scheme", scheme), (":path", &self.path)];
+        let front = match browser {
+            "firefox" => [
+                (":method", &self.method[..]),
+                (":path", &self.path),
+                (":authority", origin),
+                (":scheme", scheme),
+            ],
+            "safari" => [
+                (":method", &self.method[..]),
+                (":scheme", scheme),
+                (":path", &self.path),
+                (":authority", origin),
+            ],
+            _ => [(":method", &self.method[..]), (":authority", origin), (":scheme", scheme), (":path", &self.path)],
+        };
         let rest = self.fields.iter().map(|(name, value)| (name.to_ascii_lowercase(), &value[..]));
-        front.into_iter().map(|(name, value)| (name.to_owned(), value)).chain(rest).collect()
+        let mut all: Vec<_> = front.into_iter().map(|(name, value)| (name.to_owned(), value)).chain(rest).collect();
+        if browser == "firefox" && !all.iter().any(|(name, _)| name == "te") {
+            all.push(("te".to_owned(), "trailers"));
+        }
+        all
     }
 
     /// The same without any table.
-    pub fn packed(&self, origin: &str, is_secret: bool) -> Vec<u8> {
+    pub fn packed(&self, origin: &str, is_secret: bool, browser: &str) -> Vec<u8> {
         let mut out = Vec::new();
-        for (name, value) in self.fields(origin, is_secret) {
+        for (name, value) in self.fields(origin, is_secret, browser) {
             out.push(0);
             hpack::string(&mut out, name.as_bytes());
             hpack::string(&mut out, value.as_bytes());
@@ -219,8 +237,8 @@ impl Ask {
     }
 
     /// The same for QUIC.
-    pub fn packed_for_quic(&self, origin: &str) -> Vec<u8> {
-        let fields = self.fields(origin, true);
+    pub fn packed_for_quic(&self, origin: &str, browser: &str) -> Vec<u8> {
+        let fields = self.fields(origin, true, browser);
         let fields: Vec<_> = fields.iter().map(|(name, value)| (&name[..], *value)).collect();
         [&qpack::BEGIN[..], &qpack::fields(&fields)].concat()
     }

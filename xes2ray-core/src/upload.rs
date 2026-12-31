@@ -501,8 +501,9 @@ impl Core {
                 flow.window -= message.len() as i64;
                 let is_last = http.mode == Mode::Packets || flow.uploaded;
                 let mut done = usize::from(http.is_hidden());
+                let max_frame = if http.browser == "safari" { 16_374 } else { tls::LARGEST };
                 while done == 0 || done < message.len() {
-                    let size = (message.len() - done).min(tls::LARGEST);
+                    let size = (message.len() - done).min(max_frame);
                     let flags = if is_last && done + size == message.len() { h2::END_STREAM } else { 0 };
                     out.extend_from_slice(&h2::head(size, h2::DATA, flags, stream));
                     out.extend_from_slice(&message[done..done + size]);
@@ -832,7 +833,7 @@ impl Core {
             let mut block = Vec::new();
             conn.h2().kept.begin(&mut block);
             conn.h2().kept.end();
-            block.append(&mut ask.packed(&http.origin, is_secret));
+            block.append(&mut ask.packed(&http.origin, is_secret, http.browser));
             return h2::put_fields(out, stream, &block, is_last);
         }
         let begin = out.len();
@@ -840,10 +841,26 @@ impl Core {
         let is_secret = conn.keys.is_some();
         let kept = &mut conn.h2().kept;
         kept.begin(out);
-        hpack::known(out, if is_get { hpack::GET } else { hpack::POST });
-        kept.put(out, &http.authority);
-        hpack::known(out, if is_secret { hpack::HTTPS } else { hpack::HTTP });
-        hpack::field(out, hpack::PATH, &path(http, flow, role));
+        match http.browser {
+            "firefox" => {
+                hpack::known(out, if is_get { hpack::GET } else { hpack::POST });
+                hpack::field(out, hpack::PATH, &path(http, flow, role));
+                kept.put(out, &http.authority);
+                hpack::known(out, if is_secret { hpack::HTTPS } else { hpack::HTTP });
+            }
+            "safari" => {
+                hpack::known(out, if is_get { hpack::GET } else { hpack::POST });
+                hpack::known(out, if is_secret { hpack::HTTPS } else { hpack::HTTP });
+                hpack::field(out, hpack::PATH, &path(http, flow, role));
+                kept.put(out, &http.authority);
+            }
+            _ => {
+                hpack::known(out, if is_get { hpack::GET } else { hpack::POST });
+                kept.put(out, &http.authority);
+                hpack::known(out, if is_secret { hpack::HTTPS } else { hpack::HTTP });
+                hpack::field(out, hpack::PATH, &path(http, flow, role));
+            }
+        }
         kept.put(out, &http.constant);
         kept.end();
         if http.mode != Mode::Grpc {
@@ -852,6 +869,11 @@ impl Core {
                 hpack::field(out, hpack::CONTENT_LENGTH, upload.size.to_string().as_bytes());
             } else if !is_get && http.grpc {
                 hpack::field(out, hpack::CONTENT_TYPE, b"application/grpc");
+            }
+            if http.browser == "firefox" {
+                out.push(0);
+                hpack::string(out, b"te");
+                hpack::string(out, b"trailers");
             }
         }
         let flags = h2::END_HEADERS | if is_get { h2::END_STREAM } else { 0 };
@@ -864,7 +886,7 @@ impl Core {
         let is_get = role == Role::Answer;
         if !http.is_usual {
             let ask = ask::make(http, flow, role, upload.map(|upload| upload.body), true, || self.dice());
-            return ask.packed_for_quic(&http.origin);
+            return ask.packed_for_quic(&http.origin, http.browser);
         }
         let mut out = qpack::BEGIN.to_vec();
         qpack::known(&mut out, if is_get { qpack::GET } else { qpack::POST });

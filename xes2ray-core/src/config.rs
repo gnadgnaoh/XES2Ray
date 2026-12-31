@@ -321,6 +321,8 @@ pub struct Http {
     pub is_question: bool,
     /// Whether an upload pretends to be gRPC.
     pub grpc: bool,
+    /// Browser HTTP/2 fingerprint family ("chrome", "firefox", or "safari").
+    pub browser: &'static str,
     pub padding: (u64, u64),
     /// The most that one request uploads, and the time between two of them in milliseconds.
     pub most: usize,
@@ -1367,6 +1369,7 @@ fn grpc(settings: &Value, name: &str) -> Result<Http> {
         path,
         query: String::new(),
         grpc: true,
+        browser: "chrome",
         padding: (0, 0),
         most: usize::MAX,
         pause: 0,
@@ -1687,11 +1690,18 @@ fn http_for(
         ("sec-fetch-site", "same-origin"),
         ("priority", "u=3, i"),
     ];
-    let usual: &[(&str, &str)] = if family.starts_with("firefox") {
+    let browser = if family.starts_with("firefox") {
+        "firefox"
+    } else if family.starts_with("safari") || family.starts_with("ios") {
+        "safari"
+    } else {
+        "chrome"
+    };
+    let usual: &[(&str, &str)] = if browser == "firefox" {
         &firefox_usual
     } else if family.starts_with("ios") {
         &ios_usual
-    } else if family.starts_with("safari") {
+    } else if browser == "safari" {
         &safari_usual
     } else {
         &chrome_usual
@@ -1726,6 +1736,7 @@ fn http_for(
         path,
         query: if query.is_empty() { query } else { format!("?{query}") },
         grpc: settings["noGRPCHeader"] != true,
+        browser,
         padding,
         // Something of an upload must fit behind the header of VLESS.
         most: most.1.clamp(2048, largest as u64) as usize,

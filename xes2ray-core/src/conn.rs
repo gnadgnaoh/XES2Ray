@@ -1515,7 +1515,13 @@ impl Core {
                 match &http.carrier {
                     Some(carrier) => (Kind::H3(Box::new(H3::new(carrier))), Streams::of(server, 1, limits)),
                     None if server.old_web.get() => (Kind::H1(Box::default()), Streams::new(1, limits)),
-                    None => (Kind::H2(Box::new(H2::new())), Streams::of(server, 2, limits)),
+                    None => {
+                        let mut streams = Streams::of(server, 2, limits);
+                        if http.browser == "firefox" {
+                            streams.next = 3;
+                        }
+                        (Kind::H2(Box::new(H2::new())), streams)
+                    }
                 }
             }
             Transport::WebSocket(_) => (Kind::Ws(ws::Frames::default()), Streams::default()),
