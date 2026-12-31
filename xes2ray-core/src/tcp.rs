@@ -469,7 +469,7 @@ impl Stream {
             let flags = if is_last { FIN } else { 0 } | if count > 0 && count == left { PSH } else { 0 };
             if !self.say(flags, self.sent, done..done + count) && count > self.mss {
                 // The kernel has no piece of memory of that size, but it has smaller ones.
-                self.largest = (self.largest / 2).max(self.mss);
+                self.largest = self.mss;
                 self.clean_writes = 0;
                 continue;
             }
