@@ -224,6 +224,8 @@ pub fn enable_recv_ttl(socket: &impl AsRawFd, v6: bool) {
     }
 }
 
+type Looked = (usize, usize, Option<SocketAddr>, Option<u8>, Option<u8>);
+
 pub struct Datagram {
     pub from: SocketAddr,
     /// Where it wanted to go, if the socket [knows](transparent) that.
@@ -274,7 +276,7 @@ impl Batch {
         self.look(at).map(|(size, each, _, _, ttl)| (size, each, ttl))
     }
 
-    fn look(&self, at: usize) -> Option<(usize, usize, Option<SocketAddr>, Option<u8>, Option<u8>)> {
+    fn look(&self, at: usize) -> Option<Looked> {
         let head = &self.heads[at];
         if head.msg_hdr.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
             return None;
