@@ -535,7 +535,8 @@ impl Line {
             for at in 0..count {
                 let Some((size, each, ttl)) = batch.measure_with_ttl(at) else { continue };
                 if let Some(ttl) = ttl
-                    && let Some(fake) = self.veils.as_ref().and_then(|v| v.plan().fake.as_ref())
+                    && let Some(veils) = &self.veils
+                    && let Some(fake) = &veils.plan().fake
                     && let Some(lure) = &self.lure
                     && let Some(ends) = lure.last_ends
                 {
