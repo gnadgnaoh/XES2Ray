@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::io;
 use std::mem;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -489,11 +489,19 @@ pub struct Quic {
     /// How long we wait for each other. The server may want less.
     idle: Duration,
     news: Rc<News>,
+    emsgsize_count: u8,
+    mtu_fallback: Cell<bool>,
 }
 
 impl Quic {
     /// Says the first words to a server. Whether it takes the connection shows later.
-    pub fn open(line: Line, config: &Rc<handshake::Config>, carrier: &Carrier, now: Instant) -> Result<Self> {
+    pub fn open(
+        line: Line,
+        config: &Rc<handshake::Config>,
+        carrier: &Carrier,
+        cached: Option<(u64, u16)>,
+        now: Instant,
+    ) -> Result<Self> {
         let news = Rc::<News>::default();
         let mut own = EndpointConfig::new(Arc::new(Unused(hmac::Key::new(HMAC_SHA256, &[]))));
         // The socket is only for this connection, so what comes in needs no number.
@@ -502,7 +510,7 @@ impl Quic {
         let beginning = OneThread(Beginning { config: config.clone(), news: news.clone() });
         let mut client = ClientConfig::new(Arc::new(beginning));
         client
-            .transport_config(carrier.transport.clone())
+            .transport_config(carrier.transport_for(cached))
             .token_store(Arc::new(NoneTokenStore))
             .initial_dst_cid_provider(Arc::new(|| RandomConnectionIdGenerator::new(8).generate_cid()));
         let made = endpoint.connect(now, client, known(line.address), "server");
@@ -519,9 +527,24 @@ impl Quic {
             migrated_at: None,
             idle: carrier.idle,
             news,
+            emsgsize_count: 0,
+            mtu_fallback: Cell::new(false),
         };
         made.flush(now, &mut Vec::new())?;
         Ok(made)
+    }
+
+    /// Whether any authentic QUIC packet has been received from the peer.
+    pub fn has_heard(&self) -> bool {
+        self.news.read.get() > 0
+    }
+
+    /// Returns `((own_ip, peer_ip), rtt_ms, mtu)` for caching across connections.
+    pub fn stats(&self) -> Option<((IpAddr, IpAddr), u64, u16)> {
+        let own = self.line.own_ip()?;
+        let rtt = self.connection.rtt().as_millis() as u64;
+        let mtu = if self.mtu_fallback.get() { 1200 } else { self.connection.current_mtu() };
+        Some(((own, self.line.address.ip()), rtt, mtu))
     }
 
     /// Has epoll tell when something comes in.
@@ -587,7 +610,7 @@ impl Quic {
     /// Does what is due.
     pub fn tick(&mut self, now: Instant) {
         self.line.tick(now);
-        if !self.connection.is_handshaking() && self.is_late(now) && !self.line.has_place() {
+        if !self.connection.is_handshaking() && self.is_late(now) && (!self.line.has_place() || !self.line.is_routed()) {
             self.migrate(now);
         }
         if self.connection.poll_timeout().is_some_and(|time| time <= now) {
@@ -668,11 +691,24 @@ impl Quic {
 
     /// Whether the connection can go on after this error of its line. Then something is lost, but nothing more.
     fn judge(&mut self, error: io::Error, now: Instant) -> Result<()> {
-        let is_established = !self.connection.is_handshaking();
-        if line::is_harmless(&error, &self.line, is_established) {
+        if error.raw_os_error() == Some(libc::EMSGSIZE) {
+            self.line.disable_cuts();
+            self.emsgsize_count = self.emsgsize_count.saturating_add(1);
+            if self.emsgsize_count >= 2 {
+                self.line.clear_dontfrag();
+                self.mtu_fallback.set(true);
+            }
             return Ok(());
         }
-        if is_established && line::is_network_error(&error) && !self.line.has_place() && self.migrate(now) {
+        let is_established = !self.connection.is_handshaking();
+        if is_established
+            && line::is_network_error(&error)
+            && (!self.line.has_place() || !self.line.is_routed())
+            && self.migrate(now)
+        {
+            return Ok(());
+        }
+        if line::is_harmless(&error, &self.line, is_established) {
             return Ok(());
         }
         Err(error.into())

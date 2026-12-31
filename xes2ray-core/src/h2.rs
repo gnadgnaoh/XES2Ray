@@ -82,13 +82,25 @@ pub fn stream_window_for(browser: &str) -> u32 {
     }
 }
 
+/// Connection receive window advertised for the chosen browser fingerprint.
+pub fn conn_window_for(browser: &str) -> u32 {
+    if browser.starts_with("firefox") {
+        12_517_377
+    } else if browser.starts_with("safari") || browser.starts_with("ios") {
+        10_485_760
+    } else {
+        CONNECTION_WINDOW
+    }
+}
+
 /// What a browser sends first, matching the chosen TLS fingerprint.
 pub fn preface_for(out: &mut Vec<u8>, browser: &str) {
     let window = stream_window_for(browser);
+    let update = conn_window_for(browser) - INITIAL_WINDOW;
     if browser.starts_with("firefox") {
-        preface_with(out, &[(1, 65536), (2, 0), (4, window), (5, 16_384)], 12_517_377 - INITIAL_WINDOW);
+        preface_with(out, &[(1, 65536), (2, 0), (4, window), (5, 16_384)], update);
     } else if browser.starts_with("safari") || browser.starts_with("ios") {
-        preface_with(out, &[(2, 0), (3, 100), (4, window), (9, 1)], 10_485_760 - INITIAL_WINDOW);
+        preface_with(out, &[(2, 0), (3, 100), (4, window), (9, 1)], update);
     } else {
         preface(out);
     }

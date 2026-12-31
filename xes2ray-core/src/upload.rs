@@ -165,10 +165,20 @@ impl Core {
                 conn.wait(flow);
                 return Ok(());
             }
-            if packets && self.now < flow.next && flow.available() < MUCH {
-                flow.timer.wake = flow.next;
-                self.arm(&mut flow.timer, FLOW, flow.token);
-                return Ok(());
+            if packets && self.now < flow.next {
+                let most = http.map_or(MUCH, |http| http.most);
+                let bypass = if flow.posts.len() >= 12 {
+                    (MUCH * 4).min(most)
+                } else if flow.posts.len() >= 4 {
+                    (MUCH * 2).min(most)
+                } else {
+                    MUCH
+                };
+                if flow.available() < bypass {
+                    flow.timer.wake = flow.next;
+                    self.arm(&mut flow.timer, FLOW, flow.token);
+                    return Ok(());
+                }
             }
             let carrier = http.and_then(|http| Some((http, http.carrier.as_ref()?)));
             let is_copied = is_web
@@ -532,7 +542,7 @@ impl Core {
         let stream = conn.open(flow, role);
         self.request(conn, http, out, flow, (stream, role), (packets || http.is_question).then_some(upload));
         if packets {
-            flow.posted(conn.token, stream);
+            flow.posted(conn.token, stream, self.now);
         } else {
             (flow.upload, flow.window) = (stream, conn.h2().initial);
             if role == Role::Both {
@@ -605,7 +615,7 @@ impl Core {
                 fields = self.fields(http, carrier, flow, role, packets.then_some(Upload { size, body: &body }));
             }
             if packets {
-                flow.posted(conn.token, stream);
+                flow.posted(conn.token, stream, self.now);
             } else {
                 flow.upload = stream;
                 if role == Role::Both {
@@ -948,11 +958,21 @@ pub fn upload_role(mode: Mode) -> Role {
 
 /// How long to wait before the next part of an upload, so that more goes together.
 fn pause(http: &Http, flow: &Flow) -> u64 {
-    match flow.near {
-        Near::App(_) | Near::Bus(_, false) => http.pause,
+    let base = match flow.near {
+        Near::Names(_) | Near::Question(..) | Near::Probe => return 0,
         Near::Session(_) | Near::Bus(_, true) => http.pause.min(DATAGRAM_PAUSE),
-        Near::Names(_) | Near::Question(..) | Near::Probe => 0,
+        Near::App(_) | Near::Bus(_, false) => http.pause,
+    };
+    if base == 0 || flow.posts.is_empty() {
+        return 0;
     }
+    let in_flight = flow.posts.len() as u64;
+    let scaled = if in_flight >= 8 {
+        base.saturating_mul(1 + (in_flight - 7) / 4).min(base.saturating_mul(3))
+    } else {
+        base
+    };
+    if flow.post_rtt > 0 { scaled.max((flow.post_rtt / 2).min(base.saturating_mul(3))) } else { scaled }
 }
 
 /// The path of a request: the one in the config, a UUID, and a number.

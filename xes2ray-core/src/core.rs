@@ -24,7 +24,7 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use crate::api::Caller;
 use crate::config::{Config, Counter, Inbound, Kind, Options, Place, Server};
-use crate::conn::Conn;
+use crate::conn::{Conn, NatLearner};
 use crate::device::Device;
 use crate::flow::{Flow, Near, Stage};
 use crate::group::{Group, Watch};
@@ -155,6 +155,8 @@ pub struct Core {
     pub direct_options: Options,
     /// Scoped per-destination and global fallback state for `Way::Either`.
     pub direct_mem: DirectMemory,
+    /// Per-local-IP AIMD NAT keepalive learner for QUIC and HTTP/2.
+    pub nat: NatLearner,
     /// Learned server-speaks-first ports (port, net confidence score).
     pub quiet_ports: Vec<(u16, u8)>,
     /// Last time I/O bytes changed, total bytes snapshot, and last idle trim time.
@@ -385,6 +387,7 @@ impl Core {
             direct: Rc::default(),
             direct_options: config.direct,
             direct_mem: DirectMemory::default(),
+            nat: NatLearner::default(),
             quiet_ports: Vec::new(),
             last_active: 1,
             last_io_bytes: 0,
@@ -785,6 +788,7 @@ impl Core {
     /// Resets per-network learned state when the phone switches networks.
     pub fn on_network_change(&mut self) {
         self.direct_mem.reset_network();
+        self.nat.clear();
         self.names.reset_all_health();
         if let Some(group) = &mut self.group
             && group.reset_network(self.now + sys::asleep())

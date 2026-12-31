@@ -44,6 +44,12 @@ impl ControllerFactory for Factory {
             speed: Arc::new(Speed { wanted: self.wanted.into(), needed: self.wanted.into() }),
             makes_up: self.makes_up,
             time: Duration::ZERO,
+            min_rtt: Duration::ZERO,
+            min_rtt_at: now,
+            cap_bps: None,
+            bloat_ticks: 0,
+            clean_ticks: 0,
+            last_check: now,
             size: size.into(),
             start: now,
             seconds: [(0, 0, 0); SECONDS],
@@ -57,6 +63,12 @@ struct Brutal {
     makes_up: bool,
     /// How long an answer takes, and how large a datagram may be.
     time: Duration,
+    min_rtt: Duration,
+    min_rtt_at: Instant,
+    cap_bps: Option<u64>,
+    bloat_ticks: u8,
+    clean_ticks: u8,
+    last_check: Instant,
     size: u64,
     start: Instant,
     /// The last seconds, and how many bytes have arrived and were lost in each of them. They begin with 1.
@@ -83,9 +95,41 @@ impl Brutal {
         let recent = self.seconds.iter().filter(|slot| slot.0 + SECONDS as u64 > second);
         let (arrived, lost) = recent.fold((0, 0), |(arrived, lost), slot| (arrived + slot.1, lost + slot.2));
         let all = arrived + lost;
-        let share = if self.makes_up && all >= ENOUGH { (arrived as f64 / all as f64).max(LEAST) } else { 1.0 };
         let wanted = self.speed.wanted.load(Relaxed);
-        self.speed.needed.store((wanted as f64 / share) as u64, Relaxed);
+        if all >= ENOUGH
+            && !self.min_rtt.is_zero()
+            && now.saturating_duration_since(self.last_check) >= Duration::from_millis(500)
+        {
+            self.last_check = now;
+            let window_secs = now.saturating_duration_since(self.start).as_secs().clamp(1, SECONDS as u64);
+            let goodput = arrived / window_secs;
+            let inflated = self.time > self.min_rtt.mul_f64(2.0).max(self.min_rtt + Duration::from_millis(80));
+            let clean = self.time <= self.min_rtt.mul_f64(1.3).max(self.min_rtt + Duration::from_millis(30));
+            let base_wanted = self.cap_bps.unwrap_or(wanted).min(wanted);
+            if inflated && goodput < base_wanted * 3 / 4 {
+                self.bloat_ticks = self.bloat_ticks.saturating_add(1);
+                self.clean_ticks = 0;
+                if self.bloat_ticks >= 2 {
+                    self.cap_bps = Some((goodput * 115 / 100).clamp(65_536, wanted.max(65_536)));
+                }
+            } else if clean {
+                self.bloat_ticks = 0;
+                self.clean_ticks = self.clean_ticks.saturating_add(1);
+                if self.clean_ticks >= 2
+                    && let Some(cap) = self.cap_bps
+                {
+                    let next = cap.saturating_mul(120) / 100;
+                    self.cap_bps = (next < wanted).then_some(next);
+                    self.clean_ticks = 0;
+                }
+            }
+        }
+        if let Some(cap) = self.cap_bps {
+            self.speed.needed.store(cap.min(wanted), Relaxed);
+        } else {
+            let share = if self.makes_up && all >= ENOUGH { (arrived as f64 / all as f64).max(LEAST) } else { 1.0 };
+            self.speed.needed.store((wanted as f64 / share) as u64, Relaxed);
+        }
     }
 }
 
@@ -97,7 +141,16 @@ impl Controller for Brutal {
     }
 
     fn on_ack(&mut self, now: Instant, sent: Instant, bytes: u64, is_idle: bool, time: &RttEstimator) {
-        self.time = time.get();
+        let rtt = time.get();
+        self.time = rtt;
+        if !rtt.is_zero()
+            && (self.min_rtt.is_zero()
+                || rtt < self.min_rtt
+                || now.saturating_duration_since(self.min_rtt_at) > Duration::from_secs(30))
+        {
+            self.min_rtt = rtt;
+            self.min_rtt_at = now;
+        }
         if self.is_on() {
             self.count(now, bytes, 0);
         } else {
@@ -143,6 +196,12 @@ impl Controller for Brutal {
             speed: self.speed.clone(),
             makes_up: self.makes_up,
             time: self.time,
+            min_rtt: self.min_rtt,
+            min_rtt_at: self.min_rtt_at,
+            cap_bps: self.cap_bps,
+            bloat_ticks: self.bloat_ticks,
+            clean_ticks: self.clean_ticks,
+            last_check: self.last_check,
             size: self.size,
             start: self.start,
             seconds: self.seconds,
@@ -279,5 +338,43 @@ mod tests {
         pace.set(500_000);
         assert_eq!((pace.count(now, 1200), brutal.window()), (0, UNKNOWN));
         assert!(pace.until.unwrap() - now < Duration::from_millis(6));
+    }
+
+    #[test]
+    fn bufferbloat_caps_brutal_rate_and_recovers() {
+        let start = Instant::now();
+        let after = |ms: u64| start + Duration::from_millis(ms);
+        let mut one = brutal(1_000_000, true, start);
+        let needed = |one: &Brutal| one.speed.needed.load(Relaxed);
+        one.min_rtt = Duration::from_millis(30);
+        one.min_rtt_at = start;
+        one.time = Duration::from_millis(150);
+        one.count(after(1_000), 400_000, 100_000);
+        one.decide(after(1_000));
+        assert_eq!(one.cap_bps, None);
+        one.decide(after(1_600));
+        let capped = needed(&one);
+        assert!(capped < 600_000 && capped >= 65_536, "unexpected cap: {capped}");
+
+        // Once RTT settles back near min_rtt, cap steps up by 20% every 2 clean ticks.
+        one.time = Duration::from_millis(35);
+        one.decide(after(2_200));
+        one.decide(after(2_800));
+        assert!(needed(&one) > capped);
+    }
+
+    #[test]
+    fn pure_loss_without_rtt_inflation_keeps_brutal_compensation() {
+        let start = Instant::now();
+        let after = |ms: u64| start + Duration::from_millis(ms);
+        let mut one = brutal(1_000_000, true, start);
+        one.min_rtt = Duration::from_millis(30);
+        one.min_rtt_at = start;
+        one.time = Duration::from_millis(35);
+        one.count(after(1_000), 400_000, 100_000);
+        one.decide(after(1_000));
+        one.decide(after(1_600));
+        assert_eq!(one.cap_bps, None);
+        assert_eq!(one.speed.needed.load(Relaxed), 1_250_000);
     }
 }

@@ -64,6 +64,130 @@ const SIGN_OF_LIFE: u64 = 7_000;
 const LONG_SILENCE: u64 = 120_000;
 /// Periodic HTTP/2 PING interval while a stream is open, keeping 4G CGNAT and server idle timers alive.
 const H2_BEAT: u64 = 240_000;
+const NAT_UDP_DEFAULT: u64 = 15_000;
+const NAT_UDP_MIN: u64 = 10_000;
+const NAT_UDP_MAX: u64 = 55_000;
+const NAT_UDP_STEP: u64 = 5_000;
+const NAT_TCP_MIN: u64 = 30_000;
+const NAT_TCP_MAX: u64 = 300_000;
+const NAT_TCP_STEP: u64 = 30_000;
+const NAT_CAP: usize = 32;
+const QUIC_CACHE_TTL: u64 = 1_800_000;
+const QUIC_CACHE_CAP: usize = 32;
+const BEST_IP_TTL: u64 = 600_000;
+const BAD_IP_TTL: u64 = 60_000;
+const BAD_IP_CAP: usize = 16;
+
+struct NatState {
+    interval_ms: u64,
+    good_pings: u8,
+    ceiling_ms: Option<u64>,
+}
+
+/// Per-local-IP AIMD learner for UDP (QUIC) and TCP (HTTP/2) NAT idle lifetimes.
+#[derive(Default)]
+pub struct NatLearner {
+    entries: Vec<(IpAddr, bool, NatState)>,
+}
+
+impl NatLearner {
+    fn bounds(is_udp: bool) -> (u64, u64, u64, u64) {
+        if is_udp {
+            (NAT_UDP_DEFAULT, NAT_UDP_MIN, NAT_UDP_MAX, NAT_UDP_STEP)
+        } else {
+            (H2_BEAT, NAT_TCP_MIN, NAT_TCP_MAX, NAT_TCP_STEP)
+        }
+    }
+
+    pub fn interval(&self, own: Option<IpAddr>, is_udp: bool) -> u64 {
+        let (default, ..) = Self::bounds(is_udp);
+        let Some(ip) = own else { return default };
+        self.entries
+            .iter()
+            .find(|&&(k_ip, k_udp, _)| k_ip == ip && k_udp == is_udp)
+            .map_or(default, |(_, _, s)| s.interval_ms)
+    }
+
+    pub fn record_ok(&mut self, own: Option<IpAddr>, is_udp: bool) {
+        let Some(ip) = own else { return };
+        let (default, _, max, step) = Self::bounds(is_udp);
+        let state = match self.entries.iter().position(|&(k_ip, k_udp, _)| k_ip == ip && k_udp == is_udp) {
+            Some(at) => &mut self.entries[at].2,
+            None => {
+                if self.entries.len() >= NAT_CAP {
+                    self.entries.remove(0);
+                }
+                self.entries.push((ip, is_udp, NatState { interval_ms: default, good_pings: 0, ceiling_ms: None }));
+                &mut self.entries.last_mut().unwrap().2
+            }
+        };
+        state.good_pings = state.good_pings.saturating_add(1);
+        if state.good_pings >= 3 {
+            state.good_pings = 0;
+            let next = state.interval_ms.saturating_add(step).min(max);
+            state.interval_ms = match state.ceiling_ms {
+                Some(ceil) if next >= ceil => {
+                    if ceil > state.interval_ms.saturating_add(step / 2) {
+                        (state.interval_ms + ceil) / 2
+                    } else {
+                        state.interval_ms
+                    }
+                }
+                _ => next,
+            };
+        }
+    }
+
+    pub fn record_drop(&mut self, own: Option<IpAddr>, is_udp: bool, silence_ms: u64) {
+        let Some(ip) = own else { return };
+        if !(10_000..=360_000).contains(&silence_ms) {
+            return;
+        }
+        let (_, min, max, _) = Self::bounds(is_udp);
+        let proposed = (silence_ms * 75 / 100).clamp(min, max);
+        match self.entries.iter_mut().find(|(k_ip, k_udp, _)| *k_ip == ip && *k_udp == is_udp) {
+            Some((_, _, state)) => {
+                state.ceiling_ms = Some(state.ceiling_ms.map_or(silence_ms, |c| c.min(silence_ms)));
+                state.interval_ms = proposed;
+                state.good_pings = 0;
+            }
+            None => {
+                if self.entries.len() >= NAT_CAP {
+                    self.entries.remove(0);
+                }
+                self.entries.push((
+                    ip,
+                    is_udp,
+                    NatState { interval_ms: proposed, good_pings: 0, ceiling_ms: Some(silence_ms) },
+                ));
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+fn save_quic_cache(server: &Server, quic: &Quic) {
+    let Some((ends, rtt, mtu)) = quic.stats() else { return };
+    if rtt == 0 {
+        return;
+    }
+    let boot = sys::time();
+    let mut cache = server.quic_cache.borrow_mut();
+    cache.retain(|&(_, _, _, at)| boot.saturating_sub(at) < QUIC_CACHE_TTL);
+    if let Some(entry) = cache.iter_mut().find(|(k, ..)| *k == ends) {
+        entry.1 = if entry.1 == 0 { rtt } else { (entry.1 * 3 + rtt) / 4 };
+        entry.2 = mtu;
+        entry.3 = boot;
+    } else {
+        if cache.len() >= QUIC_CACHE_CAP {
+            cache.remove(0);
+        }
+        cache.push((ends, rtt, mtu, boot));
+    }
+}
 const QUICK_SIGN: u64 = 1_500;
 const HURRY: u64 = 400;
 /// How often a connection over QUIC that seems to be gone looks for a better one.
@@ -194,6 +318,8 @@ pub struct H2 {
     pub arrived: u32,
     /// Advertised initial stream receive window matching the browser preface.
     pub stream_window: u32,
+    /// Advertised connection receive window matching the browser preface.
+    pub conn_window: u32,
 }
 
 impl H2 {
@@ -208,6 +334,7 @@ impl H2 {
             is_known: false,
             arrived: 0,
             stream_window: h2::STREAM_WINDOW,
+            conn_window: h2::CONNECTION_WINDOW,
         }
     }
 }
@@ -369,6 +496,14 @@ impl Conn {
 
     pub fn socket(&self) -> Result<&Socket> {
         self.socket.as_ref().context("there is no connection yet")
+    }
+
+    pub fn own_ip(&self) -> Option<IpAddr> {
+        if let Kind::H3(h3) = &self.kind {
+            h3.quic.as_ref().and_then(|q| q.line.own_ip())
+        } else {
+            self.socket.as_ref().and_then(|s| s.local_addr().ok()).and_then(|a| a.as_socket()).map(|a| a.ip())
+        }
     }
 
     pub fn h2(&mut self) -> &mut H2 {
@@ -704,8 +839,15 @@ impl Conn {
     pub fn credit(&mut self, flow: &mut Flow) {
         match &mut self.kind {
             Kind::H2(h2) => {
-                if flow.taken >= i64::from(h2.stream_window / 2) && !flow.downloaded {
-                    h2::allow(&mut self.control, flow.stream, mem::take(&mut flow.taken) as u32);
+                let cur = if flow.h2_window == 0 { h2.stream_window } else { flow.h2_window };
+                if flow.taken >= i64::from(cur / 2) && !flow.downloaded {
+                    let mut grant = mem::take(&mut flow.taken) as u32;
+                    if flow.pending.is_empty() && cur < h2::STREAM_WINDOW && flow.down >= u64::from(cur) {
+                        let next = (cur * 4).min(h2::STREAM_WINDOW);
+                        grant = grant.saturating_add(next - cur);
+                        flow.h2_window = next;
+                    }
+                    h2::allow(&mut self.control, flow.stream, grant.min(0x7fff_ffff));
                 }
             }
             Kind::H3(h3) => {
@@ -748,7 +890,7 @@ impl Conn {
         }
     }
 
-    /// Adds addresses of the server. Both families take turns.
+    /// Adds addresses of the server. Both families take turns, with learned best/bad IP ordering.
     fn add_addresses(&mut self, more: &[IpAddr]) {
         let all: Vec<_> = self.addresses.drain(..).chain(more.iter().copied()).collect();
         let is_first = |ip: &IpAddr| ip.is_ipv6() == self.server.prefers_v6;
@@ -756,6 +898,23 @@ impl Conn {
         while !first.is_empty() || !second.is_empty() {
             self.addresses.extend(first.pop_front());
             self.addresses.extend(second.pop_front());
+        }
+        let boot = sys::time();
+        let mut bad = self.server.bad_ips.borrow_mut();
+        bad.retain(|&(_, at)| boot.saturating_sub(at) < BAD_IP_TTL);
+        if !bad.is_empty() {
+            let (mut good, mut cooled): (VecDeque<_>, VecDeque<_>) =
+                self.addresses.drain(..).partition(|ip| !bad.iter().any(|&(b, _)| b == *ip));
+            good.append(&mut cooled);
+            self.addresses = good;
+        }
+        if let Some((best, at)) = self.server.best_ip.get()
+            && boot.saturating_sub(at) < BEST_IP_TTL
+            && !bad.iter().any(|&(b, _)| b == best)
+            && let Some(pos) = self.addresses.iter().position(|&ip| ip == best)
+        {
+            self.addresses.remove(pos);
+            self.addresses.push_front(best);
         }
     }
 
@@ -864,7 +1023,7 @@ impl Core {
             if conn.timer.deadline == 0 {
                 let time = match conn.kind {
                     Kind::H1(_) => UNUSED_WEB,
-                    Kind::H3(_) => UNUSED_QUIC,
+                    Kind::H3(_) => (self.nat.interval(conn.own_ip(), true) * 2).clamp(UNUSED_QUIC, 120_000),
                     _ => UNUSED,
                 };
                 conn.timer.deadline = self.now + time;
@@ -1006,6 +1165,9 @@ impl Core {
                 |token: &Token| self.conns.get(*token).is_some_and(|conn| matches!(conn.phase, Phase::Ready));
             let token = pool.remove(pool.iter().position(is_ready).unwrap_or(0));
             if let Some(conn) = self.conns.get(token) {
+                if matches!(conn.phase, Phase::Ready) {
+                    server.pre_used.set(server.pre_used.get().saturating_add(1));
+                }
                 conn.flow = flow;
                 conn.timer.deadline = self.now + SETUP;
                 self.again.push((CONN, token));
@@ -1017,7 +1179,15 @@ impl Core {
             Some(token) => token,
             None => self.start(server, flow)?,
         };
-        let is_burst = last != 0 && self.now - last < BURST;
+        let (mut used, mut expired) = (server.pre_used.get(), server.pre_expired.get());
+        if used.saturating_add(expired) >= 16 {
+            used /= 2;
+            expired /= 2;
+            server.pre_used.set(used);
+            server.pre_expired.set(expired);
+        }
+        let burst_ok = !(expired >= 4 && used < expired);
+        let is_burst = burst_ok && last != 0 && self.now - last < BURST;
         while pool.len() < server.ready.max(is_burst.into())
             && let Ok(spare) = self.start(server, Token::default())
         {
@@ -1046,23 +1216,26 @@ impl Core {
         });
         let mut problem = None;
         for is_last in [false, true] {
-            let mut best: Option<((u8, u64), Token, bool)> = None;
+            let mut best: Option<((u8, u64), Token, bool, bool)> = None;
             for &token in pool.iter() {
                 let Some(conn) = self.conns.get(token) else { continue };
                 let is_web = matches!(conn.kind, Kind::H1(_));
                 // Those that are not needed any more can end if always the same ones are used.
                 let load = if is_web { time.saturating_sub(conn.heard) } else { conn.load(now) };
-                let rank = (conn.distance(time), load);
+                let distance = conn.distance(time);
+                let rank = (distance, load);
+                let saturated =
+                    distance > 0 || conn.users() >= (conn.limit(http) / 4).max(4) || load >= 8 || !conn.out.is_empty();
                 if conn.users() < conn.limit(http) && best.is_none_or(|(least, ..)| rank < least) {
-                    best = Some((rank, token, is_web));
+                    best = Some((rank, token, is_web, saturated));
                 }
             }
             let one_more = match best {
                 None => true,
-                Some((_, _, true)) => false,
-                // If the number is not limited, there is only as much as needed.
-                Some(((distance, load), ..)) => {
-                    http.connections != usize::MAX && pool.len() < http.connections && load > u64::from(distance == 0)
+                Some((_, _, true, _)) => false,
+                // If the number is not limited, only open more when the best connection is saturated.
+                Some((_, _, false, saturated)) => {
+                    http.connections != usize::MAX && pool.len() < http.connections && saturated
                 }
             };
             if one_more && !is_last {
@@ -1072,7 +1245,7 @@ impl Core {
                 }
                 continue;
             }
-            if let Some((_, token, _)) = best {
+            if let Some((_, token, _, _)) = best {
                 self.on(token, |core, conn| {
                     conn.streams.flows += 1;
                     if !conn.is_open() {
@@ -1161,13 +1334,25 @@ impl Core {
 
     /// The server has sent something.
     pub fn hear_from(&mut self, conn: &mut Conn, count: usize) {
-        conn.heard = self.now + self.asleep;
+        let time = self.now + self.asleep;
+        conn.heard = time;
         conn.note_amount(count, self.now);
+        let own = conn.own_ip();
+        let is_h2 = matches!(conn.kind, Kind::H2(_));
+        if let Kind::H3(h3) = &mut conn.kind
+            && mem::take(&mut h3.beat_pending)
+            && time.saturating_sub(h3.beaten) <= 10_000
+        {
+            self.nat.record_ok(own, true);
+        }
         if mem::take(&mut conn.checking) {
+            if is_h2 {
+                self.nat.record_ok(own, false);
+            }
             conn.timer.deadline = 0;
             if mem::take(&mut conn.held) {
-                if matches!(conn.kind, Kind::H2(_)) && !conn.streams.list.is_empty() {
-                    conn.then = self.now + H2_BEAT;
+                if is_h2 && !conn.streams.list.is_empty() {
+                    conn.then = self.now + self.nat.interval(own, false);
                     conn.timer.wake = conn.then;
                     self.arm(&mut conn.timer, CONN, conn.token);
                 } else {
@@ -1175,9 +1360,8 @@ impl Core {
                 }
                 self.resume(conn);
             }
-        } else if matches!(conn.kind, Kind::H2(_)) && conn.is_open() && !conn.streams.list.is_empty() && conn.then == 0
-        {
-            conn.then = self.now + H2_BEAT;
+        } else if is_h2 && conn.is_open() && !conn.streams.list.is_empty() && conn.then == 0 {
+            conn.then = self.now + self.nat.interval(own, false);
             conn.timer.wake = conn.then;
             self.arm(&mut conn.timer, CONN, conn.token);
         }
@@ -1403,7 +1587,14 @@ impl Core {
             match self.try_address(&conn.server, address, conn.token, is_only) {
                 Ok(way) => {
                     tries.push(Try { address, began: self.now, way });
-                    conn.then = self.now + conn.server.delay;
+                    let stagger = if conn.server.delay_explicit {
+                        conn.server.delay
+                    } else if conn.server.time.get() > 0 {
+                        (conn.server.time.get() * 3 / 2).clamp(100, 600)
+                    } else {
+                        conn.server.delay
+                    };
+                    conn.then = self.now + stagger;
                 }
                 Err(error) => problem = Some(error.context(connecting(&conn.server, address))),
             }
@@ -1447,7 +1638,13 @@ impl Core {
         if let Some(carrier) = server.transport.http().and_then(|http| http.carrier.as_ref()) {
             let config = server.tls.as_ref().context("there is no HTTP/3 without TLS")?;
             let line = self.open_line(server, address, true)?;
-            let mut quic = Quic::open(line, config, carrier, Instant::now())?;
+            let cached = line.own_ip().and_then(|own| {
+                let boot = sys::time();
+                let mut cache = server.quic_cache.borrow_mut();
+                cache.retain(|&(_, _, _, at)| boot.saturating_sub(at) < QUIC_CACHE_TTL);
+                cache.iter().find(|&&(k, ..)| k == (own, address.ip())).map(|&(_, rtt, mtu, _)| (rtt, mtu))
+            });
+            let mut quic = Quic::open(line, config, carrier, cached, Instant::now())?;
             quic.watch(&self.epoll, data, false)?;
             return Ok(Way::Quic(Box::new(quic)));
         }
@@ -1501,7 +1698,9 @@ impl Core {
     pub fn open_line(&mut self, server: &Server, address: SocketAddr, is_quic: bool) -> Result<Line> {
         let (plan, seed) = (server.veils.as_ref(), self.dice());
         if server.via == Via::Net {
-            return Line::open(address, &server.options, plan, is_quic, seed, Instant::now());
+            let mut line = Line::open(address, &server.options, plan, is_quic, seed, Instant::now())?;
+            line.set_rtt_hint(server.time.get());
+            return Ok(line);
         }
         let (next, target) = self.way_through(server, address)?;
         Ok(Line::inside(address, self.carry_datagrams(next, target)?, plan, seed))
@@ -1574,8 +1773,13 @@ impl Core {
                         note!(Debug, "connected to {address} for {} after {time} ms", conn.server.tag);
                     }
                     let won = tries.swap_remove(at);
+                    let boot = sys::time();
+                    conn.server.best_ip.set(Some((address.ip(), boot)));
+                    conn.server.bad_ips.borrow_mut().retain(|&(ip, _)| ip != address.ip());
                     if !matches!(won.way, Way::Tcp(_, true)) {
-                        conn.server.time.set(self.now - won.began);
+                        let sample = self.now.saturating_sub(won.began).max(1);
+                        let prev = conn.server.time.get();
+                        conn.server.time.set(if prev == 0 { sample } else { (prev * 3 + sample) / 4 });
                     }
                     conn.address = Some(address.ip());
                     // That was enough.
@@ -1606,7 +1810,24 @@ impl Core {
                     // The words of the server speak for themselves.
                     let is_ours = error.is::<std::io::Error>();
                     problem = Some(if is_ours { error.context(connecting(&conn.server, address)) } else { error });
-                    tries.remove(at);
+                    let failed_try = tries.remove(at);
+                    if let Way::Quic(quic) = failed_try.way
+                        && quic.has_heard()
+                    {
+                        quic.line.fake_too_far();
+                    }
+                    let boot = sys::time();
+                    {
+                        let mut bad = conn.server.bad_ips.borrow_mut();
+                        bad.retain(|&(ip, at)| ip != address.ip() && boot.saturating_sub(at) < BAD_IP_TTL);
+                        if bad.len() >= BAD_IP_CAP {
+                            bad.remove(0);
+                        }
+                        bad.push((address.ip(), boot));
+                    }
+                    if conn.server.best_ip.get().is_some_and(|(ip, _)| ip == address.ip()) {
+                        conn.server.best_ip.set(None);
+                    }
                     // Who says no does not have to be asked again.
                     conn.addresses.retain(|ip| *ip != address.ip());
                     if conn.repeats == 0 {
@@ -1715,7 +1936,7 @@ impl Core {
         }
         let Some(ends) = ends_of(socket) else { return Ok(false) };
         note!(Debug, "{} has got the fake name, so there is another connection", server.tag);
-        server.distances.borrow_mut().is_too_far(ends, hops);
+        server.distances.borrow_mut().is_too_far(ends, hops, sys::time());
         conn.too_far += 1;
         ensure!(conn.too_far < TOO_FAR, "every fake name reaches the server");
         self.start_over(conn)?;
@@ -1802,17 +2023,24 @@ impl Core {
     pub fn secured(&mut self, conn: &mut Conn) -> Result<()> {
         (conn.phase, conn.then, conn.timer.wake) = (Phase::Ready, 0, 0);
         conn.heard = self.now + self.asleep;
+        if let Kind::H3(h3) = &conn.kind
+            && let Some(quic) = &h3.quic
+        {
+            save_quic_cache(&conn.server, quic);
+        }
         if conn.is_shared() {
             conn.phase = Phase::Open;
+            let own = conn.own_ip();
             match &mut conn.kind {
                 Kind::H1(_) => self.offer(conn),
                 Kind::H2(h2) => {
                     let family = conn.server.tls.as_ref().map_or("chrome", |tls| tls.look.family);
                     h2.stream_window = h2::stream_window_for(family);
+                    h2.conn_window = h2::conn_window_for(family);
                     h2::preface_for(&mut conn.control, family);
                     self.take_over(conn);
                     if !conn.streams.list.is_empty() {
-                        conn.then = self.now + H2_BEAT;
+                        conn.then = self.now + self.nat.interval(own, false);
                         conn.timer.wake = conn.then;
                         self.arm(&mut conn.timer, CONN, conn.token);
                     }
@@ -1947,7 +2175,7 @@ impl Core {
                 if conn.fooled > 0
                     && let Some(ends) = conn.socket.as_ref().and_then(ends_of)
                 {
-                    conn.server.distances.borrow_mut().doubt(ends);
+                    conn.server.distances.borrow_mut().doubt(ends, sys::time());
                 }
                 return Err(error);
             }
@@ -1970,6 +2198,9 @@ impl Core {
         match conn.phase {
             Phase::Handshake(_) if conn.bait.is_some() => self.fool(conn),
             Phase::Handshake(_) if conn.fooled > 0 && conn.heard == 0 => {
+                if let Some(ends) = conn.socket.as_ref().and_then(ends_of) {
+                    conn.server.distances.borrow_mut().nudge_up(ends, conn.fooled, sys::time());
+                }
                 bail!("the server says nothing after a fake name")
             }
             Phase::Handshake(_) if conn.heard == 0 && !conn.small => {
@@ -2019,15 +2250,16 @@ impl Core {
                     self.arm(&mut conn.timer, CONN, conn.token);
                 } else if matches!(conn.kind, Kind::H2(_)) {
                     let silent = (self.now + self.asleep).saturating_sub(conn.heard);
+                    let beat = self.nat.interval(conn.own_ip(), false);
                     if conn.is_open() && !conn.streams.list.is_empty() {
-                        if !conn.checking && silent >= H2_BEAT {
+                        if !conn.checking && silent >= beat {
                             conn.checking = true;
                             conn.asked = self.now;
                             conn.timer.deadline = self.now + SIGN_OF_LIFE;
                             h2::put(&mut conn.control, h2::PING, 0, 0, &[0; 8]);
                             let _ = self.flush_control(conn);
                         }
-                        conn.then = self.now + H2_BEAT;
+                        conn.then = self.now + beat;
                         conn.timer.wake = conn.then;
                         self.arm(&mut conn.timer, CONN, conn.token);
                     } else {
@@ -2062,6 +2294,23 @@ impl Core {
             note!(Warning, "no connection to {} after {time:.1} s: {why:#}", conn.server.tag);
             // Then it makes no sense to open more of them in advance.
             conn.server.last.set(0);
+        }
+        if !conn.is_shared() && conn.flow == Token::default() && matches!(conn.phase, Phase::Ready) {
+            conn.server.pre_expired.set(conn.server.pre_expired.get().saturating_add(1));
+        }
+        if conn.has_begun() {
+            if let Kind::H3(h3) = &conn.kind
+                && let Some(quic) = &h3.quic
+            {
+                save_quic_cache(&conn.server, quic);
+            }
+            if !conn.ended && conn.heard > 0 {
+                let is_udp = matches!(conn.kind, Kind::H3(_));
+                if conn.checking || (is_udp && !conn.streams.list.is_empty()) {
+                    let silence = (self.now + self.asleep).saturating_sub(conn.heard);
+                    self.nat.record_drop(conn.own_ip(), is_udp, silence);
+                }
+            }
         }
         if !conn.has_begun() {
             self.doubt(&conn.server, conn.since, true);
@@ -2284,5 +2533,34 @@ mod tests {
             assert_eq!((streams.find(1 + step), streams.remove(1 + step), streams.find(0)), (None, None, None));
             assert_eq!(streams.find(1 + 2 * step), Some((one, Role::Upload)));
         }
+    }
+
+    #[test]
+    fn nat_learner_adapts_udp_and_tcp_lifetimes() {
+        let mut nat = NatLearner::default();
+        let ip = Some(IpAddr::from([10, 1, 2, 3]));
+        assert_eq!(nat.interval(ip, true), NAT_UDP_DEFAULT);
+        assert_eq!(nat.interval(ip, false), H2_BEAT);
+
+        // 3 good pings ramp UDP up by 5s.
+        nat.record_ok(ip, true);
+        nat.record_ok(ip, true);
+        assert_eq!(nat.interval(ip, true), NAT_UDP_DEFAULT);
+        nat.record_ok(ip, true);
+        assert_eq!(nat.interval(ip, true), NAT_UDP_DEFAULT + NAT_UDP_STEP);
+
+        // Drop at 40s sets ceiling=40s and cuts interval to 75% (30s).
+        nat.record_drop(ip, true, 40_000);
+        assert_eq!(nat.interval(ip, true), 30_000);
+
+        // Ramping stays strictly below the 40s ceiling.
+        for _ in 0..9 {
+            nat.record_ok(ip, true);
+        }
+        assert!(nat.interval(ip, true) < 40_000);
+
+        // Network change clears learned state back to defaults.
+        nat.clear();
+        assert_eq!(nat.interval(ip, true), NAT_UDP_DEFAULT);
     }
 }

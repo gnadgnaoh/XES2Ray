@@ -128,12 +128,23 @@ struct Lure {
     /// What we are called there, but for our real connection.
     ours: Vec<[u8; 8]>,
     is_answered: bool,
+    last_ends: Option<(IpAddr, IpAddr)>,
+    last_hops: Option<u8>,
+    rtt_hint: u64,
 }
 
 impl Lure {
     fn new(options: &Options) -> Box<Self> {
         let options = options.clone();
-        Box::new(Self { options, search: None, ours: Vec::new(), is_answered: false })
+        Box::new(Self {
+            options,
+            search: None,
+            ours: Vec::new(),
+            is_answered: false,
+            last_ends: None,
+            last_hops: None,
+            rtt_hint: 0,
+        })
     }
 }
 
@@ -378,15 +389,18 @@ impl Line {
         let place = to.and_then(SockAddr::as_socket).unwrap_or(self.address);
         let nobody = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0);
         let own = socket.local_addr().ok().and_then(|own| own.as_socket()).unwrap_or(nobody);
-        let (ends, time) = ((own.ip(), place.ip()), millis(now));
+        let (ends, time, boot) = ((own.ip(), place.ip()), millis(now), sys::time());
         // Only the network counts hops and sums.
         let way = if self.is_inside { Way::Whole } else { fake.way };
         let mut hops = None;
         if way == Way::Short {
-            let known = fake.hops.map(Some).or_else(|| fake.known.borrow_mut().get(ends, time));
+            let wrong = fake.known.borrow_mut().is_wrong(ends, boot);
+            let known = fake.hops.filter(|_| !wrong).map(Some).or_else(|| fake.known.borrow_mut().get(ends, boot));
             let found = known.or_else(|| {
                 let search = lure.search.get_or_insert_with(|| Search::new(own, place));
-                let found = match search.step(&lure.options, PATIENCE, time) {
+                let search_patience =
+                    if lure.rtt_hint > 0 { (2 * lure.rtt_hint + 80).clamp(250, 1_200) } else { PATIENCE };
+                let found = match search.step(&lure.options, search_patience, time) {
                     Ok(false) => return None,
                     Ok(true) => search.found(),
                     Err(error) => {
@@ -394,7 +408,7 @@ impl Line {
                         None
                     }
                 };
-                fake.known.borrow_mut().put(ends, found, time);
+                fake.known.borrow_mut().put(ends, found, boot);
                 Some(found)
             });
             let Some(found) = found else {
@@ -402,10 +416,12 @@ impl Line {
                 return Ok(false);
             };
             lure.search = None;
-            let found = fake.known.borrow().choose(ends, found);
+            let found = fake.known.borrow_mut().choose(ends, found, boot);
             if found == 0 {
                 return Err(io::Error::other(format!("{place} is too near for a fake name by ttl")));
             }
+            lure.last_ends = Some(ends);
+            lure.last_hops = Some(found);
             hops = Some(found);
         }
         let mut say = || -> Result<bool> {
@@ -566,6 +582,41 @@ impl Line {
         } else {
             let _ = sys::set(&self.end.socket, libc::SOL_IP, libc::IP_MTU_DISCOVER, &libc::IP_PMTUDISC_DONT);
         }
+    }
+
+    /// Provides an RTT hint for tuning fakequic TTL probe patience.
+    pub fn set_rtt_hint(&mut self, rtt_ms: u64) {
+        if let Some(lure) = &mut self.lure {
+            lure.rtt_hint = rtt_ms;
+        }
+    }
+
+    /// Marks the last fakequic TTL guess as too far when a handshake fails after hearing packets.
+    pub fn fake_too_far(&self) {
+        let (Some(veils), Some(lure)) = (&self.veils, &self.lure) else { return };
+        let Some(fake) = &veils.plan().fake else { return };
+        if let (Some(ends), Some(hops)) = (lure.last_ends, lure.last_hops) {
+            fake.known.borrow_mut().is_too_far(ends, hops, sys::time());
+        }
+    }
+
+    /// The local IP currently bound by this line's socket.
+    pub fn own_ip(&self) -> Option<IpAddr> {
+        self.end.socket.local_addr().ok().and_then(|a| a.as_socket()).map(|a| a.ip())
+    }
+
+    /// Zero-packet kernel FIB check verifying that this socket's local IP still owns the route to the peer.
+    pub fn is_routed(&self) -> bool {
+        if self.is_inside {
+            return true;
+        }
+        let Some(own) = self.own_ip() else { return false };
+        let to = self.end.to.as_ref().and_then(SockAddr::as_socket).unwrap_or(self.address);
+        let Ok(probe) = datagram_socket(to.is_ipv6(), &self.options) else { return true };
+        if probe.connect(&to.into()).is_err() {
+            return false;
+        }
+        probe.local_addr().ok().and_then(|a| a.as_socket()).is_some_and(|a| a.ip() == own)
     }
 
     /// Whether this phone still has the address from which the datagrams come.

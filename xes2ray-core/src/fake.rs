@@ -326,60 +326,101 @@ pub enum Next {
     Go(Vec<u8>),
 }
 
-/// How far servers are away, by both ends of a connection, and since when that is known.
+/// How far servers are away, by both ends of a connection, and until when that is known.
 pub struct Distances {
     list: Vec<((IpAddr, IpAddr), Option<u8>, u64)>,
-    is_wrong: bool,
+    wrong: Vec<((IpAddr, IpAddr), u64)>,
     /// What to take for a distance that nobody knows.
     guess: u8,
-    /// More were too many, per pair of addresses.
-    most: Vec<((IpAddr, IpAddr), u8)>,
+    /// More were too many, per pair of addresses, with expiry.
+    most: Vec<((IpAddr, IpAddr), u8, u64)>,
+    /// How many consecutive times distance search returned None per endpoint pair.
+    unknown_tries: Vec<((IpAddr, IpAddr), u8)>,
 }
 
 impl Default for Distances {
     fn default() -> Self {
-        Self { list: Vec::new(), is_wrong: false, guess: GUESS, most: Vec::new() }
+        Self { list: Vec::new(), wrong: Vec::new(), guess: GUESS, most: Vec::new(), unknown_tries: Vec::new() }
     }
 }
 
 /// Milliseconds for which a distance is good.
 const FRESH: u64 = 3_600_000;
-/// The same if nobody has found out.
+/// The same if nobody has found out (base for exponential backoff).
 const UNKNOWN: u64 = 30_000;
+const UNKNOWN_MAX: u64 = 1_800_000;
 
 impl Distances {
     pub fn get(&mut self, ends: (IpAddr, IpAddr), now: u64) -> Option<Option<u8>> {
-        self.list.retain(|(_, hops, since)| now < since + if hops.is_some() { FRESH } else { UNKNOWN });
+        self.list.retain(|&(_, _, until)| now < until);
         self.list.iter().find(|(other, ..)| *other == ends).map(|(_, hops, _)| *hops)
     }
 
     pub fn put(&mut self, ends: (IpAddr, IpAddr), hops: Option<u8>, now: u64) {
         self.list.retain(|(other, ..)| *other != ends);
-        self.list.push((ends, hops, now));
-        // On another day the way there is about as long.
-        if let Some(hops) = hops.filter(|hops| *hops > 0 && *hops <= USUAL) {
-            self.guess = hops;
-        }
+        let until = match hops {
+            Some(hops) => {
+                self.unknown_tries.retain(|&(other, _)| other != ends);
+                // On another day the way there is about as long.
+                if hops > 0 && hops <= USUAL {
+                    self.guess = hops;
+                }
+                now.saturating_add(FRESH)
+            }
+            None => {
+                let tries = match self.unknown_tries.iter().position(|&(other, _)| other == ends) {
+                    Some(at) => {
+                        let (_, prev) = self.unknown_tries.remove(at);
+                        prev
+                    }
+                    None => 0,
+                };
+                let ttl = (UNKNOWN.saturating_mul(1u64 << tries.min(6))).min(UNKNOWN_MAX);
+                if self.unknown_tries.len() >= 64 {
+                    self.unknown_tries.remove(0);
+                }
+                self.unknown_tries.push((ends, tries.saturating_add(1)));
+                now.saturating_add(ttl)
+            }
+        };
+        self.list.push((ends, hops, until));
+    }
+
+    /// Whether the user-specified or cached distance was doubted for this endpoint pair.
+    pub fn is_wrong(&mut self, ends: (IpAddr, IpAddr), now: u64) -> bool {
+        self.wrong.retain(|&(_, until)| now < until);
+        self.wrong.iter().any(|&(other, _)| other == ends)
     }
 
     /// After how many routers our packet ends.
-    pub fn choose(&self, ends: (IpAddr, IpAddr), known: Option<u8>) -> u8 {
-        let limit = self.most.iter().find(|(other, _)| *other == ends).map_or(u8::MAX, |(_, most)| *most);
+    pub fn choose(&mut self, ends: (IpAddr, IpAddr), known: Option<u8>, now: u64) -> u8 {
+        self.most.retain(|&(_, _, until)| now < until);
+        let limit = self.most.iter().find(|&&(other, _, _)| other == ends).map_or(u8::MAX, |&(_, most, _)| most);
         known.unwrap_or(self.guess).min(limit)
     }
 
     /// Perhaps our packet has reached the server, so nothing of what is known about it is sure, not even what the
     /// user says.
-    pub fn doubt(&mut self, ends: (IpAddr, IpAddr)) {
+    pub fn doubt(&mut self, ends: (IpAddr, IpAddr), now: u64) {
         self.list.retain(|(other, ..)| *other != ends);
-        self.is_wrong = true;
+        self.wrong.retain(|&(other, _)| other != ends);
+        self.wrong.push((ends, now.saturating_add(FRESH)));
     }
 
     /// It has done so after so many routers.
-    pub fn is_too_far(&mut self, ends: (IpAddr, IpAddr), hops: u8) {
-        self.doubt(ends);
-        self.most.retain(|(other, _)| *other != ends);
-        self.most.push((ends, hops.saturating_sub(1)));
+    pub fn is_too_far(&mut self, ends: (IpAddr, IpAddr), hops: u8, now: u64) {
+        self.doubt(ends, now);
+        self.most.retain(|&(other, _, _)| other != ends);
+        self.most.push((ends, hops.saturating_sub(1), now.saturating_add(FRESH)));
+    }
+
+    /// Nudges the TTL guess up by 1 hop after a silent timeout, staying within any known upper bound.
+    pub fn nudge_up(&mut self, ends: (IpAddr, IpAddr), hops: u8, now: u64) {
+        self.most.retain(|&(_, _, until)| now < until);
+        let limit = self.most.iter().find(|&&(other, _, _)| other == ends).map_or(u8::MAX, |&(_, most, _)| most);
+        if hops < USUAL && hops + 1 <= limit {
+            self.put(ends, Some(hops + 1), now);
+        }
     }
 }
 
@@ -450,9 +491,12 @@ impl Bait {
             Step::Search(search) => match search.step(options, patience, now) {
                 Ok(false) => Ok(Next::Wait(now + 3)),
                 Ok(true) => {
+                    let boot = sys::time();
                     let hops = search.found();
-                    distances.put(self.ends(), hops, now);
-                    self.shorten(plan, socket, distances.choose(self.ends(), hops), now)
+                    let ends = self.ends();
+                    distances.put(ends, hops, boot);
+                    let chosen = distances.choose(ends, hops, boot);
+                    self.shorten(plan, socket, chosen, now)
                 }
                 Err(error) => Err(error.context("asking how far the server is")),
             },
@@ -509,8 +553,14 @@ impl Bait {
 
     /// Does it with a packet that ends its way before the server, once it is known how far that is.
     fn stop_short(&mut self, plan: &Plan, socket: &Socket, distances: &mut Distances, now: u64) -> Result<Next> {
-        match plan.hops.filter(|_| !distances.is_wrong).map(Some).or_else(|| distances.get(self.ends(), now)) {
-            Some(hops) => self.shorten(plan, socket, distances.choose(self.ends(), hops), now),
+        let boot = sys::time();
+        let ends = self.ends();
+        let wrong = distances.is_wrong(ends, boot);
+        match plan.hops.filter(|_| !wrong).map(Some).or_else(|| distances.get(ends, boot)) {
+            Some(hops) => {
+                let chosen = distances.choose(ends, hops, boot);
+                self.shorten(plan, socket, chosen, now)
+            }
             None => {
                 self.step = Step::Search(Search::new(self.own, self.peer));
                 Ok(Next::Wait(now))
@@ -769,19 +819,45 @@ mod tests {
         let other = (IpAddr::from([10, 0, 0, 1]), IpAddr::from([10, 0, 0, 3]));
         let mut distances = Distances::default();
         distances.put(ends, None, 0);
-        assert_eq!((distances.get(ends, 0), distances.choose(ends, None)), (Some(None), GUESS));
+        assert_eq!((distances.get(ends, 0), distances.choose(ends, None, 0)), (Some(None), GUESS));
         // Soon someone asks again.
         assert_eq!(distances.get(ends, UNKNOWN), None);
         distances.put(ends, Some(9), 0);
-        assert_eq!((distances.get(ends, UNKNOWN), distances.choose(ends, None)), (Some(Some(9)), 9));
+        assert_eq!((distances.get(ends, UNKNOWN), distances.choose(ends, None, UNKNOWN)), (Some(Some(9)), 9));
         // What cannot be right is no example for others, and a guess that went too far is not made again for it.
         distances.put(ends, Some(24), 0);
-        assert_eq!(distances.choose(ends, None), 9);
-        distances.is_too_far(ends, 9);
+        assert_eq!(distances.choose(ends, None, 0), 9);
+        distances.is_too_far(ends, 9, 0);
         assert_eq!(
-            (distances.get(ends, 0), distances.choose(ends, None), distances.choose(ends, Some(9))),
+            (distances.get(ends, 0), distances.choose(ends, None, 0), distances.choose(ends, Some(9), 0)),
             (None, 8, 8)
         );
-        assert_eq!(distances.choose(other, Some(12)), 12);
+        assert_eq!(distances.choose(other, Some(12), 0), 12);
+    }
+
+    #[test]
+    fn unknown_backoff_wrong_scope_and_nudge_up() {
+        let ends = (IpAddr::from([10, 0, 0, 1]), IpAddr::from([10, 0, 0, 2]));
+        let other = (IpAddr::from([10, 0, 0, 1]), IpAddr::from([10, 0, 0, 3]));
+        let mut distances = Distances::default();
+        // Exponential backoff on repeated None results: 30s -> 60s -> 120s.
+        distances.put(ends, None, 0);
+        assert_eq!(distances.get(ends, UNKNOWN), None);
+        distances.put(ends, None, UNKNOWN);
+        assert_eq!(distances.get(ends, UNKNOWN + UNKNOWN - 1), Some(None));
+        assert_eq!(distances.get(ends, UNKNOWN + 2 * UNKNOWN), None);
+
+        // `is_wrong` is scoped per endpoint pair and expires after FRESH.
+        distances.doubt(ends, 1_000);
+        assert!(distances.is_wrong(ends, 2_000));
+        assert!(!distances.is_wrong(other, 2_000));
+        assert!(!distances.is_wrong(ends, 1_000 + FRESH));
+
+        // `nudge_up` steps up by 1 but respects `most`.
+        distances.nudge_up(ends, 7, 2_000);
+        assert_eq!(distances.get(ends, 2_000), Some(Some(8)));
+        distances.is_too_far(ends, 9, 3_000);
+        distances.nudge_up(ends, 8, 3_000);
+        assert_eq!(distances.get(ends, 3_000), None);
     }
 }

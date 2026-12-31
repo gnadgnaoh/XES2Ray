@@ -225,13 +225,51 @@ pub enum Mode {
     Grpc,
 }
 
+/// Parameters used to rebuild a `quinn_proto::TransportConfig` when cached RTT/MTU values exist.
+struct TransportSpec {
+    all: u32,
+    each: u32,
+    idle: Duration,
+    gso: bool,
+    mtu_upper: Option<u16>,
+    congestion: Arc<dyn ControllerFactory + Send + Sync>,
+}
+
+impl TransportSpec {
+    fn build(&self, initial_rtt: Duration, initial_mtu: Option<u16>) -> Result<Arc<TransportConfig>> {
+        let mut made = TransportConfig::default();
+        made.max_concurrent_bidi_streams(0u32.into())
+            .max_concurrent_uni_streams(103u32.into())
+            .stream_receive_window(VarInt::from_u32(self.each))
+            .receive_window(VarInt::from_u32(self.all))
+            .send_window(LEAST_ROOM)
+            .max_idle_timeout(Some(self.idle.try_into()?))
+            .initial_rtt(initial_rtt)
+            .allow_spin(false)
+            .datagram_receive_buffer_size(None)
+            .enable_segmentation_offload(self.gso);
+        if let Some(mtu) = initial_mtu {
+            made.initial_mtu(mtu);
+        }
+        made.mtu_discovery_config(self.mtu_upper.map(|upper| {
+            let mut looks = MtuDiscoveryConfig::default();
+            looks.upper_bound(upper);
+            looks
+        }));
+        made.congestion_controller_factory(self.congestion.clone());
+        Ok(Arc::new(made))
+    }
+}
+
 /// What requests need that go over HTTP/3.
 pub struct Carrier {
     pub transport: Arc<TransportConfig>,
+    spec: TransportSpec,
     /// After this time without a word a connection is over.
     pub idle: Duration,
     /// Milliseconds for which a connection with requests may be quiet.
     pub beat: u64,
+    pub beat_explicit: bool,
     /// How much the server may send on all streams and on one of them before somebody takes it.
     pub windows: (u64, u64),
     /// The name of the host, and the fields that are the same in all requests.
@@ -246,6 +284,15 @@ impl Carrier {
     /// together.
     pub fn most(&self) -> usize {
         if self.login.is_some() { PLAIN_STREAMS } else { STREAMS }
+    }
+
+    /// Returns a `TransportConfig` seeded with cached `(rtt_ms, mtu)` when available.
+    pub fn transport_for(&self, cached: Option<(u64, u16)>) -> Arc<TransportConfig> {
+        let Some((rtt_ms, mtu)) = cached else { return self.transport.clone() };
+        let rtt = Duration::from_millis(rtt_ms.clamp(20, 1_000));
+        let max_mtu = self.spec.mtu_upper.unwrap_or(1452);
+        let mtu = mtu.clamp(1200, max_mtu.max(1200));
+        self.spec.build(rtt, Some(mtu)).unwrap_or_else(|_| self.transport.clone())
     }
 }
 
@@ -439,6 +486,12 @@ pub struct Server {
     pub most: Cell<usize>,
     /// How many milliseconds it took to reach it for the last time.
     pub time: Cell<u64>,
+    pub best_ip: Cell<Option<(IpAddr, u64)>>,
+    pub bad_ips: RefCell<Vec<(IpAddr, u64)>>,
+    pub delay_explicit: bool,
+    pub pre_used: Cell<u32>,
+    pub pre_expired: Cell<u32>,
+    pub quic_cache: RefCell<Vec<((IpAddr, IpAddr), u64, u16, u64)>>,
 }
 
 /// Where a DNS server is.
@@ -1076,6 +1129,12 @@ fn server(outbound: &Value) -> Result<Server> {
         good: Cell::default(),
         most: Cell::new(most),
         time: Cell::default(),
+        best_ip: Cell::default(),
+        bad_ips: RefCell::default(),
+        delay_explicit: !eyes["tryDelayMs"].is_null(),
+        pre_used: Cell::default(),
+        pre_expired: Cell::default(),
+        quic_cache: RefCell::default(),
     })
 }
 
@@ -1345,23 +1404,6 @@ fn quic((params, growth): (&Value, Option<usize>), auth: Option<&str>) -> Result
     let each = window("initStreamReceiveWindow", "maxStreamReceiveWindow", usual.1)?;
     let idle = amount("maxIdleTimeout", if is_plain { 30 } else { 300 })?.clamp(4, 600);
     let idle = Duration::from_secs(idle);
-    let mut made = TransportConfig::default();
-    made.max_concurrent_bidi_streams(0u32.into())
-        .max_concurrent_uni_streams(103u32.into())
-        .stream_receive_window(VarInt::from_u32(each))
-        .receive_window(VarInt::from_u32(all))
-        .send_window(LEAST_ROOM)
-        .max_idle_timeout(Some(idle.try_into()?))
-        // Until it is known, as in Chrome. If the first packet is lost, it is sent again after three times that.
-        .initial_rtt(Duration::from_millis(100))
-        .allow_spin(false)
-        .datagram_receive_buffer_size(None)
-        .enable_segmentation_offload(params["disableGSO"] != true);
-    made.mtu_discovery_config(growth.filter(|_| params["disablePathMTUDiscovery"] != true).map(|growth| {
-        let mut looks = MtuDiscoveryConfig::default();
-        looks.upper_bound(1452usize.saturating_sub(growth).max(1200) as u16);
-        looks
-    }));
     let usual: Arc<dyn ControllerFactory + Send + Sync> = if way == "reno" {
         Arc::new(NewRenoConfig::default())
     } else {
@@ -1372,15 +1414,23 @@ fn quic((params, growth): (&Value, Option<usize>), auth: Option<&str>) -> Result
         Arc::new(bbr)
     };
     let makes_up = params["brutalDisableLossCompensation"] != true;
-    made.congestion_controller_factory(if first.max(then) > 0 {
+    let congestion: Arc<dyn ControllerFactory + Send + Sync> = if first.max(then) > 0 {
         Arc::new(pace::Factory { usual, wanted: first, makes_up })
     } else {
         usual
-    });
+    };
+    let mtu_upper = growth
+        .filter(|_| params["disablePathMTUDiscovery"] != true)
+        .map(|growth| 1452usize.saturating_sub(growth).max(1200) as u16);
+    let spec = TransportSpec { all, each, idle, gso: params["disableGSO"] != true, mtu_upper, congestion };
+    let transport = spec.build(Duration::from_millis(100), None)?;
+    let beat_explicit = number(&params["keepAlivePeriod"], 0)? > 0;
     Ok(Carrier {
-        transport: Arc::new(made),
+        transport,
+        spec,
         idle,
         beat: amount("keepAlivePeriod", 10)?.clamp(2, 60) * 1000,
+        beat_explicit,
         windows: (all.into(), each.into()),
         authority: Vec::new(),
         constant: Vec::new(),

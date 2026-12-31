@@ -467,7 +467,7 @@ impl Core {
             Frame::Data { stream, part: data, counted, last } => {
                 let h2 = conn.h2();
                 h2.arrived += counted;
-                if h2.arrived >= h2::CONNECTION_WINDOW / 2 {
+                if h2.arrived >= h2.conn_window / 2 {
                     let arrived = mem::take(&mut h2.arrived);
                     h2::allow(&mut conn.control, 0, arrived);
                 }
@@ -672,7 +672,7 @@ impl Core {
         let Some((flow, role)) = conn.remove(stream) else { return };
         self.serve(conn, flow, |core, conn, flow| match role {
             Role::Upload => {
-                flow.confirm(conn.token, stream);
+                flow.confirm(conn.token, stream, core.now);
                 if flow.waiting && flow.lane != conn.token {
                     core.again.push((FLOW, flow.token));
                 }

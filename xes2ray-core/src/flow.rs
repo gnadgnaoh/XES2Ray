@@ -151,10 +151,13 @@ pub struct Flow {
     pub taken: i64,
     /// How much the server takes on the stream with the upload.
     pub window: i64,
+    /// Current HTTP/2 stream receive window for BDP auto-tuning (0 = connection default).
+    pub h2_window: u32,
     pub session: [u8; 16],
     /// The number of the next part of the upload, if that goes in requests of their own, and those before it.
     pub number: u32,
     pub posts: VecDeque<Post>,
+    pub post_rtt: u64,
     pub next: u64,
     pub since: u64,
     pub last: u64,
@@ -222,9 +225,11 @@ impl Flow {
             kept: Vec::new(),
             taken: 0,
             window: 0,
+            h2_window: 0,
             session: [0; 16],
             number: 0,
             posts: VecDeque::new(),
+            post_rtt: 0,
             next: 0,
             since: now,
             last: now,
@@ -282,8 +287,12 @@ impl Flow {
     }
 
     /// The server has got a part of the upload.
-    pub fn confirm(&mut self, conn: Token, stream: u32) {
+    pub fn confirm(&mut self, conn: Token, stream: u32, now: u64) {
         if let Some(post) = self.post_at(conn, stream) {
+            if post.sent_at > 0 {
+                let rtt = now.saturating_sub(post.sent_at).clamp(1, 5_000);
+                self.post_rtt = if self.post_rtt == 0 { rtt } else { (self.post_rtt * 3 + rtt) / 4 };
+            }
             (post.place, post.words) = (None, None);
         }
         while self.posts.front().is_some_and(Post::is_done) {
@@ -300,11 +309,14 @@ impl Flow {
     }
 
     /// The next part of the upload is on its way, or an earlier one once more.
-    pub fn posted(&mut self, conn: Token, stream: u32) {
+    pub fn posted(&mut self, conn: Token, stream: u32, now: u64) {
         let (number, place) = (self.number, Some((conn, stream)));
         match self.posts.iter_mut().find(|post| post.number == number) {
-            Some(post) => post.place = place,
-            None => self.posts.push_back(Post { number, place, words: None, tries: 0 }),
+            Some(post) => {
+                post.place = place;
+                post.sent_at = now;
+            }
+            None => self.posts.push_back(Post { number, place, words: None, tries: 0, sent_at: now }),
         }
         self.number += 1;
     }
@@ -1037,7 +1049,7 @@ impl Core {
         };
         (flow.conn, flow.lane) = (Token::default(), Token::default());
         (flow.started, flow.waiting, flow.readable) = (false, false, true);
-        (flow.stream, flow.upload, flow.window, flow.taken) = (0, 0, 0, 0);
+        (flow.stream, flow.upload, flow.window, flow.h2_window, flow.taken) = (0, 0, 0, 0, 0);
         (flow.number, flow.next) = (0, 0);
         flow.posts.clear();
         Ok(())
@@ -1237,20 +1249,20 @@ mod tests {
         let mut flow = Flow::new(Token::default(), Near::Names(0), 0, nobody, target, 0);
         let (one, other, store) = (Token::fixed(1), Token::fixed(2), Rc::default());
         for (stream, words) in [(1, "first"), (3, "second"), (5, "third")] {
-            flow.posted(one, stream);
+            flow.posted(one, stream, 0);
             flow.remember(Words::keep(words.into(), &store));
         }
         assert_eq!((flow.number, flow.lost()), (3, None));
 
         // Those behind it stay where they are, and may be confirmed before it is said again.
         assert!(flow.lose(one, 3, 2) && !flow.lose(one, 3, 2));
-        flow.confirm(one, 1);
-        flow.confirm(one, 5);
+        flow.confirm(one, 1, 0);
+        flow.confirm(one, 5, 0);
         assert_eq!((flow.lost(), flow.posts.len()), (Some((1, 6)), 2));
         for (conn, stream) in [(other, 1), (one, 7)] {
             assert_eq!((&flow.recall(1)[..], flow.lost()), (&b"second"[..], None));
             let next = mem::replace(&mut flow.number, 1);
-            flow.posted(conn, stream);
+            flow.posted(conn, stream, 0);
             flow.remember(Words::keep("second".into(), &store));
             flow.number = next;
             let is_last = conn == one;

@@ -83,6 +83,12 @@ pub fn server(place: &Site, path: &str, is_secret: bool, via: Via, options: &Opt
         good: Cell::default(),
         most: Cell::new(STREAMS),
         time: Cell::default(),
+        best_ip: Cell::default(),
+        bad_ips: RefCell::default(),
+        delay_explicit: false,
+        pre_used: Cell::default(),
+        pre_expired: Cell::default(),
+        quic_cache: RefCell::default(),
     })
 }
 

@@ -117,6 +117,8 @@ pub struct Post {
     pub words: Option<Words>,
     /// How often it was lost.
     pub tries: u8,
+    /// Monotonic time in milliseconds when this part was sent.
+    pub sent_at: u64,
 }
 
 impl Post {

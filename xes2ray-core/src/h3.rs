@@ -183,7 +183,9 @@ pub struct H3 {
     /// How long it may be quiet as long as there are requests, and when the server was asked for a sign of
     /// life for the last time.
     pub beat: u64,
+    pub beat_explicit: bool,
     beaten: u64,
+    pub beat_pending: bool,
     /// How many [fillers](FILLER) the server has got, and what there was no room for of the last one.
     fillers: u16,
     filler: Bytes,
@@ -212,7 +214,9 @@ impl H3 {
             readable: Vec::new(),
             hears: false,
             beat: carrier.beat,
+            beat_explicit: carrier.beat_explicit,
             beaten: 0,
+            beat_pending: false,
             fillers: 0,
             filler: Bytes::new(),
             windows: carrier.windows,
@@ -652,13 +656,20 @@ impl Core {
         let (now, time, token) = (Instant::now(), self.now + self.asleep, conn.token);
         let (is_used, heard, then) = (!conn.streams.list.is_empty(), conn.heard, conn.then);
         let is_sure = !conn.held && conn.is_open();
+        let own_ip = conn.own_ip();
+        let learned_beat = self.nat.interval(own_ip, true);
         let h3 = conn.h3();
+        if !h3.beat_explicit {
+            let server_idle = h3.quic.as_ref().map_or(0, |q| q.idle());
+            h3.beat = if server_idle > 0 { learned_beat.min((server_idle / 2).max(1)) } else { learned_beat };
+        }
         let is_quiet = is_used && time >= heard.max(h3.beaten) + h3.beat;
         let quic = h3.quic.as_mut().context(GONE)?;
         if is_quiet {
             // Whoever is on the way must not forget the connection.
             quic.ping();
             h3.beaten = time;
+            h3.beat_pending = true;
         }
         if quic.flush(now, &mut self.front)? {
             self.again.push((CONN, token));
