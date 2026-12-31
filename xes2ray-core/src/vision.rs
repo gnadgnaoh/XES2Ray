@@ -52,7 +52,15 @@ struct Filter {
 impl Filter {
     /// The app says something.
     fn look_up(&mut self, data: &[u8]) {
-        if self.left_up <= 0 || data.is_empty() {
+        if self.left_up <= 0 {
+            return;
+        }
+        self.left_up -= 1;
+        if data.is_empty() {
+            return;
+        }
+        if self.up_len == 0 && data.len() >= 6 {
+            self.is_tls |= matches!(data, [tls::HANDSHAKE, 3, _, _, _, 1, ..]);
             return;
         }
         let need = self.up_buf.len() - self.up_len;
@@ -61,12 +69,9 @@ impl Filter {
         self.up_len += take;
         if self.up_len >= 6 {
             self.is_tls |= matches!(self.up_buf, [tls::HANDSHAKE, 3, _, _, _, 1]);
-            self.left_up = 0;
-        } else {
-            self.left_up -= 1;
-            if self.up_buf[0] != tls::HANDSHAKE || self.up_len >= 2 && self.up_buf[1] != 3 {
-                self.up_len = 0;
-            }
+            self.up_len = 0;
+        } else if self.up_buf[0] != tls::HANDSHAKE || self.up_len >= 2 && self.up_buf[1] != 3 {
+            self.up_len = 0;
         }
     }
 

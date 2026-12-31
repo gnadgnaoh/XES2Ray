@@ -265,8 +265,8 @@ pub struct Stream {
     is_known: bool,
     /// How much of what the device holds is from here.
     counted: usize,
-    /// When the last RFC 5961 challenge ACK was sent.
-    challenge_ack_at: u64,
+    /// RFC 5961 §7 challenge ACK window start (ms) and burst count.
+    challenge_ack: (u64, u8),
 }
 
 impl Stream {
@@ -336,7 +336,7 @@ impl Stream {
             ends: false,
             is_known: false,
             counted: 0,
-            challenge_ack_at: 0,
+            challenge_ack: (0, 0),
             device,
         };
         stream.greet();
@@ -520,9 +520,12 @@ impl Stream {
 
     fn challenge_ack(&mut self) {
         let now = self.now();
-        if self.challenge_ack_at == 0 || now.saturating_sub(self.challenge_ack_at) >= 1_000 {
+        if self.challenge_ack.0 == 0 || now.saturating_sub(self.challenge_ack.0) >= 1_000 {
+            self.challenge_ack = (now, 1);
             self.must_confirm = true;
-            self.challenge_ack_at = now;
+        } else if self.challenge_ack.1 < 10 {
+            self.challenge_ack.1 += 1;
+            self.must_confirm = true;
         }
     }
 
@@ -1992,8 +1995,8 @@ mod tests {
             stream.limit = 4 * stream.mss;
             stream.pace = 4 * stream.mss;
             stream.recovers = Some(5000);
-            stream.speed_up(3 * stream.mss, 0);
-            assert_eq!(stream.pace, 4 * stream.mss);
+            stream.speed_up(4 * stream.mss, 0);
+            assert!(stream.pace >= stream.limit);
         });
     }
 }

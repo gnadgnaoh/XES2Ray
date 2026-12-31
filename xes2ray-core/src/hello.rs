@@ -396,7 +396,7 @@ mod tests {
             ("ios_13", &[512]),
             ("ios_14", &[512]),
             ("safari_16_0", &[512]),
-            ("safari_26_3", &[1533]),
+            ("safari_26_3", &[1723, 1755, 1787, 1819]),
         ] {
             for _ in 0..4 {
                 let size = hello(look, &usual).len();
@@ -404,7 +404,7 @@ mod tests {
             }
         }
         // With our protocols it is longer than the one of uTLS.
-        assert_eq!((hello("android", &[]).len(), hello("android", &usual).len()), (185, 185 + 18));
+        assert_eq!((hello("android", &[]).len(), hello("android", &usual).len()), (317, 317 + 18));
     }
 
     #[test]

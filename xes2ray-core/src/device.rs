@@ -143,6 +143,9 @@ impl Device {
         if self.is_full() {
             return tcp::NARROW;
         }
+        if self.cuts {
+            return tcp::WINDOW;
+        }
         let (now, before) = self.count_talkers();
         (QUEUE * self.mtu / now.max(before).max(1)).clamp(tcp::NARROW, tcp::WINDOW)
     }
