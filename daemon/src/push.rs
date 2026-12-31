@@ -83,11 +83,13 @@ impl Learner {
         if generation != self.generation || self.disabled {
             return (Action::Disarm, false);
         }
-        self.unanswered = 0;
         let key = (base_tag(tag).to_owned(), kind);
         let interval = self.learned.get(&key).and_then(|memory| memory.interval);
         self.active = Some(Active { key, heard: now_ms });
         let release = mem::take(&mut self.nudged);
+        if release {
+            self.unanswered = 0;
+        }
         let action = interval.map_or(Action::Disarm, |interval| Action::Arm(now_ms.saturating_add(interval)));
         (action, release)
     }
