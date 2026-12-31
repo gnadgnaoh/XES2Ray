@@ -539,7 +539,7 @@ impl Line {
                     && let Some(lure) = &self.lure
                     && let Some(ends) = lure.last_ends
                 {
-                    let initial = if ttl <= 64 {
+                    let initial: u8 = if ttl <= 64 {
                         64
                     } else if ttl <= 128 {
                         128

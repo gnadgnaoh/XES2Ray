@@ -67,7 +67,7 @@ pub enum Back {
 
 impl Back {
     /// Where the address of an app counts.
-    fn place(self) -> Token {
+    pub fn place(self) -> Token {
         match self {
             Self::Voice(_) | Self::Device => Token::default(),
             Self::Relay(token) => token,
