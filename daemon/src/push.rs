@@ -17,6 +17,11 @@ use crate::network::Kind;
 use crate::state::StoredPush;
 use crate::sys::{self, Poll};
 
+/// Runtime A/B toggle for testing CDN fixes without daemon push heartbeats.
+fn push_disabled() -> bool {
+    std::path::Path::new("/data/adb/xes2ray/no_push").exists()
+}
+
 const MIN_CUTOFF_MS: u64 = 35_000;
 const MAX_CUTOFF_MS: u64 = 1_200_000;
 const MIN_INTERVAL_MS: u64 = 25_000;
@@ -445,7 +450,11 @@ impl Push {
                     if release {
                         android::release_push_wake();
                     }
-                    apply(&io.alarm, action);
+                    if push_disabled() {
+                        disarm(&io.alarm);
+                    } else {
+                        apply(&io.alarm, action);
+                    }
                 }
                 "E" => {
                     let (Some(generation), Some(tag), Some(silent_ms), Some(from_server), Some(remaining)) = (
@@ -459,7 +468,11 @@ impl Push {
                     };
                     let action =
                         self.learner.on_end(generation, tag, kind, silent_ms, from_server, remaining, boot_ms());
-                    apply(&io.alarm, action);
+                    if push_disabled() {
+                        disarm(&io.alarm);
+                    } else {
+                        apply(&io.alarm, action);
+                    }
                 }
                 _ => {}
             }
@@ -470,8 +483,9 @@ impl Push {
         let Some(io) = &self.io else { return };
         let mut ticks = 0u64;
         unsafe { libc::read(io.alarm.as_raw_fd(), (&raw mut ticks).cast(), size_of::<u64>()) };
-        if !active {
+        if !active || push_disabled() {
             self.reset_active();
+            disarm(&io.alarm);
             return;
         }
         match self.learner.on_alarm(boot_ms()) {

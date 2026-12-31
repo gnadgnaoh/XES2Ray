@@ -496,6 +496,9 @@ pub struct Server {
     pub pre_used: Cell<u32>,
     pub pre_expired: Cell<u32>,
     pub quic_cache: RefCell<Vec<QuicCacheEntry>>,
+    /// Consecutive unheard H3 failures and deadline (ms) for temporary `h3` -> `h2` fallback.
+    pub h3_fails: Cell<u8>,
+    pub h3_fallback_until: Cell<u64>,
 }
 
 /// Where a DNS server is.
@@ -1161,6 +1164,8 @@ fn server(outbound: &Value) -> Result<Server> {
         pre_used: Cell::default(),
         pre_expired: Cell::default(),
         quic_cache: RefCell::default(),
+        h3_fails: Cell::default(),
+        h3_fallback_until: Cell::default(),
     })
 }
 

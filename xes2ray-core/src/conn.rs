@@ -1513,6 +1513,17 @@ impl Core {
                     |(from, to): (u64, u64)| if to == u64::MAX { to } else { from + self.dice() % (to - from + 1) };
                 let limits = (between(http.requests), between(http.flows), between(http.age));
                 match &http.carrier {
+                    Some(carrier)
+                        if carrier.login.is_none()
+                            && self.now < server.h3_fallback_until.get()
+                            && server.tls.is_some() =>
+                    {
+                        let mut streams = Streams::of(server, 2, limits);
+                        if http.browser == "firefox" {
+                            streams.next = 3;
+                        }
+                        (Kind::H2(Box::new(H2::new())), streams)
+                    }
                     Some(carrier) => (Kind::H3(Box::new(H3::new(carrier))), Streams::of(server, 1, limits)),
                     None if server.old_web.get() => (Kind::H1(Box::default()), Streams::new(1, limits)),
                     None => {
@@ -1658,7 +1669,12 @@ impl Core {
 
     fn try_address(&mut self, server: &Server, address: SocketAddr, token: Token, is_only: bool) -> Result<Way> {
         let data = token.pack(CONN);
-        if let Some(carrier) = server.transport.http().and_then(|http| http.carrier.as_ref()) {
+        let h3_blocked = server.transport.http().and_then(|h| h.carrier.as_ref()).is_some_and(|c| c.login.is_none())
+            && self.now < server.h3_fallback_until.get()
+            && server.tls.is_some();
+        if let Some(carrier) = server.transport.http().and_then(|http| http.carrier.as_ref())
+            && !h3_blocked
+        {
             let config = server.tls.as_ref().context("there is no HTTP/3 without TLS")?;
             let line = self.open_line(server, address, true)?;
             let cached = line.own_ip().and_then(|own| {
@@ -1798,6 +1814,14 @@ impl Core {
                     let won = tries.swap_remove(at);
                     let boot = sys::time();
                     conn.server.best_ip.set(Some((address.ip(), boot)));
+                    if let Some(down) = &conn.server.down
+                        && matches!(
+                            (&conn.server.host, &down.host),
+                            (Host::Name(a), Host::Name(b)) if a == b
+                        )
+                    {
+                        down.best_ip.set(Some((address.ip(), boot)));
+                    }
                     conn.server.bad_ips.borrow_mut().retain(|&(ip, _)| ip != address.ip());
                     if !matches!(won.way, Way::Tcp(_, true)) {
                         let sample = self.now.saturating_sub(won.began).max(1);
@@ -1834,10 +1858,27 @@ impl Core {
                     let is_ours = error.is::<std::io::Error>();
                     problem = Some(if is_ours { error.context(connecting(&conn.server, address)) } else { error });
                     let failed_try = tries.remove(at);
-                    if let Way::Quic(quic) = failed_try.way
-                        && quic.has_heard()
-                    {
-                        quic.line.fake_too_far();
+                    if let Way::Quic(quic) = failed_try.way {
+                        if quic.has_heard() {
+                            quic.line.fake_too_far();
+                        } else if conn
+                            .server
+                            .transport
+                            .http()
+                            .and_then(|h| h.carrier.as_ref())
+                            .is_some_and(|c| c.login.is_none())
+                        {
+                            let fails = conn.server.h3_fails.get().saturating_add(1);
+                            conn.server.h3_fails.set(fails);
+                            if fails >= 2 {
+                                conn.server.h3_fallback_until.set(self.now + 300_000);
+                                note!(
+                                    Info,
+                                    "{} QUIC/H3 unreachable ({fails}x), falling back to H2 for 5m",
+                                    conn.server.tag
+                                );
+                            }
+                        }
                     }
                     let boot = sys::time();
                     {
@@ -1909,7 +1950,14 @@ impl Core {
         }
         conn.small |= self.now < server.small.get();
         let mut hello = Vec::new();
-        conn.phase = Phase::Handshake(Box::new(Exchange::new(config, conn.small, &mut hello)?));
+        let force_h2 = matches!(conn.kind, Kind::H2(_))
+            && server.transport.http().is_some_and(|http| http.carrier.is_some());
+        let exchange = if force_h2 {
+            Exchange::new_h2(config, conn.small, &mut hello)?
+        } else {
+            Exchange::new(config, conn.small, &mut hello)?
+        };
+        conn.phase = Phase::Handshake(Box::new(exchange));
         conn.fooled = 0;
         // Whoever carries our connection to the server gets to see all of it anyway.
         if server.fake.is_some() && server.via == Via::Net {
@@ -2056,6 +2104,8 @@ impl Core {
         if let Kind::H3(h3) = &conn.kind
             && let Some(quic) = &h3.quic
         {
+            conn.server.h3_fails.set(0);
+            conn.server.h3_fallback_until.set(0);
             save_quic_cache(&conn.server, quic);
         }
         if conn.is_shared() {
@@ -2232,6 +2282,19 @@ impl Core {
                     conn.server.distances.borrow_mut().nudge_up(ends, conn.fooled, sys::time());
                 }
                 bail!("the server says nothing after a fake name")
+            }
+            Phase::Handshake(_) if conn.heard == 0 && !conn.addresses.is_empty() => {
+                if let Some(ip) = conn.address.take() {
+                    let boot = sys::time();
+                    let mut bad = conn.server.bad_ips.borrow_mut();
+                    bad.retain(|&(other, at)| other != ip && boot.saturating_sub(at) < BAD_IP_TTL);
+                    if bad.len() >= BAD_IP_CAP {
+                        bad.remove(0);
+                    }
+                    bad.push((ip, boot));
+                }
+                note!(Info, "{} handshake stalled, rotating to next address", conn.server.tag);
+                self.start_over(conn)
             }
             Phase::Handshake(_) if conn.heard == 0 && !conn.small => {
                 note!(

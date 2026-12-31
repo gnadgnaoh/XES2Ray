@@ -734,7 +734,22 @@ impl Core {
             let tcp = matches!(origin, Origin::Stream(_));
             return self.ask_directly(None, server, tcp, id, Purpose::Pass(origin, id), &message, PATIENCE);
         }
-        let server = self.names.servers.iter().position(|ready| ready.way == Way::Proxy).context("no server for it")?;
+        let now = self.now;
+        let server = self
+            .names
+            .servers
+            .iter()
+            .enumerate()
+            .filter(|(_, ready)| ready.way == Way::Proxy)
+            .min_by_key(|(_, r)| {
+                (
+                    now < r.cool_until,
+                    r.server.speech == Speech::Datagrams && r.udp_broken,
+                    if r.srtt == 0 { 200 } else { r.srtt },
+                )
+            })
+            .map(|(at, _)| at)
+            .context("no server for it")?;
         let new = self.fresh_id(server)?;
         message[..2].copy_from_slice(&new.to_be_bytes());
         self.send_question(server, new, message)?;

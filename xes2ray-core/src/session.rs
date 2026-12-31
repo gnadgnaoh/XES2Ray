@@ -490,7 +490,8 @@ impl Core {
             return;
         }
         let Some(session) = self.sessions.get(token) else { return };
-        let (slot, socket) = if is_v6 { (&mut session.tos_v6, &session.v6) } else { (&mut session.tos_v4, &session.v4) };
+        let (slot, socket) =
+            if is_v6 { (&mut session.tos_v6, &session.v6) } else { (&mut session.tos_v4, &session.v4) };
         if *slot != tos {
             *slot = tos;
             if let Some(socket) = socket {

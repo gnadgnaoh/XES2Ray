@@ -22,6 +22,8 @@ use crate::{note, tls, ws};
 
 /// The longest answer to a request for another protocol.
 const LONGEST_ANSWER: usize = 16 << 10;
+/// Global unread buffered bytes cap above which HTTP/2 connection-level WINDOW_UPDATE is paused.
+const H2_UNREAD_CAP: usize = 8 << 20;
 /// The most fields of an answer.
 const FIELDS: usize = 256 << 10;
 
@@ -467,7 +469,7 @@ impl Core {
             Frame::Data { stream, part: data, counted, last } => {
                 let h2 = conn.h2();
                 h2.arrived += counted;
-                if h2.arrived >= h2.conn_window / 2 {
+                if h2.arrived >= h2.conn_window / 2 && self.held < H2_UNREAD_CAP {
                     let arrived = mem::take(&mut h2.arrived);
                     h2::allow(&mut conn.control, 0, arrived);
                 }
@@ -708,6 +710,13 @@ impl Core {
         flow.last = self.now;
         let stopped = conn.stopped;
         conn.credit(flow);
+        if self.held < H2_UNREAD_CAP
+            && let Kind::H2(h2) = &mut conn.kind
+            && h2.arrived >= h2.conn_window / 2
+        {
+            let arrived = mem::take(&mut h2.arrived);
+            h2::allow(&mut conn.control, 0, arrived);
+        }
         if stopped && !conn.stopped || matches!(&conn.kind, Kind::H3(h3) if h3.is_readable()) {
             self.again.push((CONN, conn.token));
         }

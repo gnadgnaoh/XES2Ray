@@ -789,6 +789,10 @@ impl Core {
         self.direct_mem.reset_network();
         self.nat.clear();
         self.names.reset_all_health();
+        for server in &self.servers {
+            server.h3_fails.set(0);
+            server.h3_fallback_until.set(0);
+        }
         // Retire idle TCP/H2 pooled connections so stale sockets from the old network are not reused.
         // Active H3 connections are left untouched so SOCK_DESTROY semantics are preserved.
         for token in self.conns.tokens() {
