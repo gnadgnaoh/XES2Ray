@@ -34,6 +34,7 @@ const LARGEST: usize = 8192 - 666;
 /// Milliseconds to wait for a name in the first datagrams of QUIC, and how many of them there may be.
 const PATIENCE: u64 = 200;
 const HELD: usize = 8;
+const MAX_COURSES: usize = 64;
 /// Milliseconds after which something quiet ends: a session, a flow for one place, and a voice.
 const QUIET: u64 = 300_000;
 const QUIET_FLOW: u64 = 180_000;
@@ -236,7 +237,7 @@ impl Core {
         let is_new = known
             .and_then(|token| self.sessions.get(token))
             .is_none_or(|session| !session.courses.contains_key(&target));
-        if is_new && self.rules.way(&self.doors[door].tag, "", true, &target) == Way::Names {
+        if is_new && target.port == 53 && self.rules.way(&self.doors[door].tag, "", true, &target) == Way::Names {
             // There is one answer to a question. It needs no session.
             self.tell("udp", client, &target, door, Way::Names);
             let server = SocketAddr::new(target.ip.unwrap_or(Ipv4Addr::UNSPECIFIED.into()), target.port);
@@ -319,6 +320,15 @@ impl Core {
             answered: false,
             packets: 1,
         };
+        if session.courses.len() >= MAX_COURSES
+            && let Some(victim_key) =
+                session.courses.iter().min_by_key(|(_, c)| (c.answered, c.last)).map(|(k, _)| k.clone())
+            && let Some(evicted) = session.courses.remove(&victim_key)
+            && evicted.flow != Token::default()
+            && evicted.flow != session.shared
+        {
+            self.finish(evicted.flow, "too many UDP destinations in one session");
+        }
         session.courses.insert(target.clone(), course);
         road
     }
@@ -412,10 +422,11 @@ impl Core {
             let server = session.server.clone().or_else(|| self.chosen.clone()).context("there is no server")?;
             let mut goal = course.target.clone();
             goal.by_address |= goal.ip.is_some_and(|ip| server.finds.as_ref().is_some_and(|finds| finds.fits(ip)));
-            let is_alone = match &server.mux {
-                Some(plan) => target.port == 443 && plan.quic == mux::Quic::Alone,
-                None => server.vision.is_none() && matches!(target.port, 53 | 443),
-            };
+            let is_alone = target.port == 53
+                || match &server.mux {
+                    Some(plan) => target.port == 443 && plan.quic == mux::Quic::Alone,
+                    None => server.vision.is_none() && target.port == 443,
+                };
             flow = if is_alone {
                 // The server must not take it for a part of the session.
                 id = Some([0; 8]);
@@ -564,6 +575,14 @@ impl Core {
                     self.direct.add(0, found.iter().map(|(_, data)| data.iov_len).sum());
                     self.hand_out(session.back, session.client, &found);
                 }
+                Err(error)
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(libc::ECONNREFUSED | libc::EMSGSIZE | libc::EHOSTUNREACH | libc::ENETUNREACH)
+                    ) =>
+                {
+                    note!(Debug, "ignoring transient ICMP error for {}: {error}", session.client);
+                }
                 Err(error) => {
                     note!(Info, "no more answers for {}: {error}", session.client);
                     // The next datagram gets another one.
@@ -621,6 +640,7 @@ impl Core {
                 Socket::new(Domain::for_address(from), Type::DGRAM.nonblocking().cloexec(), Some(Protocol::UDP))?;
             // Another process of ours may have the same one.
             socket.set_reuse_address(true)?;
+            let _ = sys::set(&socket, libc::SOL_SOCKET, libc::SO_REUSEPORT, &1i32);
             sys::transparent(&socket, from.is_ipv6(), false)?;
             if mark != 0 {
                 sys::set(&socket, libc::SOL_SOCKET, libc::SO_MARK, &mark)?;

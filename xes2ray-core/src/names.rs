@@ -846,6 +846,35 @@ impl Core {
             }
         };
         let Some(lookup) = self.lookups.get(token) else { return };
+        if message.len() >= 3
+            && message[2] & 2 != 0
+            && self.names.servers[server].server.speech == Speech::Datagrams
+            && self.names.servers[server].way == Way::Direct
+        {
+            let ready = &self.names.servers[server];
+            let addr = match &ready.server.place {
+                Site::Address(addr) => Some(*addr),
+                Site::Name(..) => ready.address.map(|(a, _)| a),
+                Site::Nowhere => None,
+            };
+            let patience = ready.server.patience;
+            let (name, kind) = (lookup.name.clone(), lookup.kind);
+            if let Some(addr) = addr
+                && let Ok(new_id) = self.fresh_id(server)
+                && let Ok(tcp_msg) = dns::ask(new_id, &name, kind, None)
+                && self
+                    .ask_directly(Some(server), addr, true, new_id, Purpose::Lookup(token), &tcp_msg, patience)
+                    .is_ok()
+            {
+                self.names.asked.remove(&(server, id));
+                self.names.asked.insert((server, new_id), (Purpose::Lookup(token), self.now, self.now + patience));
+                if let Some(lookup) = self.lookups.get(token) {
+                    lookup.open.retain(|open| *open != (server, id));
+                    lookup.open.push((server, new_id));
+                }
+                return;
+            }
+        }
         let read = dns::read(message, &lookup.name, lookup.kind);
         let time = self.now - lookup.since;
         match read {
@@ -894,7 +923,7 @@ impl Core {
                     self.names.memory.insert((lookup.name.clone(), lookup.kind), memory);
                     self.keep_clean();
                 }
-                self.conclude(token, *lookup, &(answer.code, addresses, seconds.max(1)));
+                self.conclude(token, *lookup, &(answer.code, addresses, seconds));
             }
             other => {
                 let problem = other.map_or_else(|error| error, |answer| anyhow!("code {}", answer.code));

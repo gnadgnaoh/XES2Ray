@@ -265,6 +265,8 @@ pub struct Stream {
     is_known: bool,
     /// How much of what the device holds is from here.
     counted: usize,
+    /// When the last RFC 5961 challenge ACK was sent.
+    challenge_ack_at: u64,
 }
 
 impl Stream {
@@ -334,6 +336,7 @@ impl Stream {
             ends: false,
             is_known: false,
             counted: 0,
+            challenge_ack_at: 0,
             device,
         };
         stream.greet();
@@ -515,16 +518,28 @@ impl Stream {
         }
     }
 
+    fn challenge_ack(&mut self) {
+        let now = self.now();
+        if self.challenge_ack_at == 0 || now.saturating_sub(self.challenge_ack_at) >= 1_000 {
+            self.must_confirm = true;
+            self.challenge_ack_at = now;
+        }
+    }
+
     pub fn hear(&mut self, segment: &Segment) {
         self.mark();
         let place = after(segment.number, self.next);
         let is_early = place > 0 && after(segment.number, self.edge) > 0;
         if segment.is(RST) {
             // Only the app knows the right number.
-            return if place == 0 { self.fail(libc::ECONNRESET) } else { self.must_confirm |= place > 0 && !is_early };
+            return if place == 0 {
+                self.fail(libc::ECONNRESET)
+            } else if place > 0 && !is_early {
+                self.challenge_ack();
+            };
         }
         if segment.is(SYN) {
-            return if self.stage == Stage::Opening { self.greet() } else { self.must_confirm = true };
+            return if self.stage == Stage::Opening { self.greet() } else { self.challenge_ack() };
         }
         if !segment.is(ACK) {
             return;
@@ -669,7 +684,7 @@ impl Stream {
         let stalled = self.pace > 4 * self.mss && self.took > late;
         match self.recovers {
             Some(end) if after(self.first, end) < 0 => {
-                self.pace = self.pace.saturating_sub(count);
+                self.pace = self.pace.saturating_sub(count).max(self.limit.max(2 * self.mss));
                 // Without gaps we know about each of them when something has come after it.
                 return self.mend(if self.there.is_empty() { 0 } else { arrived });
             }
@@ -780,10 +795,20 @@ impl Stream {
     /// Keeps what comes after a gap, trimming partial overlaps.
     fn keep(&mut self, mut number: u32, mut data: &[u8]) {
         self.latest = number;
+        if let Some(last) = self.last {
+            let max_len = after(last, number).max(0) as usize;
+            if max_len < data.len() {
+                data = &data[..max_len];
+            }
+        }
         if data.is_empty() {
             return;
         }
         let end_of = |start: u32, piece: &[u8]| start.wrapping_add(piece.len() as u32);
+        let full_end = number.wrapping_add(data.len() as u32);
+        // Drop any existing OOO pieces completely covered by the incoming segment.
+        self.pieces
+            .retain(|(start, piece)| !(after(*start, number) >= 0 && after(full_end, end_of(*start, piece)) >= 0));
         for &(start, ref piece) in &self.pieces {
             let piece_end = end_of(start, piece);
             let end = number.wrapping_add(data.len() as u32);
@@ -848,6 +873,11 @@ impl Stream {
                     self.limit = (self.flight() / 2).max(2 * self.mss);
                     (self.pace, self.largest) = (self.mss, self.device.largest_again(self.mss));
                     self.clean_writes = 0;
+                    // RFC 6298 §5.7: clear RTT estimate after repeated RTOs so we don't stay stuck stalled.
+                    if self.tries >= 3 {
+                        self.delay = None;
+                        self.min_took = u64::MAX;
+                    }
                 }
                 (self.recovers, self.repeats, self.timed) = (None, 0, None);
                 // An app may forget what comes after a gap.
@@ -1933,6 +1963,37 @@ mod tests {
                 stream.first = stream.sent;
             }
             assert!(stream.largest > stream.mss && stream.largest <= max_largest);
+        });
+    }
+
+    #[test]
+    fn keep_replaces_fully_covered_ooo_piece() {
+        let app = App::new();
+        app.stream.change(|stream| {
+            stream.next = 1000;
+            stream.edge = 2000;
+            stream.keep(1012, b"cdef");
+            assert_eq!(stream.pieces.len(), 1);
+            stream.keep(1010, b"abcdefghij");
+            assert_eq!(stream.pieces.len(), 1);
+            assert_eq!(stream.pieces[0], (1010, b"abcdefghij".to_vec()));
+            stream.take(1000, b"0123456789", false);
+            assert!(stream.pieces.is_empty());
+            assert_eq!(stream.next, 1020);
+        });
+    }
+
+    #[test]
+    fn fast_recovery_floors_pace_to_limit() {
+        let app = App::new();
+        app.stream.change(|stream| {
+            stream.first = 1000;
+            stream.highest = 5000;
+            stream.limit = 4 * stream.mss;
+            stream.pace = 4 * stream.mss;
+            stream.recovers = Some(5000);
+            stream.speed_up(3 * stream.mss, 0);
+            assert_eq!(stream.pace, 4 * stream.mss);
         });
     }
 }

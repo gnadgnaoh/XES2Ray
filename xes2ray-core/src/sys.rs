@@ -204,7 +204,7 @@ pub struct Batch {
     heads: [libc::mmsghdr; BATCH],
     parts: [libc::iovec; BATCH],
     froms: [libc::sockaddr_storage; BATCH],
-    controls: [[u64; 8]; BATCH],
+    controls: [[u64; 16]; BATCH],
 }
 
 pub struct Datagram {
@@ -230,7 +230,7 @@ impl Batch {
             head.msg_iov = &mut self.parts[at];
             head.msg_iovlen = 1;
             head.msg_control = self.controls[at].as_mut_ptr().cast();
-            head.msg_controllen = size_of::<[u64; 8]>() as _;
+            head.msg_controllen = size_of::<[u64; 16]>() as _;
             head.msg_flags = 0;
         }
         let nobody = std::ptr::null_mut();
@@ -253,7 +253,7 @@ impl Batch {
 
     fn look(&self, at: usize) -> Option<(usize, usize, Option<SocketAddr>)> {
         let head = &self.heads[at];
-        if head.msg_hdr.msg_flags & libc::MSG_TRUNC != 0 {
+        if head.msg_hdr.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
             return None;
         }
         let size = head.msg_len as usize;

@@ -10,6 +10,7 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::rc::Rc;
 
 use anyhow::{Context, Result, ensure};
+use ring::rand::{SecureRandom as _, SystemRandom};
 
 use crate::core::{Core, FLOW, STREAM};
 use crate::flow::{Flow, Near, Stage};
@@ -60,8 +61,8 @@ pub struct Device {
     pub held: Cell<usize>,
     /// How many apps have said a lot in some [period](tcp::PERIOD), and in the one before.
     talkers: Cell<(u64, usize, usize)>,
-    /// The last packet had this one.
-    number: Cell<u16>,
+    /// Per-destination-bucket IPv4 ID counters (64 buckets, randomly seeded).
+    numbers: [Cell<u16>; 64],
     failures: Cell<u32>,
     /// When there were too many connections, and somebody has said that.
     warned: Cell<u64>,
@@ -79,6 +80,9 @@ type ReadPacket = (Range<usize>, bool, u8, u16);
 
 impl Device {
     pub fn new(file: OwnedFd, door: usize, mtu: usize, cuts: bool) -> Self {
+        let mut raw = [0u8; 128];
+        let _ = SystemRandom::new().fill(&mut raw);
+        let numbers = std::array::from_fn(|i| Cell::new(u16::from_ne_bytes([raw[i * 2], raw[i * 2 + 1]])));
         Self {
             file,
             door,
@@ -90,7 +94,7 @@ impl Device {
             spare: RefCell::default(),
             held: Cell::new(0),
             talkers: Cell::new((0, 0, 0)),
-            number: Cell::new(0),
+            numbers,
             failures: Cell::new(0),
             warned: Cell::new(0),
             #[cfg(feature = "mistakes")]
@@ -138,9 +142,6 @@ impl Device {
     pub fn window(&self) -> usize {
         if self.is_full() {
             return tcp::NARROW;
-        }
-        if self.cuts {
-            return tcp::WINDOW;
         }
         let (now, before) = self.count_talkers();
         (QUEUE * self.mtu / now.max(before).max(1)).clamp(tcp::NARROW, tcp::WINDOW)
@@ -216,9 +217,15 @@ impl Device {
     ) -> bool {
         let more: usize = parts.iter().map(|part| part.len()).sum();
         let size = head.len() + more;
-        self.number.set(self.number.get().wrapping_add(1));
+        let bucket = match to {
+            IpAddr::V4(ip) => ip.octets().iter().fold(0u8, |acc, &b| acc ^ b),
+            IpAddr::V6(ip) => ip.octets().iter().fold(0u8, |acc, &b| acc ^ b),
+        } as usize
+            & 63;
+        let id = self.numbers[bucket].get().wrapping_add(1);
+        self.numbers[bucket].set(id);
         let mut ip_head = [0; ip::HEAD];
-        let start = ip::write(&mut ip_head, from, to, protocol, size, self.number.get());
+        let start = ip::write(&mut ip_head, from, to, protocol, size, id);
         let (at, mut front) = (FRONT + start, [0; FRONT + ip::HEAD + tcp::HEAD]);
         front[FRONT..at].copy_from_slice(&ip_head[..start]);
         let end = at + head.len();
@@ -256,6 +263,8 @@ impl Device {
 
     /// Gives an app a datagram that comes from `from`.
     pub fn speak(&self, from: SocketAddr, to: SocketAddr, data: &[u8]) -> Result<()> {
+        let from = SocketAddr::new(from.ip().to_canonical(), from.port());
+        let to = SocketAddr::new(to.ip().to_canonical(), to.port());
         let size = 8 + data.len();
         ensure!(from.is_ipv4() == to.is_ipv4(), "the app speaks another version of IP");
         ensure!(size + ip::HEAD <= 0xffff, "it is too large");
@@ -314,6 +323,12 @@ impl Core {
     fn packet(&mut self, device: &Rc<Device>, packet: &[u8], is_checked: bool, gso_type: u8, gso_size: u16) {
         stumble();
         let Some(head) = ip::read(packet) else { return };
+        if head.from.is_unspecified()
+            || head.to.is_unspecified()
+            || matches!(head.to, IpAddr::V4(ip) if ip.is_broadcast())
+        {
+            return;
+        }
         let content = &packet[head.start..head.end];
         if gso_type == 5 && gso_size > 0 && head.protocol == ip::UDP && head.piece.is_none() {
             let each = usize::from(gso_size);

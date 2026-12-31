@@ -13,6 +13,7 @@ pub const HEAD: usize = 40;
 
 /// So many packets may wait for their other pieces, and so long (in milliseconds).
 const PUZZLES: usize = 16;
+const PUZZLE_BYTES: usize = 256 << 10;
 const PATIENCE: u64 = 10_000;
 
 /// What a packet says about itself.
@@ -176,7 +177,7 @@ impl Puzzles {
             let (one, other) = (&puzzle.head, head);
             puzzle.number == piece.number && (one.from, one.to, one.protocol) == (other.from, other.to, other.protocol)
         };
-        let at = self.0.iter().position(is_same).unwrap_or_else(|| {
+        let mut at = self.0.iter().position(is_same).unwrap_or_else(|| {
             if self.0.len() >= PUZZLES {
                 self.0.remove(0);
             }
@@ -184,21 +185,36 @@ impl Puzzles {
             self.0.push(Puzzle { head, number, since, data: Vec::new(), known: Vec::new(), size: None });
             self.0.len() - 1
         });
-        let (puzzle, start, end) = (&mut self.0[at], piece.at, piece.at + content.len());
-        let is_strange = end > 0xffff
-            || content.is_empty()
-            || !piece.is_last && !content.len().is_multiple_of(8)
-            || puzzle.size.is_some_and(|size| end > size || piece.is_last && end != size)
-            || piece.is_last && puzzle.data.len() > end
-            || puzzle.known.len() >= 64
-            || puzzle.known.iter().any(|known| start < known.1 && known.0 < end);
+        let (start, end) = (piece.at, piece.at + content.len());
+        let max_payload = 0xffffusize.saturating_sub(head.start);
+        let is_strange = {
+            let puzzle = &self.0[at];
+            end > max_payload
+                || content.is_empty()
+                || !piece.is_last && !content.len().is_multiple_of(8)
+                || puzzle.size.is_some_and(|size| end > size || piece.is_last && end != size)
+                || piece.is_last && puzzle.data.len() > end
+                || puzzle.known.len() >= 64
+                || puzzle.known.iter().any(|known| start < known.1 && known.0 < end)
+        };
         if is_strange {
             // The same one may come twice. Everything else is an attack.
-            if !puzzle.known.contains(&(start, end)) {
+            if !self.0[at].known.contains(&(start, end)) {
                 self.0.remove(at);
             }
             return None;
         }
+        let mut total: usize =
+            self.0.iter().enumerate().filter(|(i, _)| *i != at).map(|(_, p)| p.data.len()).sum();
+        while total + end > PUZZLE_BYTES && self.0.len() > 1 {
+            let victim = if at == 0 { 1 } else { 0 };
+            total = total.saturating_sub(self.0[victim].data.len());
+            self.0.remove(victim);
+            if victim < at {
+                at -= 1;
+            }
+        }
+        let puzzle = &mut self.0[at];
         if puzzle.data.len() < end {
             puzzle.data.resize(end, 0);
         }
