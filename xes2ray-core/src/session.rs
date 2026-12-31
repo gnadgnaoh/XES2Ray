@@ -237,7 +237,7 @@ impl Core {
         let is_new = known
             .and_then(|token| self.sessions.get(token))
             .is_none_or(|session| !session.courses.contains_key(&target));
-        if is_new && target.port == 53 && self.rules.way(&self.doors[door].tag, "", true, &target) == Way::Names {
+        if is_new && self.rules.way(&self.doors[door].tag, "", true, &target) == Way::Names {
             // There is one answer to a question. It needs no session.
             self.tell("udp", client, &target, door, Way::Names);
             let server = SocketAddr::new(target.ip.unwrap_or(Ipv4Addr::UNSPECIFIED.into()), target.port);

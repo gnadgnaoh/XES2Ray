@@ -1070,7 +1070,9 @@ fn server(outbound: &Value) -> Result<Server> {
     let flow = text(&settings["flow"], "");
     let vision = match (flow, &transport) {
         ("", _) => None,
-        ("xtls-rprx-vision" | "xtls-rprx-vision-udp443", _) if crypt.is_some() || is_secure && kcp.is_none() => {
+        ("xtls-rprx-vision" | "xtls-rprx-vision-udp443", transport)
+            if crypt.is_some() || is_secure && kcp.is_none() && matches!(transport, Transport::Raw) =>
+        {
             let seed: Vec<_> = list(&settings["testseed"])
                 .map(|one| number(one, 0).map(|one| one as usize))
                 .collect::<Result<_>>()
