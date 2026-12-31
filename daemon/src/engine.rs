@@ -142,8 +142,6 @@ pub struct Engine {
     retry: Option<Instant>,
     /// When to look at the network, and when to do so at the latest.
     look: Option<(Instant, Instant)>,
-    /// Debounced VPN network update waiting for `look` to fire.
-    pending_network: Option<Network>,
     /// What went through processes that have ended.
     traffic: Traffic,
     /// Which of several servers was in use at each place. They need not all work everywhere.
@@ -199,7 +197,6 @@ impl Engine {
             problem: None,
             retry: None,
             look: None,
-            pending_network: None,
             traffic: Traffic::default(),
             habits,
             push,
@@ -656,17 +653,6 @@ impl Engine {
         if matches!(self.way, Way::Root(_)) {
             return;
         }
-        if self.network.interface.is_none() || network.silent != self.network.silent {
-            self.pending_network = None;
-            self.look = None;
-            self.apply_vpn_network(network);
-        } else {
-            self.pending_network = Some(network);
-            self.hear_network();
-        }
-    }
-
-    fn apply_vpn_network(&mut self, network: Network) {
         let Some(old) = self.move_to(network).filter(|_| self.state.on && self.retry.is_none()) else { return };
         // Connections may never leave the old network, and without root nobody can close them one by one.
         // When the core ends, apps notice at once.
@@ -750,15 +736,7 @@ impl Engine {
     /// Does what is due.
     pub fn work(&mut self) {
         let due = |at: Option<Instant>| at.is_some_and(|at| at <= Instant::now());
-        if due(self.look.map(|(at, _)| at)) {
-            if let Some(network) = self.pending_network.take() {
-                self.look = None;
-                self.apply_vpn_network(network);
-            } else if let Err(e) = self.look_around() {
-                self.fail(format!("{e:#}"));
-            }
-        } else if self.state.on
-            && due(self.sims.due())
+        if (due(self.look.map(|(at, _)| at)) || self.state.on && due(self.sims.due()))
             && let Err(e) = self.look_around()
         {
             self.fail(format!("{e:#}"));

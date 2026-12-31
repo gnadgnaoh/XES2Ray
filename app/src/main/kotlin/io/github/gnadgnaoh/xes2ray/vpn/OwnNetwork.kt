@@ -36,11 +36,7 @@ class OwnNetwork(private val context: Context) : ConnectivityManager.NetworkCall
     val silent: Flow<String?> = waiting.transformLatest {
         emit(null)
         if (it != null) {
-            delay(5_000L)
-            hurry()
-            delay(5_000L)
-            hurry()
-            delay(5_000L)
+            delay(PATIENCE)
             emit(it)
         }
     }
@@ -102,6 +98,8 @@ class OwnNetwork(private val context: Context) : ConnectivityManager.NetworkCall
     override fun close() = manager.unregisterNetworkCallback(this)
 
     private companion object {
+        /** In milliseconds. Usually it takes one or two seconds. */
+        const val PATIENCE = 15_000L
         const val MOMENT = 2_000L
     }
 }

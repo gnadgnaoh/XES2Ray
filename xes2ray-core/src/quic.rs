@@ -610,8 +610,7 @@ impl Quic {
     /// Does what is due.
     pub fn tick(&mut self, now: Instant) {
         self.line.tick(now);
-        if !self.connection.is_handshaking() && self.is_late(now) && (!self.line.has_place() || !self.line.is_routed())
-        {
+        if !self.connection.is_handshaking() && self.is_late(now) && !self.line.has_place() {
             self.migrate(now);
         }
         if self.connection.poll_timeout().is_some_and(|time| time <= now) {
@@ -702,14 +701,10 @@ impl Quic {
             return Ok(());
         }
         let is_established = !self.connection.is_handshaking();
-        if is_established
-            && line::is_network_error(&error)
-            && (!self.line.has_place() || !self.line.is_routed())
-            && self.migrate(now)
-        {
+        if line::is_harmless(&error, &self.line, is_established) {
             return Ok(());
         }
-        if line::is_harmless(&error, &self.line, is_established) {
+        if is_established && line::is_network_error(&error) && !self.line.has_place() && self.migrate(now) {
             return Ok(());
         }
         Err(error.into())

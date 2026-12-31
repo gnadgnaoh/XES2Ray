@@ -789,10 +789,8 @@ impl Core {
         self.direct_mem.reset_network();
         self.nat.clear();
         self.names.reset_all_health();
-        if let Some(group) = &mut self.group
-            && group.reset_network(self.now + sys::asleep())
-        {
-            self.wake_at(self.now + 1, GROUP);
+        if let Some(delay) = self.group.as_mut().and_then(|group| group.reset_network(self.now + sys::asleep())) {
+            self.wake_at(self.now + delay.max(1), GROUP);
         }
     }
 

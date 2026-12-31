@@ -194,15 +194,16 @@ impl Group {
         late.into_iter().map(|asked| asked.2).collect()
     }
 
-    /// Resets failure and backoff state after a network change. Returns whether a return probe can run right away.
-    pub fn reset_network(&mut self, clock: u64) -> bool {
+    /// Resets failure and backoff state after a network change. Returns the delay (ms) before probing a better server.
+    pub fn reset_network(&mut self, clock: u64) -> Option<u64> {
         self.backs = 0;
         self.vain = 0;
         self.calm = 0;
         self.trusted = 0;
-        self.back = clock;
+        let delay = self.rest.0.min(3_000);
+        self.back = clock + delay;
         self.failed.fill(0);
-        self.used != 0 && self.search.is_none()
+        (self.used != 0 && self.search.is_none()).then_some(delay)
     }
 
     fn end_search(&mut self) -> Vec<Token> {
@@ -788,8 +789,9 @@ mod tests {
         world.group.backs = 4;
         world.group.vain = 3;
         world.group.failed[0] = 2;
-        assert!(world.group.reset_network(world.now));
+        assert_eq!(world.group.reset_network(world.now), Some(3_000));
         assert_eq!((world.group.backs, world.group.vain, world.group.failed[0]), (0, 0, 0));
-        assert_eq!(world.after(0).0, [0]);
+        assert!(world.after(2_999).0.is_empty());
+        assert_eq!(world.after(1).0, [0]);
     }
 }

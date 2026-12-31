@@ -605,20 +605,6 @@ impl Line {
         self.end.socket.local_addr().ok().and_then(|a| a.as_socket()).map(|a| a.ip())
     }
 
-    /// Zero-packet kernel FIB check verifying that this socket's local IP still owns the route to the peer.
-    pub fn is_routed(&self) -> bool {
-        if self.is_inside {
-            return true;
-        }
-        let Some(own) = self.own_ip() else { return false };
-        let to = self.end.to.as_ref().and_then(SockAddr::as_socket).unwrap_or(self.address);
-        let Ok(probe) = datagram_socket(to.is_ipv6(), &self.options) else { return true };
-        if probe.connect(&to.into()).is_err() {
-            return false;
-        }
-        probe.local_addr().ok().and_then(|a| a.as_socket()).is_some_and(|a| a.ip() == own)
-    }
-
     /// Whether this phone still has the address from which the datagrams come.
     pub fn has_place(&self) -> bool {
         if self.is_inside {
