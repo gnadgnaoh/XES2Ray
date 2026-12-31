@@ -301,14 +301,14 @@ mod tests {
     #[test]
     fn learns_after_two_consistent_server_closes() {
         let mut learner = Learner::default();
-        let (gen, _) = learner.next_generation();
-        assert_eq!(learner.on_heard(gen, "px-cf~1", 10_000), (Action::Disarm, false));
+        let (generation, _) = learner.next_generation();
+        assert_eq!(learner.on_heard(generation, "px-cf~1", 10_000), (Action::Disarm, false));
         // First close records candidate only.
-        assert_eq!(learner.on_end(gen, "px-cf~1", 125_000, true, 0), Action::Disarm);
-        assert_eq!(learner.on_heard(gen, "px-cf~2", 140_000), (Action::Disarm, false));
+        assert_eq!(learner.on_end(generation, "px-cf~1", 125_000, true, 0), Action::Disarm);
+        assert_eq!(learner.on_heard(generation, "px-cf~2", 140_000), (Action::Disarm, false));
         // Second consistent close learns 3/4 of min = 93_750ms.
-        assert_eq!(learner.on_end(gen, "px-cf~2", 126_000, true, 0), Action::Disarm);
-        assert_eq!(learner.on_heard(gen, "px-cf~3", 270_000), (Action::Arm(363_750), false));
+        assert_eq!(learner.on_end(generation, "px-cf~2", 126_000, true, 0), Action::Disarm);
+        assert_eq!(learner.on_heard(generation, "px-cf~3", 270_000), (Action::Arm(363_750), false));
     }
 
     #[test]
@@ -325,13 +325,13 @@ mod tests {
     #[test]
     fn alarm_rearms_when_traffic_arrived_and_fires_when_silent() {
         let mut learner = Learner::default();
-        let (gen, _) = learner.next_generation();
-        learner.on_end(gen, "px-cf", 120_000, true, 0);
-        learner.on_end(gen, "px-cf", 120_000, true, 0);
-        assert_eq!(learner.on_heard(gen, "px-cf", 100_000), (Action::Arm(190_000), false));
+        let (generation, _) = learner.next_generation();
+        learner.on_end(generation, "px-cf", 120_000, true, 0);
+        learner.on_end(generation, "px-cf", 120_000, true, 0);
+        assert_eq!(learner.on_heard(generation, "px-cf", 100_000), (Action::Arm(190_000), false));
         assert_eq!(learner.on_alarm(150_000), AlarmAction::ReArm(190_000));
         assert_eq!(learner.on_alarm(190_000), AlarmAction::FireAndArm(280_000));
         // Incoming ack releases wake lock and resets next alarm.
-        assert_eq!(learner.on_heard(gen, "px-cf", 190_200), (Action::Arm(280_200), true));
+        assert_eq!(learner.on_heard(generation, "px-cf", 190_200), (Action::Arm(280_200), true));
     }
 }
