@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
@@ -184,16 +184,19 @@ const PUSH_WAKE_LOCK: &str = "xes2ray_push";
 pub fn push_heartbeat() {
     let _ = fs::write("/sys/power/wake_lock", format!("{PUSH_WAKE_LOCK} 3000000000"));
     thread::spawn(|| {
-        let mut command = Command::new("cmd");
-        command.args([
-            "activity",
-            "broadcast",
-            "-a",
-            "com.google.android.intent.action.MCS_HEARTBEAT",
-            "-p",
-            "com.google.android.gms",
-        ]);
-        let _ = sys::run(&mut command, &[], Duration::from_secs(10));
+        let _ = Command::new("cmd")
+            .args([
+                "activity",
+                "broadcast",
+                "-a",
+                "com.google.android.intent.action.MCS_HEARTBEAT",
+                "-p",
+                "com.google.android.gms",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     });
 }
 

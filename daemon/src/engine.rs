@@ -467,7 +467,7 @@ impl Engine {
     }
 
     pub fn hear_push(&mut self) {
-        self.push.hear_events();
+        self.push.hear_events(self.network.kind);
     }
 
     pub fn hear_push_alarm(&mut self) {
@@ -634,6 +634,9 @@ impl Engine {
             self.remember();
         }
         let old = std::mem::replace(&mut self.network, network);
+        if old.kind != self.network.kind {
+            self.push.reset_active();
+        }
         self.here = self.state.plan.as_ref().map(|plan| plan.at(&self.network));
         if old != self.network {
             info!("{:?}", self.network);

@@ -12,12 +12,21 @@ use log::{debug, info};
 
 use crate::android;
 use crate::engine::{PUSH_ALARM, PUSH_EVENTS};
+use crate::network::Kind;
 use crate::sys::{self, Poll};
 
-const MIN_CUTOFF_MS: u64 = 30_000;
+const MIN_CUTOFF_MS: u64 = 35_000;
 const MAX_CUTOFF_MS: u64 = 1_200_000;
-const MIN_INTERVAL_MS: u64 = 45_000;
+const MIN_INTERVAL_MS: u64 = 25_000;
 const MAX_INTERVAL_MS: u64 = 900_000;
+const MIN_MARGIN_MS: u64 = 12_000;
+const MAX_UNANSWERED: u8 = 3;
+
+type Key = (String, Option<Kind>);
+
+fn interval_for(cutoff_ms: u64) -> u64 {
+    (cutoff_ms * 85 / 100).min(cutoff_ms.saturating_sub(MIN_MARGIN_MS)).clamp(MIN_INTERVAL_MS, MAX_INTERVAL_MS)
+}
 
 #[derive(Default)]
 struct Memory {
@@ -26,7 +35,7 @@ struct Memory {
 }
 
 struct Active {
-    server: String,
+    key: Key,
     heard: u64,
 }
 
@@ -46,9 +55,11 @@ enum AlarmAction {
 #[derive(Default)]
 struct Learner {
     generation: u64,
-    learned: HashMap<String, Memory>,
+    learned: HashMap<Key, Memory>,
     active: Option<Active>,
     nudged: bool,
+    unanswered: u8,
+    disabled: bool,
 }
 
 fn base_tag(tag: &str) -> &str {
@@ -68,31 +79,50 @@ impl Learner {
         mem::take(&mut self.nudged)
     }
 
-    fn on_heard(&mut self, generation: u64, tag: &str, now_ms: u64) -> (Action, bool) {
-        if generation != self.generation {
+    fn on_heard(&mut self, generation: u64, tag: &str, kind: Option<Kind>, now_ms: u64) -> (Action, bool) {
+        if generation != self.generation || self.disabled {
             return (Action::Disarm, false);
         }
-        let server = base_tag(tag).to_owned();
-        let interval = self.learned.get(&server).and_then(|memory| memory.interval);
-        self.active = Some(Active { server, heard: now_ms });
+        self.unanswered = 0;
+        let key = (base_tag(tag).to_owned(), kind);
+        let interval = self.learned.get(&key).and_then(|memory| memory.interval);
+        self.active = Some(Active { key, heard: now_ms });
         let release = mem::take(&mut self.nudged);
         let action = interval.map_or(Action::Disarm, |interval| Action::Arm(now_ms.saturating_add(interval)));
         (action, release)
     }
 
-    fn on_end(&mut self, generation: u64, tag: &str, silent_ms: u64, from_server: bool, remaining: usize) -> Action {
-        if generation != self.generation {
+    fn on_end(
+        &mut self,
+        generation: u64,
+        tag: &str,
+        kind: Option<Kind>,
+        silent_ms: u64,
+        from_server: bool,
+        remaining: usize,
+    ) -> Action {
+        if generation != self.generation || self.disabled {
             return Action::Disarm;
         }
+        if from_server && mem::take(&mut self.nudged) {
+            self.unanswered = self.unanswered.saturating_add(1);
+            if self.unanswered >= MAX_UNANSWERED {
+                self.disabled = true;
+                self.active = None;
+                info!("push heartbeat disabled after {MAX_UNANSWERED} unanswered nudges");
+                return Action::Disarm;
+            }
+        }
         if from_server && (MIN_CUTOFF_MS..=MAX_CUTOFF_MS).contains(&silent_ms) {
-            let server = base_tag(tag).to_owned();
-            let proposed = (silent_ms * 3 / 4).clamp(MIN_INTERVAL_MS, MAX_INTERVAL_MS);
-            let memory = self.learned.entry(server.clone()).or_default();
+            let key = (base_tag(tag).to_owned(), kind);
+            let server = key.0.clone();
+            let proposed = interval_for(silent_ms);
+            let memory = self.learned.entry(key).or_default();
             if let Some(current) = memory.interval {
                 if proposed < current {
                     memory.interval = Some(proposed);
                     info!(
-                        "push idle cutoff tightened to {}s for {server}; heartbeat interval set to {}s",
+                        "push idle cutoff tightened to {}s for {server} ({kind:?}); heartbeat interval set to {}s",
                         silent_ms / 1000,
                         proposed / 1000
                     );
@@ -100,21 +130,24 @@ impl Learner {
             } else if let Some(prev) = memory.candidate {
                 let (lo, hi) = (prev.min(silent_ms), prev.max(silent_ms));
                 if lo * 3 >= hi * 2 {
-                    let interval = (lo * 3 / 4).clamp(MIN_INTERVAL_MS, MAX_INTERVAL_MS);
+                    let interval = interval_for(lo);
                     memory.interval = Some(interval);
                     memory.candidate = None;
                     info!(
-                        "learned push idle cutoff ~{}s for {server}; heartbeat interval set to {}s",
+                        "learned push idle cutoff ~{}s for {server} ({kind:?}); heartbeat interval set to {}s",
                         lo / 1000,
                         interval / 1000
                     );
                 } else {
                     memory.candidate = Some(silent_ms);
-                    debug!("observed push idle close at {}s for {server} (updating candidate)", silent_ms / 1000);
+                    debug!(
+                        "observed push idle close at {}s for {server} ({kind:?}) (updating candidate)",
+                        silent_ms / 1000
+                    );
                 }
             } else {
                 memory.candidate = Some(silent_ms);
-                debug!("observed push idle close at {}s for {server}", silent_ms / 1000);
+                debug!("observed push idle close at {}s for {server} ({kind:?})", silent_ms / 1000);
             }
         }
         if remaining == 0 {
@@ -122,7 +155,7 @@ impl Learner {
             return Action::Disarm;
         }
         if let Some(active) = &self.active
-            && let Some(interval) = self.learned.get(&active.server).and_then(|memory| memory.interval)
+            && let Some(interval) = self.learned.get(&active.key).and_then(|memory| memory.interval)
         {
             return Action::Arm(active.heard.saturating_add(interval));
         }
@@ -130,13 +163,26 @@ impl Learner {
     }
 
     fn on_alarm(&mut self, now_ms: u64) -> AlarmAction {
+        if self.disabled {
+            return AlarmAction::Disarm;
+        }
         let Some(active) = &self.active else { return AlarmAction::Disarm };
-        let Some(interval) = self.learned.get(&active.server).and_then(|memory| memory.interval) else {
+        let Some(interval) = self.learned.get(&active.key).and_then(|memory| memory.interval) else {
             return AlarmAction::Disarm;
         };
         let due = active.heard.saturating_add(interval);
         if now_ms < due {
             return AlarmAction::ReArm(due);
+        }
+        if self.nudged {
+            self.unanswered = self.unanswered.saturating_add(1);
+            if self.unanswered >= MAX_UNANSWERED {
+                self.disabled = true;
+                self.nudged = false;
+                self.active = None;
+                info!("push heartbeat disabled after {MAX_UNANSWERED} unanswered nudges");
+                return AlarmAction::Disarm;
+            }
         }
         self.nudged = true;
         AlarmAction::FireAndArm(now_ms.saturating_add(interval))
@@ -180,7 +226,7 @@ impl Push {
         }
     }
 
-    pub fn hear_events(&mut self) {
+    pub fn hear_events(&mut self, kind: Option<Kind>) {
         let Some(io) = &self.io else { return };
         let mut buf = [0u8; 512];
         loop {
@@ -191,8 +237,8 @@ impl Push {
             }
             let Ok(text) = std::str::from_utf8(&buf[..count as usize]) else { continue };
             let mut parts = text.split_ascii_whitespace();
-            let Some(kind) = parts.next() else { continue };
-            match kind {
+            let Some(event) = parts.next() else { continue };
+            match event {
                 "H" => {
                     let (Some(generation), Some(tag), Some(now_ms)) = (
                         parts.next().and_then(|s| s.parse().ok()),
@@ -201,7 +247,7 @@ impl Push {
                     ) else {
                         continue;
                     };
-                    let (action, release) = self.learner.on_heard(generation, tag, now_ms);
+                    let (action, release) = self.learner.on_heard(generation, tag, kind, now_ms);
                     if release {
                         android::release_push_wake();
                     }
@@ -217,7 +263,7 @@ impl Push {
                     ) else {
                         continue;
                     };
-                    let action = self.learner.on_end(generation, tag, silent_ms, from_server, remaining);
+                    let action = self.learner.on_end(generation, tag, kind, silent_ms, from_server, remaining);
                     apply(&io.alarm, action);
                 }
                 _ => {}
@@ -299,16 +345,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn learns_after_two_consistent_server_closes() {
+    fn interval_uses_85_percent_with_12s_margin() {
+        assert_eq!(interval_for(125_000), 106_250);
+        assert_eq!(interval_for(60_000), 48_000);
+        assert_eq!(interval_for(35_000), 25_000);
+        assert_eq!(interval_for(1_200_000), 900_000);
+    }
+
+    #[test]
+    fn learns_after_two_consistent_server_closes_per_network() {
         let mut learner = Learner::default();
         let (generation, _) = learner.next_generation();
-        assert_eq!(learner.on_heard(generation, "px-cf~1", 10_000), (Action::Disarm, false));
-        // First close records candidate only.
-        assert_eq!(learner.on_end(generation, "px-cf~1", 125_000, true, 0), Action::Disarm);
-        assert_eq!(learner.on_heard(generation, "px-cf~2", 140_000), (Action::Disarm, false));
-        // Second consistent close learns 3/4 of min = 93_750ms.
-        assert_eq!(learner.on_end(generation, "px-cf~2", 126_000, true, 0), Action::Disarm);
-        assert_eq!(learner.on_heard(generation, "px-cf~3", 270_000), (Action::Arm(363_750), false));
+        let mobile = Some(Kind::Mobile);
+        let wifi = Some(Kind::Wifi);
+        assert_eq!(learner.on_heard(generation, "px-cf~1", mobile, 10_000), (Action::Disarm, false));
+        assert_eq!(learner.on_end(generation, "px-cf~1", mobile, 125_000, true, 0), Action::Disarm);
+        assert_eq!(learner.on_heard(generation, "px-cf~2", mobile, 140_000), (Action::Disarm, false));
+        assert_eq!(learner.on_end(generation, "px-cf~2", mobile, 126_000, true, 0), Action::Disarm);
+        // Learned 85% of 125s = 106_250ms on Mobile only.
+        assert_eq!(learner.on_heard(generation, "px-cf~3", mobile, 270_000), (Action::Arm(376_250), false));
+        assert_eq!(learner.on_heard(generation, "px-cf~3", wifi, 280_000), (Action::Disarm, false));
     }
 
     #[test]
@@ -316,22 +372,56 @@ mod tests {
         let mut learner = Learner::default();
         let (gen1, _) = learner.next_generation();
         let (gen2, _) = learner.next_generation();
-        assert_eq!(learner.on_heard(gen1, "px-cf", 10_000), (Action::Disarm, false));
-        assert_eq!(learner.on_end(gen2, "px-cf", 125_000, false, 0), Action::Disarm);
-        assert_eq!(learner.on_end(gen2, "px-cf", 125_000, false, 0), Action::Disarm);
-        assert_eq!(learner.on_heard(gen2, "px-cf", 20_000), (Action::Disarm, false));
+        let mobile = Some(Kind::Mobile);
+        assert_eq!(learner.on_heard(gen1, "px-cf", mobile, 10_000), (Action::Disarm, false));
+        assert_eq!(learner.on_end(gen2, "px-cf", mobile, 125_000, false, 0), Action::Disarm);
+        assert_eq!(learner.on_end(gen2, "px-cf", mobile, 125_000, false, 0), Action::Disarm);
+        assert_eq!(learner.on_heard(gen2, "px-cf", mobile, 20_000), (Action::Disarm, false));
     }
 
     #[test]
     fn alarm_rearms_when_traffic_arrived_and_fires_when_silent() {
         let mut learner = Learner::default();
         let (generation, _) = learner.next_generation();
-        learner.on_end(generation, "px-cf", 120_000, true, 0);
-        learner.on_end(generation, "px-cf", 120_000, true, 0);
-        assert_eq!(learner.on_heard(generation, "px-cf", 100_000), (Action::Arm(190_000), false));
-        assert_eq!(learner.on_alarm(150_000), AlarmAction::ReArm(190_000));
-        assert_eq!(learner.on_alarm(190_000), AlarmAction::FireAndArm(280_000));
+        let mobile = Some(Kind::Mobile);
+        learner.on_end(generation, "px-cf", mobile, 120_000, true, 0);
+        learner.on_end(generation, "px-cf", mobile, 120_000, true, 0);
+        // 85% of 120s = 102s.
+        assert_eq!(learner.on_heard(generation, "px-cf", mobile, 100_000), (Action::Arm(202_000), false));
+        assert_eq!(learner.on_alarm(150_000), AlarmAction::ReArm(202_000));
+        assert_eq!(learner.on_alarm(202_000), AlarmAction::FireAndArm(304_000));
         // Incoming ack releases wake lock and resets next alarm.
-        assert_eq!(learner.on_heard(generation, "px-cf", 190_200), (Action::Arm(280_200), true));
+        assert_eq!(learner.on_heard(generation, "px-cf", mobile, 202_200), (Action::Arm(304_200), true));
+    }
+
+    #[test]
+    fn disables_after_three_unanswered_nudges() {
+        let mut learner = Learner::default();
+        let (generation, _) = learner.next_generation();
+        let mobile = Some(Kind::Mobile);
+        learner.on_end(generation, "px-cf", mobile, 120_000, true, 0);
+        learner.on_end(generation, "px-cf", mobile, 120_000, true, 0);
+        learner.on_heard(generation, "px-cf", mobile, 100_000);
+        assert_eq!(learner.on_alarm(202_000), AlarmAction::FireAndArm(304_000));
+        assert_eq!(learner.on_alarm(304_000), AlarmAction::FireAndArm(406_000));
+        assert_eq!(learner.on_alarm(406_000), AlarmAction::FireAndArm(508_000));
+        assert_eq!(learner.on_alarm(508_000), AlarmAction::Disarm);
+        assert_eq!(learner.on_heard(generation, "px-cf", mobile, 600_000), (Action::Disarm, false));
+    }
+
+    #[test]
+    fn disables_after_three_unanswered_server_closes() {
+        let mut learner = Learner::default();
+        let (generation, _) = learner.next_generation();
+        let mobile = Some(Kind::Mobile);
+        learner.on_end(generation, "px-cf", mobile, 120_000, true, 0);
+        learner.on_end(generation, "px-cf", mobile, 120_000, true, 0);
+        for step in 0..3 {
+            let base = step * 200_000;
+            learner.on_heard(generation, "px-cf", mobile, base);
+            assert!(matches!(learner.on_alarm(base + 102_000), AlarmAction::FireAndArm(_)));
+            learner.on_end(generation, "px-cf", mobile, 120_000, true, 0);
+        }
+        assert_eq!(learner.on_heard(generation, "px-cf", mobile, 900_000), (Action::Disarm, false));
     }
 }
