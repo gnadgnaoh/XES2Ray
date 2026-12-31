@@ -853,7 +853,8 @@ impl Core {
         let has_anything =
             self.flows.len() + self.pipes.len() + self.sessions.len() + self.voices.len() > 0 || self.has_names();
         if has_anything {
-            let has_half_pipe = self.pipes.tokens().into_iter().any(|t| self.pipes.get(t).is_some_and(Pipe::is_half));
+            let has_half_pipe =
+                self.pipes.tokens().into_iter().any(|t| self.pipes.get(t).as_deref().is_some_and(Pipe::is_half));
             let delay = if self.has_unanswered_sessions() {
                 SWEEP_FAST
             } else if self.sessions.len() > 0

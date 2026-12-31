@@ -288,12 +288,16 @@ impl Flow {
 
     /// The server has got a part of the upload.
     pub fn confirm(&mut self, conn: Token, stream: u32, now: u64) {
-        if let Some(post) = self.post_at(conn, stream) {
-            if post.sent_at > 0 {
-                let rtt = now.saturating_sub(post.sent_at).clamp(1, 5_000);
-                self.post_rtt = if self.post_rtt == 0 { rtt } else { (self.post_rtt * 3 + rtt) / 4 };
-            }
+        let sent_at = if let Some(post) = self.post_at(conn, stream) {
+            let sent_at = post.sent_at;
             (post.place, post.words) = (None, None);
+            sent_at
+        } else {
+            0
+        };
+        if sent_at > 0 {
+            let rtt = now.saturating_sub(sent_at).clamp(1, 5_000);
+            self.post_rtt = if self.post_rtt == 0 { rtt } else { (self.post_rtt * 3 + rtt) / 4 };
         }
         while self.posts.front().is_some_and(Post::is_done) {
             self.posts.pop_front();

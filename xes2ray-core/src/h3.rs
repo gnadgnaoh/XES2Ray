@@ -184,7 +184,7 @@ pub struct H3 {
     /// life for the last time.
     pub beat: u64,
     pub beat_explicit: bool,
-    beaten: u64,
+    pub beaten: u64,
     pub beat_pending: bool,
     /// How many [fillers](FILLER) the server has got, and what there was no room for of the last one.
     fillers: u16,

@@ -1011,12 +1011,12 @@ impl Core {
         self.inbox = inbox;
 
         let (talk, line) = (&mut kcp.talk, &mut kcp.line);
-        let mut problem = None;
-        let mut judge = |result: std::io::Result<bool>, talk: &mut Talk, line: &mut Line, is_known: bool| match result {
+        let (mut problem, mut emsgsize) = (None, false);
+        let mut judge = |result: std::io::Result<bool>, line: &mut Line, is_known: bool| match result {
             Ok(is_free) => is_free,
             Err(error) if error.raw_os_error() == Some(libc::EMSGSIZE) => {
                 line.disable_cuts();
-                talk.note_emsgsize();
+                emsgsize = true;
                 true
             }
             Err(error) if is_harmless(&error, line, is_known) => true,
@@ -1027,13 +1027,16 @@ impl Core {
         };
         let is_known = talk.heard.is_some();
         let sent = line.flush(moment);
-        let mut is_free = judge(sent, talk, line, is_known);
+        let mut is_free = judge(sent, line, is_known);
         if is_free {
             self.front = talk.speak(now, mem::take(&mut self.front), &mut |data, each| {
                 let sent = line.send(data, each, moment);
-                is_free = judge(sent, talk, line, is_known);
+                is_free = judge(sent, line, is_known);
                 is_free
             });
+        }
+        if emsgsize {
+            talk.note_emsgsize();
         }
         if let Some(problem) = problem {
             return Err(problem).context("mKCP");

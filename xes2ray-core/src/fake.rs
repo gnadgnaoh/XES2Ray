@@ -418,7 +418,7 @@ impl Distances {
     pub fn nudge_up(&mut self, ends: (IpAddr, IpAddr), hops: u8, now: u64) {
         self.most.retain(|&(_, _, until)| now < until);
         let limit = self.most.iter().find(|&&(other, _, _)| other == ends).map_or(u8::MAX, |&(_, most, _)| most);
-        if hops < USUAL && hops + 1 <= limit {
+        if hops < USUAL && hops < limit {
             self.put(ends, Some(hops + 1), now);
         }
     }

@@ -207,7 +207,7 @@ impl Core {
             let is_whole = packets || http.is_question;
             let mut ask = ask::make(http, flow, role, is_whole.then_some(body), conn.keys.is_some(), || self.dice());
             if packets {
-                flow.posted(conn.token, stream);
+                flow.posted(conn.token, stream, self.now);
             } else {
                 if !is_whole {
                     // Only then servers written in Go answer before they have heard everything.
