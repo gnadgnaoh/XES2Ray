@@ -214,6 +214,7 @@ pub struct Core {
     seed: u64,
     /// When we have made mistakes.
     pub mistakes: Vec<u64>,
+    push: Option<(OwnedFd, u64)>,
 }
 
 fn listener(inbound: &Inbound, address: SocketAddr, kind: Type) -> Result<Socket> {
@@ -333,6 +334,22 @@ fn open_device(config: &Config, doors: &mut Vec<Door>) -> Result<Option<Rc<Devic
     Ok(Some(Rc::new(Device::new(file, at, mtu, cuts))))
 }
 
+fn push_channel() -> Option<(OwnedFd, u64)> {
+    let fd: i32 = std::env::var("XES_PUSH_FD").ok()?.parse().ok()?;
+    let generation: u64 = std::env::var("XES_PUSH_GEN").ok()?.parse().ok()?;
+    Some((sys::inherit(fd).ok()?, generation))
+}
+
+fn is_push(flow: &Flow) -> bool {
+    matches!(flow.near, Near::App(_)) && flow.server.is_some() && matches!(flow.target.port, 5228..=5230)
+}
+
+fn send_push(fd: &OwnedFd, line: &str) {
+    let bytes = line.as_bytes();
+    let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+    unsafe { libc::send(fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len(), flags) };
+}
+
 impl Core {
     pub fn new(config: Config) -> Result<Self> {
         let mut doors = doors(&config)?;
@@ -400,11 +417,46 @@ impl Core {
             random,
             seed: u64::from_ne_bytes(seed) | 1,
             mistakes: Vec::new(),
+            push: push_channel(),
         };
         if !members.is_empty() {
             core.stand_in(members, config.used);
         }
         Ok(core)
+    }
+
+    /// Tells the daemon that downstream bytes arrived on a proxied FCM push connection.
+    pub fn push_heard(&mut self, flow: &mut Flow) {
+        if !is_push(flow) {
+            return;
+        }
+        let Some((fd, generation)) = &self.push else { return };
+        let now = sys::time();
+        flow.push_heard = now;
+        if flow.push_notified != 0 && now < flow.push_notified.saturating_add(1_000) {
+            return;
+        }
+        let Some(server) = &flow.server else { return };
+        flow.push_notified = now;
+        send_push(fd, &format!("H {generation} {} {now}", server.tag));
+    }
+
+    /// Tells the daemon that a proxied FCM push connection has ended.
+    pub fn push_ended(&mut self, flow: &Flow) {
+        if !is_push(flow) || flow.push_heard == 0 {
+            return;
+        }
+        let Some((fd, generation)) = &self.push else { return };
+        let Some(server) = &flow.server else { return };
+        let silent = if flow.push_silent > 0 { flow.push_silent } else { sys::time().saturating_sub(flow.push_heard) };
+        let from_server = u8::from(flow.server_ended || !(flow.hangup || flow.leaves));
+        let remaining = self
+            .flows
+            .tokens()
+            .into_iter()
+            .filter(|&token| self.flows.get(token).is_some_and(|other| is_push(other) && other.push_heard > 0))
+            .count();
+        send_push(fd, &format!("E {generation} {} {silent} {from_server} {remaining}", server.tag));
     }
 
     pub fn run(mut self) -> Result<()> {

@@ -16,6 +16,7 @@ use crate::journal;
 use crate::network::{Kind, Network, Place};
 use crate::plan::{Mode, Plan};
 use crate::process::{Program, hear};
+use crate::push::Push;
 use crate::root::{Root, Situation};
 use crate::sim::Sims;
 use crate::state::{self, State};
@@ -28,6 +29,10 @@ pub const CORE: u64 = 1;
 pub const OLD_CORE: u64 = 7;
 /// The same for bpf2socks.
 pub const BRIDGE: u64 = 5;
+/// FCM push flow events reported by the core.
+pub const PUSH_EVENTS: u64 = 8;
+/// Kernel `CLOCK_BOOTTIME_ALARM` timer for push heartbeats.
+pub const PUSH_ALARM: u64 = 9;
 
 /// Many things change when the phone moves to another network. They are looked at once nothing has
 /// happened for this long.
@@ -141,6 +146,7 @@ pub struct Engine {
     traffic: Traffic,
     /// Which of several servers was in use at each place. They need not all work everywhere.
     habits: Vec<Habit>,
+    push: Push,
 }
 
 struct Habit {
@@ -165,6 +171,7 @@ impl Engine {
             journal::limit(plan.log_level());
             core::renew(plan);
         }
+        let push = Push::new(&poll, matches!(way, Way::Root(_)) && Path::new("/system/bin/cmd").exists());
         Ok(Self {
             poll,
             program: core::open(programs)?,
@@ -184,6 +191,7 @@ impl Engine {
             look: None,
             traffic: Traffic::default(),
             habits: Vec::new(),
+            push,
         })
     }
 
@@ -388,13 +396,15 @@ impl Engine {
         };
         let directory = PathBuf::from(if self.turn { "run-1" } else { "run-0" });
         let used = habit(&self.habits, &self.network.place(), core::best(&plan.config));
-        let core = Core::start(self.program.clone(), &plan.config, directory, inlet, resolvers, used)?;
+        let push = self.push.next_channel();
+        let core = Core::start(self.program.clone(), &plan.config, directory, inlet, resolvers, used, push)?;
         self.poll.add(&core.process, CORE)?;
         self.turn = !self.turn;
         Ok(core)
     }
 
     fn end_core(&mut self) {
+        self.push.reset_active();
         if let Some(core) = self.core.take() {
             self.end(core);
         }
@@ -426,6 +436,7 @@ impl Engine {
         let Some(core) = &mut self.core else { return };
         if let Some(end) = hear(&mut core.process) {
             self.core = None;
+            self.push.reset_active();
             self.fail(end);
         }
     }
@@ -453,6 +464,14 @@ impl Engine {
         if let Way::Root(root) = &mut self.way {
             root.hear_private_dns();
         }
+    }
+
+    pub fn hear_push(&mut self) {
+        self.push.hear_events();
+    }
+
+    pub fn hear_push_alarm(&mut self) {
+        self.push.hear_alarm(self.state.on && self.core.is_some());
     }
 
     fn fail(&mut self, reason: String) {

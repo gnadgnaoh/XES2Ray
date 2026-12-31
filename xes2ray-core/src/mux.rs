@@ -535,7 +535,11 @@ impl Core {
         // Now it is too late to start again.
         flow.sent = None;
         flow.last = self.now;
-        flow.down += sys::size(parts) as u64;
+        let size = sys::size(parts);
+        flow.down += size as u64;
+        if size > 0 {
+            self.push_heard(&mut flow);
+        }
         if flow.timer.deadline != 0 {
             flow.timer.deadline = self.now + AFTER_UPLOAD;
         }

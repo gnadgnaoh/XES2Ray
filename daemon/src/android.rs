@@ -177,6 +177,31 @@ fn broadcast(receiver: &str, extras: &[&str]) {
     let _ = sys::run(&mut command, &[], Duration::from_secs(10));
 }
 
+const PUSH_WAKE_LOCK: &str = "xes2ray_push";
+
+/// Asks Google Play Services to send an MCS heartbeat now, briefly holding a kernel wake lock with an
+/// automatic 3-second timeout so Deep Sleep does not suspend the CPU mid-exchange.
+pub fn push_heartbeat() {
+    let _ = fs::write("/sys/power/wake_lock", format!("{PUSH_WAKE_LOCK} 3000000000"));
+    thread::spawn(|| {
+        let mut command = Command::new("cmd");
+        command.args([
+            "activity",
+            "broadcast",
+            "-a",
+            "com.google.android.intent.action.MCS_HEARTBEAT",
+            "-p",
+            "com.google.android.gms",
+        ]);
+        let _ = sys::run(&mut command, &[], Duration::from_secs(10));
+    });
+}
+
+/// Releases the short wake lock early once the heartbeat reply has arrived.
+pub fn release_push_wake() {
+    let _ = fs::write("/sys/power/wake_unlock", PUSH_WAKE_LOCK);
+}
+
 /// Empties Android's memory for names on `network`. Before Android 11 nobody can do that.
 pub fn forget_names(network: u32) {
     /// Number of `flushNetworkCache` in `IDnsResolver`, which never changes.

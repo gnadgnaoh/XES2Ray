@@ -158,6 +158,10 @@ pub struct Flow {
     pub next: u64,
     pub since: u64,
     pub last: u64,
+    pub push_heard: u64,
+    pub push_notified: u64,
+    pub push_silent: u64,
+    pub server_ended: bool,
     pub up: u64,
     pub down: u64,
     pub timer: Timer,
@@ -224,6 +228,10 @@ impl Flow {
             next: 0,
             since: now,
             last: now,
+            push_heard: 0,
+            push_notified: 0,
+            push_silent: 0,
+            server_ended: false,
             up: 0,
             down: 0,
             timer: Timer::default(),
@@ -1148,6 +1156,7 @@ impl Core {
             self.doubt(server, flow.since, false);
         }
         self.flows.release(flow.token);
+        self.push_ended(&flow);
         if !flow.downloaded
             && let Some(conn) = self.conns.get(flow.owner)
         {

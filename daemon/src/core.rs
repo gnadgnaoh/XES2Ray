@@ -143,6 +143,7 @@ impl Core {
         inlet: Inlet,
         resolvers: Vec<SocketAddr>,
         used: Option<&str>,
+        push: Option<(OwnedFd, u64)>,
     ) -> Result<Self> {
         // Without root there is nobody else, and without ambient capabilities only root can use transparent sockets.
         let user = sys::is_root().then(|| if process::ambient_capabilities() { USER } else { 0 });
@@ -150,6 +151,10 @@ impl Core {
 
         let mut command = program.command();
         command.args(["run", "-c", "stdin:"]).current_dir(&directory);
+        if let Some((fd, generation)) = push {
+            command.env("XES_PUSH_FD", fd.as_raw_fd().to_string()).env("XES_PUSH_GEN", generation.to_string());
+            sys::pass_on(&mut command, fd);
+        }
         let mut complete = config.clone();
         prepare_outbounds(&mut complete, user.is_some(), congestion_control());
         let servers = servers(&complete);

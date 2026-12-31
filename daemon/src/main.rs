@@ -20,6 +20,7 @@ mod plan;
 mod private_dns;
 mod probe;
 mod process;
+mod push;
 mod report;
 mod root;
 mod route;

@@ -372,6 +372,9 @@ impl Core {
             }
         }
         flow.last = self.now;
+        if size > 0 {
+            self.push_heard(flow);
+        }
         // The rest counts when the app has it.
         flow.taken += all as i64 - size as i64;
         self.hand_in(flow, rest)?;
@@ -711,6 +714,12 @@ impl Core {
     /// The server has said everything, and does not listen any more.
     pub fn all_received(&mut self, flow: &mut Flow) -> Result<()> {
         ensure!(matches!(flow.answer, Answer::Left(0)), "the server ends it without an answer");
+        if !(flow.hangup || flow.leaves) {
+            flow.server_ended = true;
+            if flow.push_heard > 0 && flow.push_silent == 0 {
+                flow.push_silent = sys::time().saturating_sub(flow.push_heard);
+            }
+        }
         (flow.downloaded, flow.uploaded) = (true, true);
         (flow.head, flow.queue) = (Vec::new(), Vec::new());
         if flow.pending.is_empty() { self.complete(flow) } else { Ok(()) }

@@ -161,6 +161,8 @@ fn serve(
                 engine::CORE => engine.hear_core(),
                 engine::OLD_CORE => engine.hear_old_core(),
                 engine::BRIDGE => engine.hear_bridge(),
+                engine::PUSH_EVENTS => engine.hear_push(),
+                engine::PUSH_ALARM => engine.hear_push_alarm(),
                 server::DOOR => {
                     if let Err(e) = server.accept() {
                         warn!("cannot take a client: {e}");
