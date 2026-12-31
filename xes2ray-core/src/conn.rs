@@ -1208,6 +1208,7 @@ impl Core {
     fn pick(&mut self, server: &Rc<Server>, http: &Http, pool: &mut Vec<Token>) -> Result<Token> {
         self.asleep = sys::asleep();
         let (now, time) = (self.now, self.now + self.asleep);
+        let wall = time;
         pool.retain(|token| {
             // Someone may work with it right now.
             let Some(conn) = self.conns.get(*token) else { return self.conns.is_known(*token) };
@@ -1216,6 +1217,15 @@ impl Core {
             if streams.requests >= requests || streams.flows >= flows || age >= time || streams.next >= 1 << 30 {
                 conn.leaving = true;
                 // If nobody uses it any more, it ends now.
+                self.again.push((CONN, *token));
+            } else if http.mode == Mode::Packets
+                && matches!(conn.kind, Kind::H2(_) | Kind::H3(_))
+                && conn.users() == 0
+                && conn.heard > 0
+                && wall.saturating_sub(conn.heard) > 30_000
+            {
+                // Skip idle H2/H3 carriers >30s for packet-up so stale NAT entries do not stall the first POST.
+                conn.leaving = true;
                 self.again.push((CONN, *token));
             }
             // One that is broken ends within this turn. Whoever took it now would wait for nothing.

@@ -591,9 +591,11 @@ impl Quic {
         let (endpoint, connection) = (&mut self.endpoint, &mut self.connection);
         let mut response_buf = Vec::new();
         let heard = self.line.receive(batch, inbox, now, |datagram| {
+            // Sample timestamp immediately after recvmmsg syscall returns to avoid underestimating RTT.
+            let rx_now = Instant::now();
             response_buf.clear();
             // Whoever it comes from, the keys tell whether it is from the server.
-            let event = endpoint.handle(now, address, None, None, datagram, &mut response_buf);
+            let event = endpoint.handle(rx_now, address, None, None, datagram, &mut response_buf);
             if let Some(DatagramEvent::ConnectionEvent(_, event)) = event {
                 connection.handle_event(event);
             }

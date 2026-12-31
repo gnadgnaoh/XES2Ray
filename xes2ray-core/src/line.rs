@@ -476,16 +476,22 @@ impl Line {
     fn put(&mut self, mut data: &[u8], each: usize) -> io::Result<bool> {
         let mut problem = None;
         while !data.is_empty() {
-            // If the kernel cannot cut them, it does not say so, but sends a single large one.
-            let size = if self.cuts { data.len() } else { each.min(data.len()) };
+            // Avoid short UDP_SEGMENT tail (<20B) that buggy Wi-Fi drivers silently drop (tailscale #23397).
+            let mut size = if self.cuts { data.len() } else { each.min(data.len()) };
+            if self.cuts && each < size && (1..20).contains(&(size % each)) {
+                size -= size % each;
+            }
             match sys::send_cut(&self.end.socket, &data[..size], each, self.end.to.as_ref()) {
                 Ok(Some(_)) => data = &data[size..],
                 Ok(None) => {
                     self.kept.push_front((data.to_vec(), each));
                     return problem.map_or(Ok(false), Err);
                 }
-                // Not every network can do that.
-                Err(error) if each < size && matches!(error.raw_os_error(), Some(libc::EIO | libc::EINVAL)) => {
+                // Not every network can do that; retry immediately on EMSGSIZE too (quinn #2724).
+                Err(error)
+                    if each < size
+                        && matches!(error.raw_os_error(), Some(libc::EIO | libc::EINVAL | libc::EMSGSIZE)) =>
+                {
                     self.cuts = false;
                 }
                 Err(error) => {

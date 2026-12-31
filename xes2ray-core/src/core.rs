@@ -789,6 +789,26 @@ impl Core {
         self.direct_mem.reset_network();
         self.nat.clear();
         self.names.reset_all_health();
+        // Retire idle TCP/H2 pooled connections so stale sockets from the old network are not reused.
+        // Active H3 connections are left untouched so SOCK_DESTROY semantics are preserved.
+        for token in self.conns.tokens() {
+            if let Some(conn) = self.conns.get(token)
+                && conn.users() == 0
+                && !matches!(conn.kind, crate::conn::Kind::H3(_))
+            {
+                conn.leaving = true;
+                self.again.push((CONN, token));
+            }
+        }
+        // Close idle DNS proxy flows so stale TCP connections aren't reused across network changes.
+        let idle_dns: Vec<_> = (0..self.names.servers.len())
+            .filter(|&at| !self.names.asked.keys().any(|&(srv, _)| srv == at))
+            .map(|at| self.names.servers[at].flow)
+            .filter(|&tok| self.flows.get(tok).is_some())
+            .collect();
+        for tok in idle_dns {
+            self.finish(tok, "the network has changed");
+        }
         if let Some(delay) = self.group.as_mut().and_then(|group| group.reset_network(self.now + sys::asleep())) {
             self.wake_at(self.now + delay.max(1), GROUP);
         }

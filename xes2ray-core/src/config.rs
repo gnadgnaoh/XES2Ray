@@ -1047,6 +1047,7 @@ fn server(outbound: &Value) -> Result<Server> {
         "xhttp" | "splithttp" => {
             // Only then Xray takes HTTP/3, too.
             let is_quic = !is_real && protocols(own) == ["h3"];
+            let family = if is_secure { text(&own["fingerprint"], "") } else { "" };
             let params = is_quic.then_some((&stream["finalmask"]["quicParams"], growth));
             let own = if stream["xhttpSettings"].is_object() {
                 &stream["xhttpSettings"]
@@ -1057,7 +1058,7 @@ fn server(outbound: &Value) -> Result<Server> {
             if own["downloadSettings"].is_object() {
                 down = Some(Rc::new(other_server(outbound, &own["downloadSettings"], &stream["sockopt"])?));
             }
-            Transport::Http(Box::new(http(&own, name, is_real, params)?))
+            Transport::Http(Box::new(http_for(&own, name, is_real, params, family)?))
         }
         "hysteria" if security == "tls" => {
             let params = (&stream["finalmask"]["quicParams"], growth);
@@ -1551,8 +1552,18 @@ fn habits(settings: &Value, fields: Vec<(String, String)>) -> Result<(Habits, bo
     Ok((Habits { method, fields, padding, is_wordy, session, number, data, letters, length }, is_usual))
 }
 
-/// Requests of XHTTP. `params` are for QUIC, if they go over that.
 pub fn http(settings: &Value, name: &str, is_real: bool, params: Option<(&Value, Option<usize>)>) -> Result<Http> {
+    http_for(settings, name, is_real, params, "chrome")
+}
+
+/// Requests of XHTTP, aligned with the TLS fingerprint `family`. `params` are for QUIC, if they go over that.
+fn http_for(
+    settings: &Value,
+    name: &str,
+    is_real: bool,
+    params: Option<(&Value, Option<usize>)>,
+    family: &str,
+) -> Result<Http> {
     let known = [
         "host",
         "path",
@@ -1628,7 +1639,8 @@ pub fn http(settings: &Value, name: &str, is_real: bool, params: Option<(&Value,
         path.push('/');
     }
     ensure!(path.len() + query.len() < LONGEST, "xhttpSettings.path is too long");
-    let usual = [
+    let family = family.to_ascii_lowercase();
+    let chrome_usual = [
         ("sec-ch-ua", BRANDS.as_str()),
         ("sec-ch-ua-mobile", "?0"),
         ("sec-ch-ua-platform", "\"Windows\""),
@@ -1640,7 +1652,49 @@ pub fn http(settings: &Value, name: &str, is_real: bool, params: Option<(&Value,
         ("sec-fetch-site", "same-origin"),
         ("priority", "u=1, i"),
     ];
-    let fields = fields(&settings["headers"], &usual);
+    let firefox_usual = [
+        ("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:148.0) Gecko/20100101 Firefox/148.0"),
+        ("accept-language", "en-US,en;q=0.5"),
+        ("dnt", "1"),
+        ("sec-fetch-mode", "cors"),
+        ("sec-fetch-dest", "empty"),
+        ("sec-fetch-site", "same-origin"),
+        ("priority", "u=4"),
+    ];
+    let safari_usual = [
+        (
+            "user-agent",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.3 \
+             Safari/605.1.15",
+        ),
+        ("accept-language", "en-US,en;q=0.9"),
+        ("sec-fetch-mode", "cors"),
+        ("sec-fetch-dest", "empty"),
+        ("sec-fetch-site", "same-origin"),
+        ("priority", "u=3, i"),
+    ];
+    let ios_usual = [
+        (
+            "user-agent",
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) \
+             Version/26.3 Mobile/15E148 Safari/604.1",
+        ),
+        ("accept-language", "en-US,en;q=0.9"),
+        ("sec-fetch-mode", "cors"),
+        ("sec-fetch-dest", "empty"),
+        ("sec-fetch-site", "same-origin"),
+        ("priority", "u=3, i"),
+    ];
+    let usual: &[(&str, &str)] = if family.starts_with("firefox") {
+        &firefox_usual
+    } else if family.starts_with("ios") {
+        &ios_usual
+    } else if family.starts_with("safari") {
+        &safari_usual
+    } else {
+        &chrome_usual
+    };
+    let fields = fields(&settings["headers"], usual);
     let size: usize = fields.iter().map(|(name, value)| name.len() + value.len() + 8).sum();
     ensure!(size < 12_000, "xhttpSettings.headers are too long");
     let (habits, is_usual) = habits(settings, old_names(&fields))?;

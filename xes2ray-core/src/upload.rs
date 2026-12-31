@@ -594,7 +594,12 @@ impl Core {
         }
         self.wire = wire;
         if packets && count > 0 {
-            flow.next = self.now + pause(http, flow);
+            let interval = pause(http, flow);
+            flow.next = if flow.next > 0 {
+                flow.next.max(self.now.saturating_sub(interval)) + interval
+            } else {
+                self.now + interval
+            };
         }
         Ok(!flow.uploaded)
     }

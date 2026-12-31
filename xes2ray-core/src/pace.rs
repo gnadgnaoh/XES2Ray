@@ -89,14 +89,15 @@ impl Brutal {
         (slot.1, slot.2) = (slot.1 + arrived, slot.2 + lost);
     }
 
-    fn decide(&mut self, now: Instant) {
+    fn decide(&mut self, now: Instant, is_idle: bool) {
         self.count(now, 0, 0);
         let second = now.saturating_duration_since(self.start).as_secs() + 1;
         let recent = self.seconds.iter().filter(|slot| slot.0 + SECONDS as u64 > second);
         let (arrived, lost) = recent.fold((0, 0), |(arrived, lost), slot| (arrived + slot.1, lost + slot.2));
         let all = arrived + lost;
         let wanted = self.speed.wanted.load(Relaxed);
-        if all >= ENOUGH
+        if !is_idle
+            && all >= ENOUGH
             && !self.min_rtt.is_zero()
             && now.saturating_duration_since(self.last_check) >= Duration::from_millis(500)
         {
@@ -143,13 +144,14 @@ impl Controller for Brutal {
     fn on_ack(&mut self, now: Instant, sent: Instant, bytes: u64, is_idle: bool, time: &RttEstimator) {
         let rtt = time.get();
         self.time = rtt;
-        if !rtt.is_zero()
-            && (self.min_rtt.is_zero()
-                || rtt < self.min_rtt
-                || now.saturating_duration_since(self.min_rtt_at) > Duration::from_secs(30))
-        {
-            self.min_rtt = rtt;
-            self.min_rtt_at = now;
+        if !is_idle && !rtt.is_zero() {
+            let expired = now.saturating_duration_since(self.min_rtt_at) > Duration::from_secs(180);
+            let clean = self.min_rtt.is_zero()
+                || rtt <= self.min_rtt.mul_f64(1.3).max(self.min_rtt + Duration::from_millis(30));
+            if self.min_rtt.is_zero() || rtt < self.min_rtt || (expired && clean) {
+                self.min_rtt = rtt;
+                self.min_rtt_at = now;
+            }
         }
         if self.is_on() {
             self.count(now, bytes, 0);
@@ -160,7 +162,7 @@ impl Controller for Brutal {
 
     fn on_end_acks(&mut self, now: Instant, flying: u64, is_idle: bool, last: Option<u64>) {
         if self.is_on() {
-            self.decide(now);
+            self.decide(now, is_idle);
         } else {
             self.usual.on_end_acks(now, flying, is_idle, last);
         }
@@ -258,7 +260,8 @@ impl Pace {
             self.until = Some(now + Duration::from_secs_f64((goal - self.budget) / speed));
             return 0;
         }
-        (self.budget / size) as usize
+        let count = (self.budget / size) as usize;
+        if speed < 150_000.0 { count.min(1) } else { count }
     }
 
     pub fn sent(&mut self, size: usize) {
@@ -285,23 +288,23 @@ mod tests {
         assert_eq!((needed(&one), one.window()), (1_000_000, UNKNOWN));
         // This is not enough to say anything.
         one.count(now, 20_000, 20_000);
-        one.decide(now);
+        one.decide(now, false);
         assert_eq!(needed(&one), 1_000_000);
         one.count(after(0.5), 160_000, 0);
-        one.decide(after(0.5));
+        one.decide(after(0.5), false);
         assert_eq!(needed(&one), 1_111_111);
         one.count(after(0.6), 0, 700_000);
-        one.decide(after(0.6));
+        one.decide(after(0.6), false);
         assert_eq!(needed(&one), 1_250_000);
         // After a while it does not matter any more.
         one.count(after(5.5), 90_000, 10_000);
-        one.decide(after(5.5));
+        one.decide(after(5.5), false);
         assert_eq!(needed(&one), 1_111_111);
         one.time = Duration::from_millis(100);
         assert_eq!(one.window(), 222_222);
         let mut other = brutal(1_000_000, false, now);
         other.count(now, 100_000, 100_000);
-        other.decide(now);
+        other.decide(now, false);
         assert_eq!(needed(&other), 1_000_000);
     }
 
@@ -350,16 +353,16 @@ mod tests {
         one.min_rtt_at = start;
         one.time = Duration::from_millis(150);
         one.count(after(1_000), 400_000, 100_000);
-        one.decide(after(1_000));
+        one.decide(after(1_000), false);
         assert_eq!(one.cap_bps, None);
-        one.decide(after(1_600));
+        one.decide(after(1_600), false);
         let capped = needed(&one);
         assert!((65_536..600_000).contains(&capped), "unexpected cap: {capped}");
 
         // Once RTT settles back near min_rtt, cap steps up by 20% every 2 clean ticks.
         one.time = Duration::from_millis(35);
-        one.decide(after(2_200));
-        one.decide(after(2_800));
+        one.decide(after(2_200), false);
+        one.decide(after(2_800), false);
         assert!(needed(&one) > capped);
     }
 
@@ -372,9 +375,23 @@ mod tests {
         one.min_rtt_at = start;
         one.time = Duration::from_millis(35);
         one.count(after(1_000), 400_000, 100_000);
-        one.decide(after(1_000));
-        one.decide(after(1_600));
+        one.decide(after(1_000), false);
+        one.decide(after(1_600), false);
         assert_eq!(one.cap_bps, None);
         assert_eq!(one.speed.needed.load(Relaxed), 1_250_000);
+    }
+
+    #[test]
+    fn app_limited_traffic_does_not_cap_brutal_rate() {
+        let start = Instant::now();
+        let after = |ms: u64| start + Duration::from_millis(ms);
+        let mut one = brutal(1_000_000, true, start);
+        one.min_rtt = Duration::from_millis(30);
+        one.min_rtt_at = start;
+        one.time = Duration::from_millis(200);
+        one.count(after(1_000), 100_000, 0);
+        one.decide(after(1_000), true);
+        one.decide(after(1_600), true);
+        assert_eq!(one.cap_bps, None);
     }
 }
