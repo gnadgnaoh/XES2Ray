@@ -1950,8 +1950,8 @@ impl Core {
         }
         conn.small |= self.now < server.small.get();
         let mut hello = Vec::new();
-        let force_h2 = matches!(conn.kind, Kind::H2(_))
-            && server.transport.http().is_some_and(|http| http.carrier.is_some());
+        let force_h2 =
+            matches!(conn.kind, Kind::H2(_)) && server.transport.http().is_some_and(|http| http.carrier.is_some());
         let exchange = if force_h2 {
             Exchange::new_h2(config, conn.small, &mut hello)?
         } else {

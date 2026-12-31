@@ -484,8 +484,8 @@ impl Push {
         let mut ticks = 0u64;
         unsafe { libc::read(io.alarm.as_raw_fd(), (&raw mut ticks).cast(), size_of::<u64>()) };
         if !active || push_disabled() {
-            self.reset_active();
             disarm(&io.alarm);
+            self.reset_active();
             return;
         }
         match self.learner.on_alarm(boot_ms()) {

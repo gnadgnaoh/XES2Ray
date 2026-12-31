@@ -299,9 +299,7 @@ impl Batch {
                 each = unsafe { libc::CMSG_DATA(control).cast::<libc::c_int>().read_unaligned() }.max(1) as usize;
             } else if matches!(
                 (found.cmsg_level, found.cmsg_type),
-                (libc::SOL_IP, libc::IP_TOS)
-                    | (libc::SOL_IP, libc::IP_RECVTOS)
-                    | (libc::SOL_IPV6, libc::IPV6_TCLASS)
+                (libc::SOL_IP, libc::IP_TOS) | (libc::SOL_IP, libc::IP_RECVTOS) | (libc::SOL_IPV6, libc::IPV6_TCLASS)
             ) {
                 tos = Some(unsafe { *libc::CMSG_DATA(control) });
             } else if matches!(
