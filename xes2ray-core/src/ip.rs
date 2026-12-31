@@ -204,8 +204,7 @@ impl Puzzles {
             }
             return None;
         }
-        let mut total: usize =
-            self.0.iter().enumerate().filter(|(i, _)| *i != at).map(|(_, p)| p.data.len()).sum();
+        let mut total: usize = self.0.iter().enumerate().filter(|(i, _)| *i != at).map(|(_, p)| p.data.len()).sum();
         while total + end > PUZZLE_BYTES && self.0.len() > 1 {
             let victim = if at == 0 { 1 } else { 0 };
             total = total.saturating_sub(self.0[victim].data.len());
