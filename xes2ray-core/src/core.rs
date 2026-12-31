@@ -757,8 +757,7 @@ impl Core {
     }
 
     pub fn is_quiet_port(&self, port: u16) -> bool {
-        crate::flow::QUIET_PORTS.contains(&port)
-            || self.quiet_ports.iter().any(|&(p, score)| p == port && score >= 2)
+        crate::flow::QUIET_PORTS.contains(&port) || self.quiet_ports.iter().any(|&(p, score)| p == port && score >= 2)
     }
 
     pub fn note_server_first(&mut self, port: u16) {

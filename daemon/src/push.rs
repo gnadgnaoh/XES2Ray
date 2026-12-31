@@ -246,7 +246,10 @@ impl Learner {
                         }
                     } else {
                         memory.tighten_candidate = Some(silent_ms);
-                        debug!("observed shorter push close at {}s for {server} ({kind:?}); awaiting confirmation", silent_ms / 1000);
+                        debug!(
+                            "observed shorter push close at {}s for {server} ({kind:?}); awaiting confirmation",
+                            silent_ms / 1000
+                        );
                     }
                 }
             } else if let Some(prev) = memory.candidate {
@@ -451,7 +454,8 @@ impl Push {
                     ) else {
                         continue;
                     };
-                    let action = self.learner.on_end(generation, tag, kind, silent_ms, from_server, remaining, boot_ms());
+                    let action =
+                        self.learner.on_end(generation, tag, kind, silent_ms, from_server, remaining, boot_ms());
                     apply(&io.alarm, action);
                 }
                 _ => {}

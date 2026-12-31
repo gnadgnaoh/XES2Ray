@@ -967,11 +967,8 @@ fn pause(http: &Http, flow: &Flow) -> u64 {
         return 0;
     }
     let in_flight = flow.posts.len() as u64;
-    let scaled = if in_flight >= 8 {
-        base.saturating_mul(1 + (in_flight - 7) / 4).min(base.saturating_mul(3))
-    } else {
-        base
-    };
+    let scaled =
+        if in_flight >= 8 { base.saturating_mul(1 + (in_flight - 7) / 4).min(base.saturating_mul(3)) } else { base };
     if flow.post_rtt > 0 { scaled.max((flow.post_rtt / 2).min(base.saturating_mul(3))) } else { scaled }
 }
 

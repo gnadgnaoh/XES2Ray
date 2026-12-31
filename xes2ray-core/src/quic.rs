@@ -610,7 +610,8 @@ impl Quic {
     /// Does what is due.
     pub fn tick(&mut self, now: Instant) {
         self.line.tick(now);
-        if !self.connection.is_handshaking() && self.is_late(now) && (!self.line.has_place() || !self.line.is_routed()) {
+        if !self.connection.is_handshaking() && self.is_late(now) && (!self.line.has_place() || !self.line.is_routed())
+        {
             self.migrate(now);
         }
         if self.connection.poll_timeout().is_some_and(|time| time <= now) {

@@ -311,8 +311,14 @@ impl Core {
         } else {
             self.find_road(session, target)
         };
-        let course =
-            Course { road, target: target.clone(), flow: Token::default(), last: self.now, answered: false, packets: 1 };
+        let course = Course {
+            road,
+            target: target.clone(),
+            flow: Token::default(),
+            last: self.now,
+            answered: false,
+            packets: 1,
+        };
         session.courses.insert(target.clone(), course);
         road
     }
@@ -853,6 +859,9 @@ mod tests {
         assert_eq!(course_timeout(&make(443, Road::Proxy, true, 10)), QUIET_QUIC);
         assert_eq!(course_timeout(&make(53, Road::Proxy, true, 2)), QUIET_SHORT);
         assert_eq!(course_timeout(&make(3478, Road::Proxy, true, 10)), QUIET_FLOW);
-        assert_eq!(course_timeout(&make(3478, Road::Direct(SocketAddr::from((Ipv4Addr::LOCALHOST, 3478))), true, 10)), QUIET);
+        assert_eq!(
+            course_timeout(&make(3478, Road::Direct(SocketAddr::from((Ipv4Addr::LOCALHOST, 3478))), true, 10)),
+            QUIET
+        );
     }
 }

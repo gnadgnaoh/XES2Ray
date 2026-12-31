@@ -712,7 +712,11 @@ impl Engine {
             let stored: Vec<StoredHabit> = self
                 .habits
                 .iter()
-                .map(|habit| StoredHabit { place: habit.place.clone(), best: habit.best.clone(), used: habit.used.clone() })
+                .map(|habit| StoredHabit {
+                    place: habit.place.clone(),
+                    best: habit.best.clone(),
+                    used: habit.used.clone(),
+                })
                 .collect();
             if stored != self.state.habits {
                 self.state.habits = stored;
@@ -753,7 +757,8 @@ impl Engine {
             } else if let Err(e) = self.look_around() {
                 self.fail(format!("{e:#}"));
             }
-        } else if self.state.on && due(self.sims.due())
+        } else if self.state.on
+            && due(self.sims.due())
             && let Err(e) = self.look_around()
         {
             self.fail(format!("{e:#}"));

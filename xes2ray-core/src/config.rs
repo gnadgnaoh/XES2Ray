@@ -1414,11 +1414,8 @@ fn quic((params, growth): (&Value, Option<usize>), auth: Option<&str>) -> Result
         Arc::new(bbr)
     };
     let makes_up = params["brutalDisableLossCompensation"] != true;
-    let congestion: Arc<dyn ControllerFactory + Send + Sync> = if first.max(then) > 0 {
-        Arc::new(pace::Factory { usual, wanted: first, makes_up })
-    } else {
-        usual
-    };
+    let congestion: Arc<dyn ControllerFactory + Send + Sync> =
+        if first.max(then) > 0 { Arc::new(pace::Factory { usual, wanted: first, makes_up }) } else { usual };
     let mtu_upper = growth
         .filter(|_| params["disablePathMTUDiscovery"] != true)
         .map(|growth| 1452usize.saturating_sub(growth).max(1200) as u16);
