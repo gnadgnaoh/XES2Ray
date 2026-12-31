@@ -203,8 +203,12 @@ impl Ask {
     fn fields<'a>(&'a self, origin: &'a str, is_secret: bool, browser: &str) -> Vec<(String, &'a str)> {
         let scheme = if is_secret { "https" } else { "http" };
         let front = match browser {
-            "firefox" => [(":method", &self.method[..]), (":path", &self.path), (":authority", origin), (":scheme", scheme)],
-            "safari" => [(":method", &self.method[..]), (":scheme", scheme), (":path", &self.path), (":authority", origin)],
+            "firefox" => {
+                [(":method", &self.method[..]), (":path", &self.path), (":authority", origin), (":scheme", scheme)]
+            }
+            "safari" => {
+                [(":method", &self.method[..]), (":scheme", scheme), (":path", &self.path), (":authority", origin)]
+            }
             _ => [(":method", &self.method[..]), (":authority", origin), (":scheme", scheme), (":path", &self.path)],
         };
         let rest = self.fields.iter().map(|(name, value)| (name.to_ascii_lowercase(), &value[..]));
