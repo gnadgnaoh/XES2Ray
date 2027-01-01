@@ -78,16 +78,24 @@ const BEST_IP_TTL: u64 = 600_000;
 const BAD_IP_TTL: u64 = 60_000;
 const BAD_IP_CAP: usize = 16;
 
+pub type NatSnapshot = (IpAddr, bool, u64, Option<u64>, u64);
+
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
 struct NatState {
     interval_ms: u64,
     good_pings: u8,
     ceiling_ms: Option<u64>,
+    updated_s: u64,
 }
 
 /// Per-local-IP AIMD learner for UDP (QUIC) and TCP (HTTP/2) NAT idle lifetimes.
 #[derive(Default)]
 pub struct NatLearner {
     entries: Vec<(IpAddr, bool, NatState)>,
+    dirty: bool,
 }
 
 impl NatLearner {
@@ -111,21 +119,24 @@ impl NatLearner {
     pub fn record_ok(&mut self, own: Option<IpAddr>, is_udp: bool) {
         let Some(ip) = own else { return };
         let (default, _, max, step) = Self::bounds(is_udp);
+        let now_s = unix_secs();
         let state = match self.entries.iter().position(|&(k_ip, k_udp, _)| k_ip == ip && k_udp == is_udp) {
             Some(at) => &mut self.entries[at].2,
             None => {
                 if self.entries.len() >= NAT_CAP {
                     self.entries.remove(0);
                 }
-                self.entries.push((ip, is_udp, NatState { interval_ms: default, good_pings: 0, ceiling_ms: None }));
+                let initial = NatState { interval_ms: default, good_pings: 0, ceiling_ms: None, updated_s: now_s };
+                self.entries.push((ip, is_udp, initial));
                 &mut self.entries.last_mut().unwrap().2
             }
         };
+        state.updated_s = now_s;
         state.good_pings = state.good_pings.saturating_add(1);
         if state.good_pings >= 3 {
             state.good_pings = 0;
             let next = state.interval_ms.saturating_add(step).min(max);
-            state.interval_ms = match state.ceiling_ms {
+            let chosen = match state.ceiling_ms {
                 Some(ceil) if next >= ceil => {
                     if ceil > state.interval_ms.saturating_add(step / 2) {
                         (state.interval_ms + ceil) / 2
@@ -135,6 +146,10 @@ impl NatLearner {
                 }
                 _ => next,
             };
+            if chosen != state.interval_ms {
+                state.interval_ms = chosen;
+                self.dirty = true;
+            }
         }
     }
 
@@ -145,28 +160,74 @@ impl NatLearner {
         }
         let (_, min, max, _) = Self::bounds(is_udp);
         let proposed = (silence_ms * 75 / 100).clamp(min, max);
+        let now_s = unix_secs();
         match self.entries.iter_mut().find(|(k_ip, k_udp, _)| *k_ip == ip && *k_udp == is_udp) {
             Some((_, _, state)) => {
                 state.ceiling_ms = Some(state.ceiling_ms.map_or(silence_ms, |c| c.min(silence_ms)));
                 state.interval_ms = proposed;
                 state.good_pings = 0;
+                state.updated_s = now_s;
             }
             None => {
                 if self.entries.len() >= NAT_CAP {
                     self.entries.remove(0);
                 }
-                self.entries.push((
-                    ip,
-                    is_udp,
-                    NatState { interval_ms: proposed, good_pings: 0, ceiling_ms: Some(silence_ms) },
-                ));
+                let state = NatState {
+                    interval_ms: proposed,
+                    good_pings: 0,
+                    ceiling_ms: Some(silence_ms),
+                    updated_s: now_s,
+                };
+                self.entries.push((ip, is_udp, state));
             }
         }
+        self.dirty = true;
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
     }
+
+    pub fn take_dirty(&mut self) -> bool {
+        mem::take(&mut self.dirty)
+    }
+
+    pub fn snapshot(&self) -> Vec<NatSnapshot> {
+        self.entries.iter().map(|&(ip, is_udp, ref s)| (ip, is_udp, s.interval_ms, s.ceiling_ms, s.updated_s)).collect()
+    }
+
+    pub fn restore(&mut self, entries: Vec<NatSnapshot>, now_s: u64) {
+        const MAX_AGE_SECS: u64 = 7 * 86_400;
+        for (ip, is_udp, interval_ms, ceiling_ms, updated_s) in entries {
+            if updated_s > 0 && now_s.saturating_sub(updated_s) > MAX_AGE_SECS {
+                continue;
+            }
+            let (_, min, max, _) = Self::bounds(is_udp);
+            let interval_ms = interval_ms.clamp(min, max);
+            let ceiling_ms = ceiling_ms.map(|c| c.clamp(10_000, 360_000));
+            if let Some(pos) = self.entries.iter().position(|&(k_ip, k_udp, _)| k_ip == ip && k_udp == is_udp) {
+                self.entries.remove(pos);
+            }
+            if self.entries.len() >= NAT_CAP {
+                self.entries.remove(0);
+            }
+            self.entries.push((ip, is_udp, NatState { interval_ms, good_pings: 0, ceiling_ms, updated_s }));
+        }
+        self.dirty = false;
+    }
+}
+
+/// Effective pre-warm pool size, throttling unused spares during quiet trickle and recovering on traffic bursts.
+fn prewarm_target(ready: usize, used: u32, expired: u32, is_recent: bool) -> usize {
+    let burst_ok = !(expired >= 4 && used < expired);
+    let ready_target = if expired >= 6 && used.saturating_mul(2) < expired {
+        0
+    } else if expired >= 4 && used < expired {
+        ready.min(1)
+    } else {
+        ready
+    };
+    ready_target.max(usize::from(burst_ok && is_recent))
 }
 
 fn save_quic_cache(server: &Server, quic: &Quic) {
@@ -1193,9 +1254,13 @@ impl Core {
             server.pre_used.set(used);
             server.pre_expired.set(expired);
         }
-        let burst_ok = !(expired >= 4 && used < expired);
-        let is_burst = burst_ok && last != 0 && self.now - last < BURST;
-        while pool.len() < server.ready.max(is_burst.into())
+        let is_recent = last != 0 && self.now.saturating_sub(last) < BURST;
+        if is_recent && expired > 0 {
+            expired = expired.saturating_sub(1);
+            server.pre_expired.set(expired);
+        }
+        let target = prewarm_target(server.ready, used, expired, is_recent);
+        while pool.len() < target
             && let Ok(spare) = self.start(server, Token::default())
         {
             pool.push(spare);
@@ -1872,6 +1937,7 @@ impl Core {
                             conn.server.h3_fails.set(fails);
                             if fails >= 2 {
                                 conn.server.h3_fallback_until.set(self.now + 300_000);
+                                self.cache_dirty = true;
                                 note!(
                                     Info,
                                     "{} QUIC/H3 unreachable ({fails}x), falling back to H2 for 5m",
@@ -2105,7 +2171,9 @@ impl Core {
             && let Some(quic) = &h3.quic
         {
             conn.server.h3_fails.set(0);
-            conn.server.h3_fallback_until.set(0);
+            if conn.server.h3_fallback_until.replace(0) != 0 {
+                self.cache_dirty = true;
+            }
             save_quic_cache(&conn.server, quic);
         }
         if conn.is_shared() {
@@ -2655,5 +2723,35 @@ mod tests {
         // Network change clears learned state back to defaults.
         nat.clear();
         assert_eq!(nat.interval(ip, true), NAT_UDP_DEFAULT);
+    }
+
+    #[test]
+    fn nat_learner_snapshot_and_restore_clamps_and_filters_stale() {
+        let now_s = 1_700_000_000;
+        let mut nat = NatLearner::default();
+        let ip = IpAddr::from([10, 2, 3, 4]);
+        let old_ip = IpAddr::from([10, 2, 3, 5]);
+        nat.restore(
+            vec![
+                (ip, true, 35_000, Some(45_000), now_s - 60),
+                (old_ip, true, 25_000, None, now_s - 8 * 86_400),
+            ],
+            now_s,
+        );
+        assert_eq!(nat.interval(Some(ip), true), 35_000);
+        assert_eq!(nat.interval(Some(old_ip), true), NAT_UDP_DEFAULT);
+        assert!(!nat.take_dirty());
+        assert_eq!(nat.snapshot().len(), 1);
+    }
+
+    #[test]
+    fn prewarm_target_throttles_unused_spares_and_recovers_on_burst() {
+        assert_eq!(prewarm_target(2, 4, 2, false), 2);
+        assert_eq!(prewarm_target(2, 4, 2, true), 2);
+        assert_eq!(prewarm_target(0, 0, 0, true), 1);
+        assert_eq!(prewarm_target(2, 3, 4, true), 1);
+        assert_eq!(prewarm_target(2, 2, 6, false), 0);
+        assert_eq!(prewarm_target(2, 2, 6, true), 0);
+        assert_eq!(prewarm_target(2, 3, 6, false), 1);
     }
 }

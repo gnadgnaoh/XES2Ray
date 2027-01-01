@@ -23,6 +23,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use crate::api::Caller;
+use crate::cache;
 use crate::config::{Config, Counter, Inbound, Kind, Options, Place, Server};
 use crate::conn::{Conn, NatLearner};
 use crate::device::Device;
@@ -226,6 +227,9 @@ pub struct Core {
     /// When we have made mistakes.
     pub mistakes: Vec<u64>,
     push: Option<(OwnedFd, u64)>,
+    cache_dir: Option<OwnedFd>,
+    pub cache_dirty: bool,
+    cache_saved_at: u64,
 }
 
 fn listener(inbound: &Inbound, address: SocketAddr, kind: Type) -> Result<Socket> {
@@ -434,11 +438,107 @@ impl Core {
             seed: u64::from_ne_bytes(seed) | 1,
             mistakes: Vec::new(),
             push: push_channel(),
+            cache_dir: cache::open_dir(),
+            cache_dirty: false,
+            cache_saved_at: 0,
         };
+        core.load_cache();
         if !members.is_empty() {
             core.stand_in(members, config.used);
         }
         Ok(core)
+    }
+
+    fn load_cache(&mut self) {
+        let Some(dir) = &self.cache_dir else { return };
+        let now_s = unix_secs();
+        let Some(learned) = cache::load_from(dir, now_s) else { return };
+        self.nat.restore(learned.nat, now_s);
+        for (tag, until_s) in learned.h3_blocked {
+            let until_ms = self.now.saturating_add(until_s.saturating_sub(now_s) * 1000);
+            for server in &self.servers {
+                if cache::base_tag(&server.tag) == tag {
+                    server.h3_fallback_until.set(until_ms);
+                    server.h3_fails.set(2);
+                }
+            }
+        }
+        let boot = sys::time();
+        for dist in learned.distances {
+            for server in &self.servers {
+                if cache::base_tag(&server.tag) == dist.server {
+                    server.distances.borrow_mut().restore(dist.guess, &dist.entries, boot);
+                    if let Some(veils) = &server.veils
+                        && let Some(fake) = &veils.fake
+                    {
+                        fake.known.borrow_mut().restore(dist.guess, &dist.entries, boot);
+                    }
+                }
+            }
+        }
+        self.quiet_ports = learned.quiet_ports;
+    }
+
+    fn take_cache_dirty(&mut self) -> bool {
+        let mut dirty = mem::take(&mut self.cache_dirty);
+        dirty |= self.nat.take_dirty();
+        for server in &self.servers {
+            dirty |= server.distances.borrow_mut().take_dirty();
+            if let Some(veils) = &server.veils
+                && let Some(fake) = &veils.fake
+            {
+                dirty |= fake.known.borrow_mut().take_dirty();
+            }
+        }
+        dirty
+    }
+
+    fn save_cache(&mut self) {
+        let Some(dir) = &self.cache_dir else { return };
+        let now_s = unix_secs();
+        let boot = sys::time();
+        let mut h3_blocked: Vec<(String, u64)> = Vec::new();
+        let mut distances: Vec<cache::ServerDistances> = Vec::new();
+        for server in &self.servers {
+            let base = cache::base_tag(&server.tag);
+            let until = server.h3_fallback_until.get();
+            if until > self.now && !h3_blocked.iter().any(|(tag, _)| tag == base) {
+                let rem_s = until.saturating_sub(self.now).div_ceil(1000).min(300);
+                h3_blocked.push((base.to_owned(), now_s.saturating_add(rem_s)));
+            }
+            if !distances.iter().any(|d| d.server == base) {
+                let (mut guess, mut entries) = server.distances.borrow().snapshot(boot);
+                if let Some(veils) = &server.veils
+                    && let Some(fake) = &veils.fake
+                {
+                    let (fg, fe) = fake.known.borrow().snapshot(boot);
+                    if guess == 7 && fg != 7 {
+                        guess = fg;
+                    }
+                    for entry in fe {
+                        if !entries.contains(&entry) && entries.len() < 64 {
+                            entries.push(entry);
+                        }
+                    }
+                }
+                if guess != 7 || !entries.is_empty() {
+                    distances.push(cache::ServerDistances {
+                        server: base.to_owned(),
+                        guess,
+                        entries,
+                        updated_s: now_s,
+                    });
+                }
+            }
+        }
+        let learned = cache::Learned {
+            nat: self.nat.snapshot(),
+            h3_blocked,
+            distances,
+            quiet_ports: self.quiet_ports.iter().copied().filter(|&(_, score)| score >= 2).collect(),
+        };
+        let _ = cache::save_to(dir, &learned, now_s);
+        self.cache_saved_at = self.now;
     }
 
     /// Tells the daemon that downstream bytes arrived on a proxied FCM push connection.
@@ -542,6 +642,9 @@ impl Core {
             }
             #[cfg(feature = "mistakes")]
             self.audit();
+        }
+        if self.cache_dir.is_some() && self.take_cache_dirty() {
+            self.save_cache();
         }
         self.say_goodbye();
         Ok(())
@@ -765,7 +868,11 @@ impl Core {
             return;
         }
         if let Some((_, score)) = self.quiet_ports.iter_mut().find(|(p, _)| *p == port) {
-            *score = (*score + 1).min(8);
+            let next = (*score + 1).min(8);
+            if next >= 2 && next != *score {
+                self.cache_dirty = true;
+            }
+            *score = next;
         } else {
             if self.quiet_ports.len() >= 64 {
                 self.quiet_ports.remove(0);
@@ -776,10 +883,14 @@ impl Core {
 
     pub fn note_client_first(&mut self, port: u16) {
         if let Some(at) = self.quiet_ports.iter().position(|(p, _)| *p == port) {
-            if self.quiet_ports[at].1 <= 1 {
+            let prev = self.quiet_ports[at].1;
+            if prev <= 1 {
                 self.quiet_ports.remove(at);
             } else {
                 self.quiet_ports[at].1 -= 1;
+            }
+            if prev >= 2 {
+                self.cache_dirty = true;
             }
         }
     }
@@ -791,7 +902,11 @@ impl Core {
         self.names.reset_all_health();
         for server in &self.servers {
             server.h3_fails.set(0);
-            server.h3_fallback_until.set(0);
+            if server.h3_fallback_until.replace(0) > self.now {
+                self.cache_dirty = true;
+            }
+            server.pre_used.set(0);
+            server.pre_expired.set(0);
         }
         // Retire idle TCP/H2 pooled connections so stale sockets from the old network are not reused.
         // Active H3 connections are left untouched so SOCK_DESTROY semantics are preserved.
@@ -844,6 +959,12 @@ impl Core {
         }
         self.sweep_sessions();
         self.sweep_names();
+        if self.cache_dir.is_some()
+            && (self.cache_saved_at == 0 || now.saturating_sub(self.cache_saved_at) >= 30_000)
+            && self.take_cache_dirty()
+        {
+            self.save_cache();
+        }
         self.sweeps = false;
         let all_empty = self.flows.len() + self.pipes.len() + self.sessions.len() == 0;
         let idle_quiet = now.saturating_sub(self.last_active) >= IDLE_TRIM
@@ -1028,6 +1149,10 @@ impl Core {
             );
         }
     }
+}
+
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
 fn is_here(door: &Door, address: Option<SocketAddr>) -> bool {

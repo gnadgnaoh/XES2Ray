@@ -209,6 +209,13 @@ pub fn push_heartbeat(timeout_ms: u64) {
     });
 }
 
+/// Whether Android Battery Saver is currently active (`settings get global low_power == 1`).
+pub fn is_battery_saver() -> bool {
+    let mut command = Command::new("cmd");
+    command.args(["settings", "get", "global", "low_power"]);
+    sys::run(&mut command, &[], Duration::from_secs(1)).is_ok_and(|out| text(&out.stdout) == "1")
+}
+
 /// Releases the short wake lock early once the heartbeat reply has arrived.
 pub fn release_push_wake() {
     let _ = fs::write("/sys/power/wake_unlock", PUSH_WAKE_LOCK);

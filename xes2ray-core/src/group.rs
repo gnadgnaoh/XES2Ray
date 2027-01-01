@@ -70,6 +70,7 @@ pub struct Group {
     /// The one in use.
     pub used: usize,
     failed: Vec<u32>,
+    rtt_ms: Vec<u64>,
     rest: (u64, u64),
     search: Option<Search>,
     /// When the next timer is due, or 0.
@@ -126,6 +127,7 @@ impl Group {
             members,
             used,
             failed: vec![0; count],
+            rtt_ms: vec![0; count],
             rest,
             search: None,
             wake: 0,
@@ -169,6 +171,8 @@ impl Group {
         let (member, since, _) = search.asked.swap_remove(at);
         if works {
             self.failed[member] = 0;
+            let rtt = now.saturating_sub(since).max(1);
+            self.rtt_ms[member] = if self.rtt_ms[member] == 0 { rtt } else { (self.rtt_ms[member] * 3 + rtt) / 4 };
         } else {
             self.failed[member] = self.failed[member].saturating_add(1);
         }
@@ -203,6 +207,7 @@ impl Group {
         let delay = self.rest.0.min(3_000);
         self.back = clock + delay;
         self.failed.fill(0);
+        self.rtt_ms.fill(0);
         (self.used != 0 && self.search.is_none()).then_some(delay)
     }
 
@@ -233,7 +238,7 @@ impl Group {
             let left = match due {
                 _ if is_due => {
                     let mut others: Vec<usize> = (0..self.members.len()).filter(|at| *at != self.used).collect();
-                    others.sort_by_key(|&at| (self.failed[at] > 0, self.failed[at], at));
+                    others.sort_by_key(|&at| (self.failed[at] > 0, self.failed[at], latency_rank(self.rtt_ms[at]), at));
                     others.into()
                 }
                 _ if self.used != 0 && clock >= self.back => (0..self.used).collect(),
@@ -325,6 +330,17 @@ impl Search {
                 self.next = 0;
             }
         }
+    }
+}
+
+/// Orders healthy backups: proven fast (<250 ms) first, unmeasured next, slow backups by 250 ms bands.
+fn latency_rank(rtt_ms: u64) -> u64 {
+    if rtt_ms == 0 {
+        1
+    } else if rtt_ms < 250 {
+        0
+    } else {
+        1 + rtt_ms / 250
     }
 }
 
@@ -780,6 +796,24 @@ mod tests {
         world.fails(0);
         assert_eq!(world.after(0).1, Step::Use { before: 0, is_better: false });
         assert_eq!(world.group.used, 2);
+    }
+
+    #[test]
+    fn failover_prefers_lower_latency_healthy_backups() {
+        let mut world = World::new(3);
+        world.group.rtt_ms[1] = 900;
+        world.group.rtt_ms[2] = 120;
+        world.doubt(0, true);
+        assert_eq!(world.after(0).0, [0]);
+        world.fails(0);
+        assert_eq!(world.after(0).0, [2]);
+        world.answers(2);
+        assert_eq!(world.after(0).0, [0]);
+        world.fails(0);
+        assert_eq!(world.after(0).1, Step::Use { before: 0, is_better: false });
+        assert_eq!(world.group.used, 2);
+        world.group.reset_network(world.now);
+        assert_eq!(world.group.rtt_ms, [0, 0, 0]);
     }
 
     #[test]

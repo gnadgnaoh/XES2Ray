@@ -8,6 +8,7 @@ mod ask;
 mod blake2;
 mod blake3;
 mod browsers;
+mod cache;
 mod config;
 mod conn;
 mod core;

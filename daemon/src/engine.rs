@@ -147,6 +147,7 @@ pub struct Engine {
     /// Which of several servers was in use at each place. They need not all work everywhere.
     habits: Vec<Habit>,
     push: Push,
+    online: bool,
 }
 
 struct Habit {
@@ -200,6 +201,7 @@ impl Engine {
             traffic: Traffic::default(),
             habits,
             push,
+            online: false,
         })
     }
 
@@ -278,6 +280,7 @@ impl Engine {
             && self.core.is_none()
         {
             self.network = root.network()?;
+            self.online = self.network.interface.is_some();
         }
         self.look_at_sim(&plan);
         let here = plan.at(&self.network);
@@ -508,7 +511,7 @@ impl Engine {
     }
 
     pub fn hear_push_alarm(&mut self) {
-        self.push.hear_alarm(self.state.on && self.core.is_some());
+        self.push.hear_alarm(self.state.on && self.core.is_some(), self.online);
     }
 
     /// The device woke from a long Deep Sleep (>10 min); refresh learned network state and stale pools.
@@ -612,6 +615,7 @@ impl Engine {
             return Ok(());
         }
         let mut network = root.network().inspect_err(|_| self.sims.postpone())?;
+        self.online = network.interface.is_some();
         if self.state.plan.as_ref().is_some_and(Plan::needs_carrier) {
             self.sims.tell(&mut network);
         }
@@ -663,6 +667,7 @@ impl Engine {
         if matches!(self.way, Way::Root(_)) {
             return;
         }
+        self.online = network.interface.is_some();
         let Some(old) = self.move_to(network).filter(|_| self.state.on && self.retry.is_none()) else { return };
         // Connections may never leave the old network, and without root nobody can close them one by one.
         // When the core ends, apps notice at once.

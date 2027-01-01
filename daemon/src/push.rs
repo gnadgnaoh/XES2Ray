@@ -297,28 +297,49 @@ impl Learner {
         Action::Disarm
     }
 
-    fn on_alarm(&mut self, now_ms: u64) -> AlarmAction {
+    fn is_due(&self, now_ms: u64) -> bool {
         if now_ms < self.cooldown_until {
-            return AlarmAction::Disarm;
+            return false;
         }
-        let Some(active) = &self.active else { return AlarmAction::Disarm };
+        let Some(active) = &self.active else { return false };
         let Some(interval) = self.learned.get(&active.key).and_then(|memory| memory.interval) else {
-            return AlarmAction::Disarm;
+            return false;
+        };
+        now_ms >= active.heard.saturating_add(interval)
+    }
+
+    fn on_alarm_checked(&mut self, now_ms: u64, defer: bool) -> (AlarmAction, bool) {
+        if now_ms < self.cooldown_until {
+            return (AlarmAction::Disarm, false);
+        }
+        let Some(active) = &self.active else { return (AlarmAction::Disarm, false) };
+        let Some(interval) = self.learned.get(&active.key).and_then(|memory| memory.interval) else {
+            return (AlarmAction::Disarm, false);
         };
         let due = active.heard.saturating_add(interval);
         if now_ms < due {
-            return AlarmAction::ReArm(due);
+            return (AlarmAction::ReArm(due), false);
+        }
+        if defer {
+            let release = mem::take(&mut self.nudged);
+            self.nudged_at = None;
+            return (AlarmAction::ReArm(now_ms.saturating_add(interval)), release);
         }
         if self.nudged {
             self.unanswered = self.unanswered.saturating_add(1);
             if self.unanswered >= MAX_UNANSWERED {
                 self.enter_cooldown(now_ms);
-                return AlarmAction::Disarm;
+                return (AlarmAction::Disarm, false);
             }
         }
         self.nudged = true;
         self.nudged_at = Some(now_ms);
-        AlarmAction::FireAndArm(now_ms.saturating_add(interval.min(ACK_TIMEOUT_MS)))
+        (AlarmAction::FireAndArm(now_ms.saturating_add(interval.min(ACK_TIMEOUT_MS))), false)
+    }
+
+    #[cfg(test)]
+    fn on_alarm(&mut self, now_ms: u64) -> AlarmAction {
+        self.on_alarm_checked(now_ms, false).0
     }
 
     fn load(&mut self, stored: &[StoredPush], now_s: u64) {
@@ -479,7 +500,7 @@ impl Push {
         }
     }
 
-    pub fn hear_alarm(&mut self, active: bool) {
+    pub fn hear_alarm(&mut self, active: bool, online: bool) {
         let Some(io) = &self.io else { return };
         let mut ticks = 0u64;
         unsafe { libc::read(io.alarm.as_raw_fd(), (&raw mut ticks).cast(), size_of::<u64>()) };
@@ -488,7 +509,16 @@ impl Push {
             self.reset_active();
             return;
         }
-        match self.learner.on_alarm(boot_ms()) {
+        let now = boot_ms();
+        let defer = self.learner.is_due(now) && (!online || android::is_battery_saver());
+        let (action, release) = self.learner.on_alarm_checked(now, defer);
+        if release {
+            android::release_push_wake();
+        }
+        if defer {
+            debug!("push heartbeat deferred (online={online})");
+        }
+        match action {
             AlarmAction::FireAndArm(at) => {
                 let timeout = self.learner.wake_timeout_ms();
                 debug!(
@@ -708,5 +738,26 @@ mod tests {
             learner.on_end(generation, "px-cf", mobile, 120_000, true, 0, base + 120_000);
         }
         assert_eq!(learner.on_heard(generation, "px-cf", mobile, 900_000), (Action::Disarm, false));
+    }
+
+    #[test]
+    fn defers_alarm_during_battery_saver_or_offline_without_cooldown() {
+        let mut learner = Learner::default();
+        let (generation, _) = learner.next_generation();
+        let mobile = Some(Kind::Mobile);
+        learner.on_end(generation, "px-cf", mobile, 120_000, true, 0, 120_000);
+        learner.on_end(generation, "px-cf", mobile, 120_000, true, 0, 240_000);
+        assert_eq!(learner.on_heard(generation, "px-cf", mobile, 100_000), (Action::Arm(202_000), false));
+        learner.nudged = true;
+        learner.nudged_at = Some(200_000);
+        for step in 0..5 {
+            let now = 202_000 + step * 102_000;
+            let (action, release) = learner.on_alarm_checked(now, true);
+            assert_eq!(action, AlarmAction::ReArm(now + 102_000));
+            assert_eq!(release, step == 0);
+            assert_eq!(learner.unanswered, 0);
+            assert_eq!(learner.cooldown_until, 0);
+        }
+        assert_eq!(learner.on_alarm_checked(800_000, false), (AlarmAction::FireAndArm(890_000), false));
     }
 }

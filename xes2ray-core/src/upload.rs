@@ -983,6 +983,23 @@ pub fn upload_role(mode: Mode) -> Role {
     }
 }
 
+/// Computes packet-up batching pause, tightening slightly on fast low-RTT links and widening under load.
+fn adaptive_pause(base: u64, in_flight: usize, post_rtt: u64) -> u64 {
+    if base == 0 || in_flight == 0 {
+        return 0;
+    }
+    let in_flight = in_flight as u64;
+    let max_pause = base.saturating_mul(3);
+    let scaled = if in_flight >= 8 {
+        base.saturating_mul(1 + (in_flight - 7) / 4).min(max_pause)
+    } else if post_rtt > 0 && post_rtt < base && in_flight < 4 {
+        post_rtt.max((base / 2).max(1))
+    } else {
+        base
+    };
+    if post_rtt > 0 { scaled.max((post_rtt / 2).min(max_pause)) } else { scaled }
+}
+
 /// How long to wait before the next part of an upload, so that more goes together.
 fn pause(http: &Http, flow: &Flow) -> u64 {
     let base = match flow.near {
@@ -990,13 +1007,7 @@ fn pause(http: &Http, flow: &Flow) -> u64 {
         Near::Session(_) | Near::Bus(_, true) => http.pause.min(DATAGRAM_PAUSE),
         Near::App(_) | Near::Bus(_, false) => http.pause,
     };
-    if base == 0 || flow.posts.is_empty() {
-        return 0;
-    }
-    let in_flight = flow.posts.len() as u64;
-    let scaled =
-        if in_flight >= 8 { base.saturating_mul(1 + (in_flight - 7) / 4).min(base.saturating_mul(3)) } else { base };
-    if flow.post_rtt > 0 { scaled.max((flow.post_rtt / 2).min(base.saturating_mul(3))) } else { scaled }
+    adaptive_pause(base, flow.posts.len(), flow.post_rtt)
 }
 
 /// The path of a request: the one in the config, a UUID, and a number.
@@ -1043,5 +1054,16 @@ mod tests {
         // Frames without records around them go out one by one.
         let layout = Layout { sealed: false, front: SMALL_FRONT, gap: h2::HEAD };
         assert_eq!((layout.room(16), layout.place(0).1), (tls::LARGEST - SMALL_FRONT, tls::LARGEST - SMALL_FRONT));
+    }
+
+    #[test]
+    fn adaptive_pause_tightens_on_low_rtt_and_widens_under_load() {
+        assert_eq!(adaptive_pause(30, 0, 10), 0);
+        assert_eq!(adaptive_pause(0, 4, 10), 0);
+        assert_eq!(adaptive_pause(30, 2, 10), 15);
+        assert_eq!(adaptive_pause(30, 2, 22), 22);
+        assert_eq!(adaptive_pause(30, 12, 20), 60);
+        assert_eq!(adaptive_pause(30, 2, 120), 60);
+        assert_eq!(adaptive_pause(30, 2, 500), 90);
     }
 }

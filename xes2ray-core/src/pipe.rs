@@ -41,10 +41,64 @@ enum HostKey {
     V6([u8; 8]),
 }
 
+fn root_domain(name: &str) -> String {
+    let trimmed = name.trim_end_matches('.');
+    let labels: Vec<&str> = trimmed.split('.').filter(|label| !label.is_empty()).collect();
+    if labels.len() <= 2 {
+        return labels.join(".").to_ascii_lowercase();
+    }
+    let tld = labels[labels.len() - 1].to_ascii_lowercase();
+    let sld = labels[labels.len() - 2].to_ascii_lowercase();
+    let is_cc_two_part = tld.len() == 2
+        && tld.bytes().all(|b| b.is_ascii_alphabetic())
+        && matches!(
+            sld.as_str(),
+            "co" | "com"
+                | "net"
+                | "org"
+                | "gov"
+                | "edu"
+                | "ac"
+                | "mil"
+                | "go"
+                | "or"
+                | "ne"
+                | "gr"
+                | "id"
+                | "sch"
+                | "nic"
+                | "res"
+                | "gen"
+                | "ind"
+                | "firm"
+                | "store"
+                | "web"
+                | "info"
+                | "biz"
+                | "nom"
+                | "pro"
+        );
+    let is_platform = matches!(
+        (sld.as_str(), tld.as_str()),
+        ("github", "io")
+            | ("pages", "dev")
+            | ("workers", "dev")
+            | ("vercel", "app")
+            | ("netlify", "app")
+            | ("herokuapp", "com")
+            | ("appspot", "com")
+            | ("cloudfront", "net")
+            | ("amazonaws", "com")
+            | ("azurewebsites", "net")
+    );
+    let take = if is_cc_two_part || is_platform { 3 } else { 2 };
+    labels[labels.len() - take..].join(".").to_ascii_lowercase()
+}
+
 impl HostKey {
     fn of(target: &Target) -> Self {
         if let Some(name) = target.name() {
-            return Self::Name(Rc::from(name));
+            return Self::Name(Rc::from(root_domain(name)));
         }
         match target.ip {
             Some(IpAddr::V4(ip)) => {
@@ -690,5 +744,21 @@ mod tests {
         mem.record_success(&d, 50, 42_000 + CANARY_INTERVAL + 2);
         assert!(!mem.should_detour(&d, 42_000 + CANARY_INTERVAL + 3));
         assert_eq!(mem.patience(), 800);
+    }
+
+    #[test]
+    fn direct_memory_groups_subdomains_by_root_domain() {
+        let mut mem = DirectMemory::default();
+        mem.record_failure(&Target::named("cdn1.api.blocked.com", 443), 1_000);
+        assert!(mem.should_detour(&Target::named("cdn2.static.blocked.com", 443), 2_000));
+        assert!(!mem.should_detour(&Target::named("other.com", 443), 2_000));
+
+        mem.record_failure(&Target::named("img.a.com.vn", 443), 3_000);
+        assert!(mem.should_detour(&Target::named("a.com.vn", 443), 4_000));
+        assert!(!mem.should_detour(&Target::named("b.com.vn", 443), 4_000));
+
+        mem.record_failure(&Target::named("app1.workers.dev", 443), 5_000);
+        assert!(mem.should_detour(&Target::named("api.app1.workers.dev", 443), 6_000));
+        assert!(!mem.should_detour(&Target::named("app2.workers.dev", 443), 6_000));
     }
 }

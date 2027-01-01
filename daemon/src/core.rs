@@ -200,6 +200,10 @@ impl Core {
             command.env("XES_PUSH_FD", fd.as_raw_fd().to_string()).env("XES_PUSH_GEN", generation.to_string());
             sys::pass_on(&mut command, fd);
         }
+        if let Ok(cache_fd) = open_cache_dir(user) {
+            command.env("XES_CACHE_FD", cache_fd.as_raw_fd().to_string());
+            sys::pass_on(&mut command, cache_fd);
+        }
         let mut complete = config.clone();
         prepare_outbounds(&mut complete, user.is_some(), congestion_control());
         let servers = servers(&complete);
@@ -675,6 +679,21 @@ fn make_private(directory: &Path, user: Option<u32>) -> Result<()> {
         std::os::unix::fs::chown(directory, user, Some(GROUP))?;
     }
     Ok(())
+}
+
+/// Opens the persistent cache directory shared across core restarts as an `O_DIRECTORY` fd.
+fn open_cache_dir(user: Option<u32>) -> Result<OwnedFd> {
+    let cache = Path::new("cache");
+    if !cache.exists() {
+        fs::create_dir(cache)?;
+    }
+    fs::set_permissions(cache, Permissions::from_mode(0o700))?;
+    if user.is_some() {
+        std::os::unix::fs::chown(cache, user, Some(GROUP))?;
+        let _ = std::os::unix::fs::chown(cache.join("learned.json"), user, Some(GROUP));
+    }
+    sys::owned(unsafe { libc::open(c"cache".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) })
+        .context("cannot open core cache directory")
 }
 
 #[cfg(test)]

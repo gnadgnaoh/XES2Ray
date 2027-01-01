@@ -326,6 +326,8 @@ pub enum Next {
     Go(Vec<u8>),
 }
 
+pub type DistanceEntry = (IpAddr, IpAddr, u8);
+
 /// How far servers are away, by both ends of a connection, and until when that is known.
 pub struct Distances {
     list: Vec<((IpAddr, IpAddr), Option<u8>, u64)>,
@@ -336,11 +338,19 @@ pub struct Distances {
     most: Vec<((IpAddr, IpAddr), u8, u64)>,
     /// How many consecutive times distance search returned None per endpoint pair.
     unknown_tries: Vec<((IpAddr, IpAddr), u8)>,
+    dirty: bool,
 }
 
 impl Default for Distances {
     fn default() -> Self {
-        Self { list: Vec::new(), wrong: Vec::new(), guess: GUESS, most: Vec::new(), unknown_tries: Vec::new() }
+        Self {
+            list: Vec::new(),
+            wrong: Vec::new(),
+            guess: GUESS,
+            most: Vec::new(),
+            unknown_tries: Vec::new(),
+            dirty: false,
+        }
     }
 }
 
@@ -365,6 +375,7 @@ impl Distances {
                 if hops > 0 && hops <= USUAL {
                     self.guess = hops;
                 }
+                self.dirty = true;
                 now.saturating_add(FRESH)
             }
             None => {
@@ -420,6 +431,38 @@ impl Distances {
         let limit = self.most.iter().find(|&&(other, _, _)| other == ends).map_or(u8::MAX, |&(_, most, _)| most);
         if hops < USUAL && hops < limit {
             self.put(ends, Some(hops + 1), now);
+        }
+    }
+
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+
+    pub fn snapshot(&self, now: u64) -> (u8, Vec<DistanceEntry>) {
+        let entries = self
+            .list
+            .iter()
+            .filter_map(|&((own, peer), hops, until)| {
+                let hops = hops?;
+                (now < until && hops > 0 && hops <= FARTHEST).then_some((own, peer, hops))
+            })
+            .take(64)
+            .collect();
+        (self.guess, entries)
+    }
+
+    pub fn restore(&mut self, guess: u8, entries: &[DistanceEntry], now: u64) {
+        if (1..=USUAL).contains(&guess) {
+            self.guess = guess;
+        }
+        for &(own, peer, hops) in entries.iter().take(64) {
+            if !(1..=FARTHEST).contains(&hops) {
+                continue;
+            }
+            let ends = (own, peer);
+            if !self.list.iter().any(|&(other, ..)| other == ends) {
+                self.list.push((ends, Some(hops), now.saturating_add(FRESH)));
+            }
         }
     }
 }
