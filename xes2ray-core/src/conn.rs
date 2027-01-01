@@ -172,12 +172,8 @@ impl NatLearner {
                 if self.entries.len() >= NAT_CAP {
                     self.entries.remove(0);
                 }
-                let state = NatState {
-                    interval_ms: proposed,
-                    good_pings: 0,
-                    ceiling_ms: Some(silence_ms),
-                    updated_s: now_s,
-                };
+                let state =
+                    NatState { interval_ms: proposed, good_pings: 0, ceiling_ms: Some(silence_ms), updated_s: now_s };
                 self.entries.push((ip, is_udp, state));
             }
         }
@@ -2732,10 +2728,7 @@ mod tests {
         let ip = IpAddr::from([10, 2, 3, 4]);
         let old_ip = IpAddr::from([10, 2, 3, 5]);
         nat.restore(
-            vec![
-                (ip, true, 35_000, Some(45_000), now_s - 60),
-                (old_ip, true, 25_000, None, now_s - 8 * 86_400),
-            ],
+            vec![(ip, true, 35_000, Some(45_000), now_s - 60), (old_ip, true, 25_000, None, now_s - 8 * 86_400)],
             now_s,
         );
         assert_eq!(nat.interval(Some(ip), true), 35_000);
