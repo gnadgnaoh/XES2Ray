@@ -753,12 +753,12 @@ mod tests {
         assert!(mem.should_detour(&Target::named("cdn2.static.blocked.com", 443), 2_000));
         assert!(!mem.should_detour(&Target::named("other.com", 443), 2_000));
 
-        mem.record_failure(&Target::named("img.a.com.vn", 443), 3_000);
-        assert!(mem.should_detour(&Target::named("a.com.vn", 443), 4_000));
-        assert!(!mem.should_detour(&Target::named("b.com.vn", 443), 4_000));
+        mem.record_failure(&Target::named("img.a.com.vn", 443), 20_000);
+        assert!(mem.should_detour(&Target::named("a.com.vn", 443), 21_000));
+        assert!(!mem.should_detour(&Target::named("b.com.vn", 443), 21_000));
 
-        mem.record_failure(&Target::named("app1.workers.dev", 443), 5_000);
-        assert!(mem.should_detour(&Target::named("api.app1.workers.dev", 443), 6_000));
-        assert!(!mem.should_detour(&Target::named("app2.workers.dev", 443), 6_000));
+        mem.record_failure(&Target::named("app1.workers.dev", 443), 40_000);
+        assert!(mem.should_detour(&Target::named("api.app1.workers.dev", 443), 41_000));
+        assert!(!mem.should_detour(&Target::named("app2.workers.dev", 443), 41_000));
     }
 }
