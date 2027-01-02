@@ -1109,6 +1109,7 @@ fn one_fake_name(daemon: &mut Daemon, is_quic: bool, way: &str, more: &Value) ->
             "md5" => fake.options.contains(&19) && !real.options.contains(&19) && fake.place == real.place,
             "ack" => real.confirmed.wrapping_sub(fake.confirmed) >= 1 << 23 && fake.place == real.place,
             "checksum" => fake.is_broken && !real.is_broken && fake.place == real.place,
+            "datanoack" => fake.flags & 0x10 == 0 && real.flags & 0x10 != 0 && fake.place == real.place,
             _ => (ends_early(fake) || is_too_far) && real.hops > DISTANCE + 5,
         };
         checks.push(expect(format!("it looks right, with {} hops and then {}", fake.hops, real.hops), is_right));

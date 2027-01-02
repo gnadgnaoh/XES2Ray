@@ -367,6 +367,7 @@ pub struct Seen {
     /// Port of the phone, one for each connection.
     pub port: u16,
     pub hops: u8,
+    pub flags: u8,
     pub place: u32,
     pub confirmed: u32,
     /// Kinds of the options that TCP has here.
@@ -423,6 +424,7 @@ impl Seen {
         Some(Self {
             port: number(head)?,
             hops: packet[8],
+            flags: if is_tcp { body[13] } else { 0 },
             place: if is_tcp { long(4) } else { 0 },
             confirmed: if is_tcp { long(8) } else { 0 },
             options,

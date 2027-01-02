@@ -185,7 +185,7 @@ class ProblemsTest {
         )
         val tcp = fakes("tcp", "fakehello", listOf(EmptyObject))
         val udp = fakes("udp", "fakequic", listOf(EmptyObject, json("count" to 16, "delay" to "0-1000")))
-        assertEquals(setOf(null, "sequence", "ttl", "timestamp", "md5", "ack", "checksum"), tcp.map { it.text("way") }.toSet())
+        assertEquals(setOf(null, "sequence", "ttl", "timestamp", "md5", "ack", "checksum", "datanoack"), tcp.map { it.text("way") }.toSet())
         assertEquals(setOf(null, "full", "ttl", "checksum"), udp.map { it.text("way") }.toSet())
 
         val hop = jsonOf("""{"type":"udphop","settings":{"mode":"intervalLocal"}}""")
