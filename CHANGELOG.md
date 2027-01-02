@@ -1,5 +1,9 @@
 # Thay đổi
 
+## 1.2.4
+
+- **Lớp sudoku của finalmask:** phần giải thích giờ nói rõ máy chủ Xray từ v26.12.31 không còn lớp này. App vẫn dùng được với máy chủ cũ hơn.
+
 ## 1.2.3
 
 - **Bật máy lên mà proxy chưa chạy được ngay:** app giờ vẫn coi là đang bật và tự thử lại. Trước đây app coi như đã tắt. Nếu bạn chọn chặn mạng khi không có proxy thì mạng vẫn bị chặn cho tới lúc chạy lại, không đi thẳng nữa. App bạn cho đi thẳng thì vẫn đi thẳng.

@@ -73,6 +73,8 @@ class UpstreamFieldsTest {
         val unknown = editor.keys.filterNot { path ->
             // Only our core has these.
             path.startsWith("streamSettings.finalmask.udp.fakequic.") || path.startsWith("streamSettings.finalmask.tcp.fakehello.") ||
+            // Xray has tsudoku instead since v26.12.31, but many servers are older.
+            path.startsWith("streamSettings.finalmask.udp.sudoku.") || path.startsWith("streamSettings.finalmask.tcp.sudoku.") ||
             path in upstream || upstream.any { path.startsWith("$it.") } || (path in whole && upstream.any { it.startsWith("$path.") })
         }
         assertEquals(emptyList<String>(), unknown)

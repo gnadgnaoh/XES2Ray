@@ -15,8 +15,8 @@ private val sudoku = fields {
 }
 
 private val sudokuHelp = t(
-    "Makes the data look like text or like low-entropy bytes instead of random noise.",
-    "Làm dữ liệu trông giống chữ hoặc byte có quy luật, thay vì nhiễu ngẫu nhiên.",
+    "Makes the data look like text or like low-entropy bytes instead of random noise. Xray v26.12.31 and later no longer has it.",
+    "Làm dữ liệu trông giống chữ hoặc byte có quy luật, thay vì nhiễu ngẫu nhiên. Máy chủ Xray từ v26.12.31 không còn lớp này.",
 )
 private val customHelp = t("Own bytes before the first data, for both sides.", "Tự đặt các byte gửi trước dữ liệu đầu tiên, cho cả hai phía.")
 
