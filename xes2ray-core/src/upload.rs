@@ -47,7 +47,7 @@ const DATAGRAM_PAUSE: u64 = 10;
 /// The server hears about a connection only after that if the app says nothing.
 const SILENT_APP: u64 = 100;
 /// How long the server may be quiet after the app has said everything.
-pub const AFTER_UPLOAD: u64 = 5_000;
+pub const AFTER_UPLOAD: u64 = 20_000;
 /// The first words of TLS are kept up to this length until there is an answer. They can be said again.
 const FIRST_WORDS: usize = 4096;
 
@@ -1065,5 +1065,10 @@ mod tests {
         assert_eq!(adaptive_pause(30, 12, 20), 60);
         assert_eq!(adaptive_pause(30, 2, 120), 60);
         assert_eq!(adaptive_pause(30, 2, 500), 90);
+    }
+
+    #[test]
+    fn after_upload_allows_weak_signal_tail() {
+        assert_eq!(AFTER_UPLOAD, 20_000);
     }
 }
