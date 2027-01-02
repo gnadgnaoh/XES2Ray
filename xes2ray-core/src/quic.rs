@@ -896,9 +896,9 @@ fn code(number: u64) -> VarInt {
 }
 
 /// The examples of RFC 9001, A.
-/// Whether an `EMSGSIZE` came from a PLPMTUD probe packet larger than the current validated MTU.
+/// Whether an `EMSGSIZE` came from a PLPMTUD probe packet (or async ICMP error without a known normal send size).
 fn is_mtu_probe_emsgsize(sent_each: Option<usize>, current_mtu: u16) -> bool {
-    sent_each.is_some_and(|size| size > usize::from(current_mtu))
+    sent_each.is_none_or(|size| size > usize::from(current_mtu))
 }
 
 #[cfg(test)]
@@ -1012,8 +1012,8 @@ mod tests {
     #[test]
     fn emsgsize_on_mtu_probe_does_not_trigger_fragmentation_fallback() {
         assert!(is_mtu_probe_emsgsize(Some(1452), 1400));
+        assert!(is_mtu_probe_emsgsize(None, 1400));
         assert!(!is_mtu_probe_emsgsize(Some(1400), 1400));
         assert!(!is_mtu_probe_emsgsize(Some(1200), 1400));
-        assert!(!is_mtu_probe_emsgsize(None, 1400));
     }
 }
