@@ -456,10 +456,16 @@ fn serve_echo(address: impl ToSocketAddrs) {
     thread::spawn(move || listener.incoming().flatten().for_each(|client| drop(thread::spawn(|| echo(client)))));
 }
 
+/// After so much of it the server ends connections for notifications.
+pub const SILENCE: Duration = Duration::from_secs(36);
+
 /// Tells the client who it is, again for each question.
 pub fn echo(mut client: TcpStream) {
     let mut question = QUESTION;
     let Ok(from) = client.peer_addr() else { return };
+    if client.local_addr().is_ok_and(|own| own.port() == 5228) {
+        client.set_read_timeout(Some(SILENCE)).unwrap();
+    }
     while client.read_exact(&mut question).is_ok() {
         if client.write_all(name_of(from.ip()).as_bytes()).is_err() {
             return;

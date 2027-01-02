@@ -2,6 +2,7 @@
 
 ## 1.2.4
 
+- **Thông báo qua proxy:** thông báo qua proxy không còn bị trễ do máy chủ cắt kết nối im lặng.
 - **Tối ưu lõi, chống DPI và độ ổn định (audit):** bổ sung TUN RX GSO/GRO, HTTP/2 preface theo trình duyệt, kiểu fake SNI `datanoack`, sửa dải bit `CONNMARK` và quyền `AID_DNS` cho DoH3 trên Android mới, tránh deadlock pipe/race condition trong daemon và ứng dụng.
 
 ## 1.2.3

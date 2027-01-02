@@ -178,13 +178,26 @@ fn broadcast(receiver: &str, extras: &[&str]) {
 }
 
 const PUSH_WAKE_LOCK: &str = "xes2ray_push";
+const PUSH_ACTION: &str = "com.google.android.intent.action.MCS_HEARTBEAT";
 
-/// Whether `com.google.android.gms` actually handles `MCS_HEARTBEAT` (false on microG).
+/// Whether `com.google.android.gms` handles `MCS_HEARTBEAT` right now (false on microG). It registers for that
+/// while it runs, so the list of receivers from its manifest does not have it.
 pub fn has_push_receiver() -> bool {
-    let mut command = Command::new("cmd");
-    command.args(["package", "query-receivers", "-a", "com.google.android.intent.action.MCS_HEARTBEAT"]);
-    sys::run(&mut command, &[], Duration::from_secs(3))
-        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("com.google.android.gms"))
+    let question = format!("dumpsys -t 4 activity broadcasts | grep -A 8 -F {PUSH_ACTION}:");
+    sys::run(Command::new("sh").args(["-c", &question]), &[], Duration::from_secs(5))
+        .is_ok_and(|out| has_receiver(&String::from_utf8_lossy(&out.stdout)))
+}
+
+fn has_receiver(list: &str) -> bool {
+    let header = format!("{PUSH_ACTION}:");
+    let mut lines = list.lines().map(str::trim);
+    while lines.any(|line| line == header) {
+        let mut own = lines.by_ref().take_while(|line| line.starts_with("BroadcastFilter{"));
+        if own.any(|line| line.contains(" com.google.android.gms/")) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Acquires a short kernel wake lock with an automatic timeout so Deep Sleep does not suspend mid-exchange.
@@ -199,14 +212,7 @@ pub fn push_heartbeat(timeout_ms: u64) {
     hold_push_wake(timeout_ms);
     thread::spawn(|| {
         let _ = Command::new("cmd")
-            .args([
-                "activity",
-                "broadcast",
-                "-a",
-                "com.google.android.intent.action.MCS_HEARTBEAT",
-                "-p",
-                "com.google.android.gms",
-            ])
+            .args(["activity", "broadcast", "-a", PUSH_ACTION, "-p", "com.google.android.gms"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -291,6 +297,25 @@ pub fn end_with_parent() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn play_services_are_found_while_they_listen() {
+        let list = |who: &str| {
+            format!(
+                "        com.google.android.intent.action.MCS_HEARTBEAT:
+          BroadcastFilter{{1a2b3c 10123/u0 ReceiverList{{4d5e6f 1234 {who}/10123/u0 remote:7a8b9c}}}}
+        com.example.OTHER:
+          BroadcastFilter{{1a2b3d 10123/u0 ReceiverList{{4d5e70 1234 com.google.android.gms/10123/u0 remote:7a8b9d}}}}
+"
+            )
+        };
+        assert!(has_receiver(&list("com.google.android.gms")));
+        assert!(!has_receiver(&list("com.example")));
+        assert!(has_receiver(&(list("com.example") + &list("com.google.android.gms"))));
+        // This only tells what somebody can do, not who listens.
+        assert!(!has_receiver("  Action: \"com.google.android.intent.action.MCS_HEARTBEAT\"\n"));
+        assert!(!has_receiver(""));
+    }
 
     #[test]
     fn packages_are_found_with_their_user() {

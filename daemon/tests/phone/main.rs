@@ -70,7 +70,8 @@ const PROXY_DNS: &str = "10.9.8.7";
 const BROWSER: App = App::of(10123);
 const BANK: App = App::of(10200);
 const SYSTEM: App = App::of(0);
-const PACKAGES: [(&str, u32); 2] = [("com.bank", BANK.uid), ("io.github.gnadgnaoh.xes2ray", OURS)];
+const PACKAGES: [(&str, u32); 3] =
+    [("com.bank", BANK.uid), ("io.github.gnadgnaoh.xes2ray", OURS), ("com.google.android.gms", 10212)];
 
 /// The user that our app is.
 const OURS: u32 = 10099;
@@ -207,6 +208,7 @@ fn everything(test: &mut Test) {
         test.section("hotspot", hotspot);
         test.section("apps come and go", apps_come_and_go);
         test.section("netd restarts", netd_restarts);
+        test.section("notifications", notifications);
     }
     test.section("many calls at once", |_| many_calls());
     test.section("only some apps", only_some_apps);
@@ -1583,6 +1585,43 @@ fn only_on_wifi(daemon: &mut Daemon) -> Vec<Check> {
     checks.extend([expect("it goes on", status["state"] == "on"), all_go(BROWSER, A)]);
     move_to(daemon, "rmnet0");
     checks.push(expect("back again", daemon.start(plan(A)).is_ok()));
+    checks
+}
+
+/// The server ends connections for notifications that are silent for a while. The daemon has to find that out, and then
+/// Play services have to say something in time.
+fn notifications(daemon: &mut Daemon) -> Vec<Check> {
+    // The usual plan leads these connections past the proxy.
+    let through = plan(A).to_string().replace("5228", "5299").replace("5230", "5299");
+    let result = daemon.start(serde_json::from_str(&through).unwrap());
+    let mut checks = vec![expect(format!("it changes: {result:?}"), result.is_ok())];
+    for _ in 0..2 {
+        let mut line = Line::open(BROWSER, 5228, Type::STREAM);
+        let began = Instant::now();
+        while !line.ends() && began.elapsed() < 2 * world::SILENCE {
+            thread::sleep(Duration::from_millis(100));
+        }
+        let took = began.elapsed();
+        checks.push(expect(
+            format!("silence ends it after {took:?}"),
+            took > world::SILENCE && took < 2 * world::SILENCE,
+        ));
+    }
+    let mut line = Line::open(BROWSER, 5228, Type::STREAM);
+    let (began, mut seen) = (Instant::now(), netd::beats());
+    let before = seen;
+    while began.elapsed() < world::SILENCE * 3 / 2 {
+        thread::sleep(Duration::from_millis(100));
+        if netd::beats() > seen {
+            seen = netd::beats();
+            line.ask();
+        }
+    }
+    checks.extend([
+        expect(format!("{} beats", seen - before), seen > before),
+        arrives("the connection is still there", line.ask(), A),
+        expect("back again", daemon.start(plan(A)).is_ok()),
+    ]);
     checks
 }
 

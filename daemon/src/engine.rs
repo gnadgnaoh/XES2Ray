@@ -173,7 +173,7 @@ impl Engine {
             journal::limit(plan.log_level());
             core::renew(plan);
         }
-        let mut push = Push::new(poll.clone(), matches!(way, Way::Root(_)) && Path::new("/system/bin/cmd").exists());
+        let mut push = Push::new(&poll, matches!(way, Way::Root(_)) && Path::new("/system/bin/cmd").exists());
         push.load(&state.push);
         let habits: Vec<Habit> = state
             .habits
@@ -750,9 +750,8 @@ impl Engine {
     pub fn deadline(&self) -> Option<Instant> {
         let grace = self.old.as_ref().map(|(_, until)| *until);
         let tether = if let Way::Root(root) = &self.way { root.tether_due() } else { None };
-        let push = self.push.init_due().filter(|_| self.state.on);
         let look = self.look.map(|(at, _)| at).into_iter().chain(self.sims.due().filter(|_| self.state.on)).min();
-        look.into_iter().chain(self.retry).chain(grace).chain(tether).chain(push).min()
+        look.into_iter().chain(self.retry).chain(grace).chain(tether).min()
     }
 
     /// Does what is due.
@@ -773,46 +772,6 @@ impl Engine {
         }
         if due(self.old.as_ref().map(|(_, until)| *until)) {
             self.end_old();
-        }
-        if self.state.on && due(self.push.init_due()) && self.push.retry_init() {
-            self.attach_push();
-        }
-    }
-
-    /// Hands the newly opened push channel to a core that started before Google Play was ready.
-    fn attach_push(&mut self) {
-        let Some(plan) = self.here.clone() else { return };
-        if self.core.is_none() || self.retry.is_some() {
-            return;
-        }
-        self.remember();
-        self.end_old();
-        if plan.mode.has_device() && self.core.as_ref().is_some_and(Core::has_device) {
-            self.end_core();
-            if let Err(e) = self.restart() {
-                self.fail(format!("{e:#}"));
-            }
-            return;
-        }
-        match self.launch(&plan) {
-            Ok(new) => {
-                if let Some(old) = self.core.replace(new) {
-                    if let Err(e) = self.poll.renumber(&old.process, OLD_CORE) {
-                        warn!("cannot keep old core during push handoff: {e:#}");
-                        self.end(old);
-                    } else {
-                        self.replaced(Old::Process(Box::new(old)));
-                    }
-                }
-                if let Err(e) = self.lead() {
-                    self.fail(format!("{e:#}"));
-                    return;
-                }
-                if let Some((old, until)) = &mut self.old {
-                    *until = old.end();
-                }
-            }
-            Err(e) => warn!("core will pick up push heartbeat on next start: {e:#}"),
         }
     }
 

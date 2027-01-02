@@ -34,6 +34,7 @@ case \"$1 $2 $3\" in
     'settings get global') cat $file 2> /dev/null || echo null ;;
     'settings put global') echo $5 > $file.new && mv $file.new $file ;;
     'settings delete global') rm -f $file ;;
+    'activity broadcast -a') case \"$*\" in *MCS_HEARTBEAT*) echo >> /data/sim/beats ;; esac ;;
     *) exit 1 ;;
 esac
 ";
@@ -54,6 +55,11 @@ esac
 /// Only one of the two SIM cards is for data, and at first it is not the one in the first slot. The mobile network may
 /// get another number.
 const DUMPSYS: &str = "#!/bin/sh
+if [ \"$*\" = '-t 4 activity broadcasts' ]; then
+    echo '        com.google.android.intent.action.MCS_HEARTBEAT:'
+    echo '          BroadcastFilter{1a 10212/u0 ReceiverList{82 5350 com.google.android.gms/10212/u0 remote:2f}}'
+    exit
+fi
 while [ -e /data/sim/hangs ]; do sleep 0.05; done
 [ -e /data/sim/unready ] && echo \"Can't find service: connectivity\" >&2 && exit 20
 echo '  NetworkRequest [ LISTEN id=3, [ Capabilities: INTERNET Specifier: <TelephonyNetworkSpecifier [mSubId = 1]>] ]'
@@ -203,6 +209,11 @@ pub fn use_provider(provider: Option<&str>) {
     }
 }
 
+/// How often Play services were asked to say something to their server.
+pub fn beats() -> usize {
+    fs::read_to_string("/data/sim/beats").unwrap_or_default().lines().count()
+}
+
 /// Starts what Android has for names.
 pub fn serve() {
     for directory in [PROGRAMS, SETTINGS, "/data/sim", "/dev/socket"] {
@@ -218,6 +229,11 @@ pub fn serve() {
         let program = format!("{PROGRAMS}/{name}");
         fs::write(&program, script).unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // The daemon only looks whether there is one.
+    if !fs::exists("/system/bin/cmd").unwrap() {
+        fs::create_dir_all("/system/bin").unwrap();
+        fs::write("/system/bin/cmd", "").unwrap();
     }
     run("mount -t tmpfs phone /dev/socket");
     let door = UnixListener::bind("/dev/socket/dnsproxyd").unwrap();
