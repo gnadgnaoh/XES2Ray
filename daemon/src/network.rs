@@ -191,8 +191,8 @@ impl Network {
 
     /// Whether the firewall rules would be identical for both networks.
     pub fn same_for_firewall(&self, other: &Self) -> bool {
-        (self.id, self.kind, &self.tethered, &self.shared, &self.connected, &self.vpns)
-            == (other.id, other.kind, &other.tethered, &other.shared, &other.connected, &other.vpns)
+        (self.id, self.kind, &self.tethered, &self.shared, &self.connected, &self.vpns, &self.addresses)
+            == (other.id, other.kind, &other.tethered, &other.shared, &other.connected, &other.vpns, &other.addresses)
     }
 
     /// Destinations that stay outside the proxy because they are nearby.
@@ -314,5 +314,17 @@ mod tests {
         assert!(PRIVATE[1].contains("100.127.255.255".parse().unwrap()));
         assert!(!PRIVATE[1].contains("100.128.0.0".parse().unwrap()));
         assert!(PRIVATE[5].contains("255.255.255.255".parse().unwrap()));
+    }
+
+    #[test]
+    fn same_for_firewall_detects_address_change() {
+        let a = Network { id: Some(100), addresses: vec!["10.0.0.2".parse().unwrap()], ..Network::default() };
+        let b = Network {
+            id: Some(100),
+            addresses: vec!["10.0.0.2".parse().unwrap(), "10.0.0.77".parse().unwrap()],
+            ..Network::default()
+        };
+        assert!(a.same_for_firewall(&a));
+        assert!(!a.same_for_firewall(&b));
     }
 }

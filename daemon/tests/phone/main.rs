@@ -1589,11 +1589,17 @@ fn netd_restarts(daemon: &mut Daemon) -> Vec<Check> {
     default_network("rmnet0");
     let rules = || output("iptables-save -t mangle").matches("-j XES_OUT").count();
     let status = daemon.wait_for(|_| rules() > 0);
-    vec![
+    let mut checks = vec![
         expect(format!("{} way into our rules", rules()), rules() == 1),
         all_go(BROWSER, A),
         expect(format!("still on: {status}"), status["state"] == "on"),
-    ]
+    ];
+    run("iptables -w -t mangle -F OUTPUT");
+    run("ip address add 10.0.0.77/32 dev rmnet0");
+    checks.push(expect("the rules come back with the next address", eventually(|| rules() > 0)));
+    checks.push(all_go(BROWSER, A));
+    run("ip address del 10.0.0.77/32 dev rmnet0");
+    checks
 }
 
 fn core_crashes(daemon: &mut Daemon) -> Vec<Check> {
