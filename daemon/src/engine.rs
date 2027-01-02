@@ -261,10 +261,11 @@ impl Engine {
     /// Switches the proxy on or changes how it works. If that fails, it goes on with the last plan.
     pub fn start(&mut self, mut plan: Plan) -> Result<()> {
         core::renew(&mut plan);
+        let old_fallback = rollback_mode(self.state.on, self.fallback_mode);
         let old = self.state.plan.clone().filter(|_| self.state.on);
         self.enter_with_fallback(plan, None).inspect_err(|e| {
             error!("this plan does not work: {e:#}");
-            if old.is_none_or(|old| self.enter_with_fallback(old, None).is_err()) {
+            if old.is_none_or(|old| self.enter_with_fallback(old, old_fallback).is_err()) {
                 self.stop();
             }
         })
@@ -849,6 +850,11 @@ fn situation<'a>(
     }
 }
 
+/// Returns the fallback mode to restore when rolling back to a previously active plan.
+fn rollback_mode(old_active: bool, old_fallback: Option<Mode>) -> Option<Mode> {
+    old_active.then_some(old_fallback).flatten()
+}
+
 /// Applies a temporary runtime fallback mode without mutating the user's saved plan.
 fn apply_fallback(mut plan: Plan, fallback: Option<Mode>) -> Plan {
     if let Some(mode) = fallback {
@@ -894,5 +900,12 @@ mod tests {
         assert_eq!(saved.mode, Mode::Tproxy);
         assert_eq!(saved.config, original_config);
         assert_eq!(apply_fallback(saved.at(&Network::default()), None).mode, Mode::Tproxy);
+    }
+
+    #[test]
+    fn rollback_preserves_active_fallback_mode() {
+        assert_eq!(rollback_mode(true, Some(Mode::Redirect)), Some(Mode::Redirect));
+        assert_eq!(rollback_mode(true, None), None);
+        assert_eq!(rollback_mode(false, Some(Mode::Redirect)), None);
     }
 }
