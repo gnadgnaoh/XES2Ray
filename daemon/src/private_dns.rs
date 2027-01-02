@@ -75,7 +75,12 @@ recheck anyway
 sleep 0.5
 \"$XES2RAYD\" forget
 tries=0
-until now=$(mode) && [ \"$now\" != off ] || [ \"$tries\" -ge 15 ]; do cmd settings $back || sleep 1; tries=$((tries + 1)); done
+limit=${XES_PDNS_TRIES:-600}
+until now=$(mode) && [ \"$now\" != off ]; do
+    # The next daemon finds the file and goes on with this.
+    [ $((tries += 1)) -gt \"$limit\" ] && exit
+    cmd settings $back || sleep 1
+done
 rm \"$BEFORE\"
 ";
 
@@ -379,4 +384,80 @@ fn hello(name: &str) -> Vec<u8> {
     let hello =
         [&[3, 3][..], &random, &[0], &sized(2, &CIPHERS), &sized(1, &[0]), &sized(2, &extensions.concat())].concat();
     [&[22, 3, 1][..], &sized(2, &[&[1][..], &sized(3, &hello)].concat())].concat()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn run_start_over(fail_count: u32, limit: u32) -> (String, bool) {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let dir = env::temp_dir().join(format!("xes_pdns_test_{}_{}", std::process::id(), nonce));
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let mode_file = dir.join("mode");
+        let count_file = dir.join("count");
+        let before_file = dir.join("private_dns");
+        fs::write(&mode_file, "hostname").unwrap();
+        fs::write(&count_file, "0").unwrap();
+        fs::write(&before_file, "hostname").unwrap();
+
+        let make_exec = |path: &std::path::Path, body: &str| {
+            fs::write(path, body).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        let cmd_script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = settings ] && [ \"$2\" = get ]; then cat \"{mode}\"; exit 0; fi\n\
+             if [ \"$1\" = settings ] && [ \"$2\" = put ] && [ \"$5\" = off ]; then\n\
+                 printf off > \"{mode}\"; exit 0\n\
+             fi\n\
+             n=$(cat \"{count}\"); n=$((n + 1)); printf \"%s\" \"$n\" > \"{count}\"\n\
+             if [ \"$n\" -le {fail_count} ]; then exit 1; fi\n\
+             printf \"%s\" \"$5\" > \"{mode}\"\n",
+            mode = mode_file.display(),
+            count = count_file.display(),
+        );
+        make_exec(&bin.join("cmd"), &cmd_script);
+        make_exec(&bin.join("pm"), "#!/bin/sh\necho package:/app.apk\n");
+        make_exec(&bin.join("getprop"), "#!/bin/sh\necho 34\n");
+        make_exec(&bin.join("app_process"), "#!/bin/sh\nexit 0\n");
+        make_exec(&bin.join("sleep"), "#!/bin/sh\nexit 0\n");
+        let xes_stub = bin.join("xes2rayd");
+        make_exec(&xes_stub, "#!/bin/sh\nexit 0\n");
+
+        let script = format!("{TOOLS}\n{START_OVER}");
+        let path = format!("{}:{}", bin.display(), env::var("PATH").unwrap_or_default());
+        let status = Command::new("sh")
+            .args(["-c", &script])
+            .env("PATH", path)
+            .env("XES2RAYD", &xes_stub)
+            .env("BEFORE", &before_file)
+            .env("XES_PDNS_TRIES", limit.to_string())
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let final_mode = fs::read_to_string(&mode_file).unwrap();
+        let before_exists = before_file.exists();
+        let _ = fs::remove_dir_all(&dir);
+        (final_mode, before_exists)
+    }
+
+    #[test]
+    fn start_over_restores_private_dns_after_transient_failures() {
+        let (mode, before_exists) = run_start_over(20, 30);
+        assert_eq!(mode, "hostname");
+        assert!(!before_exists);
+    }
+
+    #[test]
+    fn start_over_keeps_marker_when_android_stays_unresponsive() {
+        let (mode, before_exists) = run_start_over(100, 3);
+        assert_eq!(mode, "off");
+        assert!(before_exists);
+    }
 }
