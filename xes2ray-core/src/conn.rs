@@ -88,6 +88,7 @@ struct NatState {
     interval_ms: u64,
     good_pings: u8,
     ceiling_ms: Option<u64>,
+    short_drop: Option<u64>,
     updated_s: u64,
 }
 
@@ -126,12 +127,23 @@ impl NatLearner {
                 if self.entries.len() >= NAT_CAP {
                     self.entries.remove(0);
                 }
-                let initial = NatState { interval_ms: default, good_pings: 0, ceiling_ms: None, updated_s: now_s };
+                let initial = NatState {
+                    interval_ms: default,
+                    good_pings: 0,
+                    ceiling_ms: None,
+                    short_drop: None,
+                    updated_s: now_s,
+                };
                 self.entries.push((ip, is_udp, initial));
                 &mut self.entries.last_mut().unwrap().2
             }
         };
         state.updated_s = now_s;
+        state.short_drop = None;
+        if state.ceiling_ms.is_some_and(|ceil| state.interval_ms >= ceil) {
+            state.ceiling_ms = None;
+            self.dirty = true;
+        }
         state.good_pings = state.good_pings.saturating_add(1);
         if state.good_pings >= 3 {
             state.good_pings = 0;
@@ -155,15 +167,54 @@ impl NatLearner {
 
     pub fn record_drop(&mut self, own: Option<IpAddr>, is_udp: bool, silence_ms: u64) {
         let Some(ip) = own else { return };
-        if !(10_000..=360_000).contains(&silence_ms) {
+        let (default, min, max, _) = Self::bounds(is_udp);
+        if !(min..=360_000).contains(&silence_ms) {
             return;
         }
-        let (_, min, max, _) = Self::bounds(is_udp);
-        let proposed = (silence_ms * 75 / 100).clamp(min, max);
         let now_s = unix_secs();
-        match self.entries.iter_mut().find(|(k_ip, k_udp, _)| *k_ip == ip && *k_udp == is_udp) {
-            Some((_, _, state)) => {
-                state.ceiling_ms = Some(state.ceiling_ms.map_or(silence_ms, |c| c.min(silence_ms)));
+        let pos = self.entries.iter().position(|&(k_ip, k_udp, _)| k_ip == ip && k_udp == is_udp);
+        let current = pos.map_or(default, |at| self.entries[at].2.interval_ms);
+        let effective = if silence_ms < current / 2 {
+            match pos.and_then(|at| self.entries[at].2.short_drop) {
+                Some(prev) => prev.min(silence_ms),
+                None => {
+                    match pos {
+                        Some(at) => {
+                            let state = &mut self.entries[at].2;
+                            state.short_drop = Some(silence_ms);
+                            state.updated_s = now_s;
+                        }
+                        None => {
+                            if self.entries.len() >= NAT_CAP {
+                                self.entries.remove(0);
+                            }
+                            let state = NatState {
+                                interval_ms: default,
+                                good_pings: 0,
+                                ceiling_ms: None,
+                                short_drop: Some(silence_ms),
+                                updated_s: now_s,
+                            };
+                            self.entries.push((ip, is_udp, state));
+                        }
+                    }
+                    return;
+                }
+            }
+        } else {
+            silence_ms
+        };
+        let proposed = (effective * 75 / 100).clamp(min, max);
+        let new_ceiling = (effective > proposed).then_some(effective);
+        match pos {
+            Some(at) => {
+                let state = &mut self.entries[at].2;
+                state.short_drop = None;
+                state.ceiling_ms = match (state.ceiling_ms, new_ceiling) {
+                    (Some(old), Some(new)) => Some(old.min(new)).filter(|&c| c > proposed),
+                    (None, Some(new)) => Some(new),
+                    (old, None) => old.filter(|&c| c > proposed),
+                };
                 state.interval_ms = proposed;
                 state.good_pings = 0;
                 state.updated_s = now_s;
@@ -172,8 +223,13 @@ impl NatLearner {
                 if self.entries.len() >= NAT_CAP {
                     self.entries.remove(0);
                 }
-                let state =
-                    NatState { interval_ms: proposed, good_pings: 0, ceiling_ms: Some(silence_ms), updated_s: now_s };
+                let state = NatState {
+                    interval_ms: proposed,
+                    good_pings: 0,
+                    ceiling_ms: new_ceiling,
+                    short_drop: None,
+                    updated_s: now_s,
+                };
                 self.entries.push((ip, is_udp, state));
             }
         }
@@ -200,14 +256,15 @@ impl NatLearner {
             }
             let (_, min, max, _) = Self::bounds(is_udp);
             let interval_ms = interval_ms.clamp(min, max);
-            let ceiling_ms = ceiling_ms.map(|c| c.clamp(10_000, 360_000));
+            let ceiling_ms = ceiling_ms.map(|c| c.clamp(min, 360_000)).filter(|&c| c > interval_ms);
             if let Some(pos) = self.entries.iter().position(|&(k_ip, k_udp, _)| k_ip == ip && k_udp == is_udp) {
                 self.entries.remove(pos);
             }
             if self.entries.len() >= NAT_CAP {
                 self.entries.remove(0);
             }
-            self.entries.push((ip, is_udp, NatState { interval_ms, good_pings: 0, ceiling_ms, updated_s }));
+            let state = NatState { interval_ms, good_pings: 0, ceiling_ms, short_drop: None, updated_s };
+            self.entries.push((ip, is_udp, state));
         }
         self.dirty = false;
     }
@@ -2679,6 +2736,35 @@ mod tests {
         // Network change clears learned state back to defaults.
         nat.clear();
         assert_eq!(nat.interval(ip, true), NAT_UDP_DEFAULT);
+    }
+
+    #[test]
+    fn nat_learner_ignores_single_short_drop_and_clears_stale_ceiling() {
+        let mut nat = NatLearner::default();
+        let ip = IpAddr::from([10, 9, 8, 7]);
+        // Brief outage below TCP minimum is ignored.
+        nat.record_drop(Some(ip), false, 12_000);
+        assert_eq!(nat.interval(Some(ip), false), H2_BEAT);
+
+        // Single drop below half current interval does not ratchet down; record_ok clears it.
+        nat.record_drop(Some(ip), false, 60_000);
+        assert_eq!(nat.interval(Some(ip), false), H2_BEAT);
+        nat.record_ok(Some(ip), false);
+        nat.record_drop(Some(ip), false, 60_000);
+        assert_eq!(nat.interval(Some(ip), false), H2_BEAT);
+
+        // Two consecutive short drops tighten to 75% of the minimum (60s).
+        nat.record_drop(Some(ip), false, 80_000);
+        assert_eq!(nat.interval(Some(ip), false), 45_000);
+
+        // Restoring a stale ceiling <= interval ignores it and allows ramping back up.
+        let now_s = unix_secs();
+        nat.clear();
+        nat.restore(vec![(ip, false, 30_000, Some(12_000), now_s)], now_s);
+        for _ in 0..3 {
+            nat.record_ok(Some(ip), false);
+        }
+        assert_eq!(nat.interval(Some(ip), false), 60_000);
     }
 
     #[test]
