@@ -148,6 +148,7 @@ pub struct Engine {
     habits: Vec<Habit>,
     push: Push,
     online: bool,
+    fallback_mode: Option<Mode>,
 }
 
 struct Habit {
@@ -202,6 +203,7 @@ impl Engine {
             habits,
             push,
             online: false,
+            fallback_mode: None,
         })
     }
 
@@ -211,18 +213,18 @@ impl Engine {
         info!("before, the proxy was on: {}, and something is left of it: {dirty}", self.state.on);
         if self.state.resumes() {
             let plan = self.state.plan.clone().unwrap();
-            if let Err(e) = self.enter(plan.clone()) {
+            if let Err(e) = self.enter_with_fallback(plan.clone(), None) {
                 let mut reason = format!("{e:#}");
                 let mut recovered = false;
                 if matches!(self.way, Way::Root(_))
                     && (reason.starts_with("the kernel ") || reason.starts_with("this kernel "))
                 {
-                    let mut fallback = plan.clone();
-                    while let Some(next_mode) = fallback.mode.simpler() {
-                        warn!("headless fallback from {:?} to {next_mode:?}: {reason}", fallback.mode);
-                        core::adapt_mode(&mut fallback, next_mode);
-                        match self.enter(fallback.clone()) {
+                    let mut next = plan.mode.simpler();
+                    while let Some(mode) = next {
+                        warn!("headless fallback from {:?} to {mode:?}: {reason}", plan.mode);
+                        match self.enter_with_fallback(plan.clone(), Some(mode)) {
                             Ok(()) => {
+                                android::tell_app(&format!("Fell back from {:?} to {mode:?}: {reason}", plan.mode));
                                 recovered = true;
                                 break;
                             }
@@ -231,6 +233,7 @@ impl Engine {
                                 if !(reason.starts_with("the kernel ") || reason.starts_with("this kernel ")) {
                                     break;
                                 }
+                                next = mode.simpler();
                             }
                         }
                     }
@@ -239,7 +242,7 @@ impl Engine {
                     if self.here.is_none() {
                         // It is still what the user wants, so it is tried again. The rules are as strict as ever.
                         let here = plan.at(&self.network);
-                        self.adopt(plan, here);
+                        self.adopt(plan, here, None);
                     }
                     // Apps do not wait for that, but the user gets to know it.
                     self.failures = PATIENCE - 1;
@@ -259,15 +262,15 @@ impl Engine {
     pub fn start(&mut self, mut plan: Plan) -> Result<()> {
         core::renew(&mut plan);
         let old = self.state.plan.clone().filter(|_| self.state.on);
-        self.enter(plan).inspect_err(|e| {
+        self.enter_with_fallback(plan, None).inspect_err(|e| {
             error!("this plan does not work: {e:#}");
-            if old.is_none_or(|old| self.enter(old).is_err()) {
+            if old.is_none_or(|old| self.enter_with_fallback(old, None).is_err()) {
                 self.stop();
             }
         })
     }
 
-    fn enter(&mut self, plan: Plan) -> Result<()> {
+    fn enter_with_fallback(&mut self, plan: Plan, fallback: Option<Mode>) -> Result<()> {
         journal::limit(plan.log_level());
         info!("{plan:?}");
         if self.state.plan.as_ref().is_some_and(|old| core::best(&old.config) == core::best(&plan.config)) {
@@ -283,7 +286,7 @@ impl Engine {
             self.online = self.network.interface.is_some();
         }
         self.look_at_sim(&plan);
-        let here = plan.at(&self.network);
+        let here = apply_fallback(plan.at(&self.network), fallback);
         if self.needs_core(&here) {
             self.open_way(&here)?;
             self.use_config(&here)?;
@@ -291,7 +294,7 @@ impl Engine {
         self.failures = 0;
         self.retry = None;
         self.problem = None;
-        self.adopt(plan, here);
+        self.adopt(plan, here, fallback);
         self.lead()?;
         if let Some((old, until)) = &mut self.old {
             // Only from now on it gets no new ones.
@@ -302,13 +305,14 @@ impl Engine {
     }
 
     /// From now on `plan` is what the user wants, and `here` what it comes down to.
-    fn adopt(&mut self, plan: Plan, here: Plan) {
+    fn adopt(&mut self, plan: Plan, here: Plan, fallback: Option<Mode>) {
         self.since.get_or_insert_with(uptime);
         if let Way::Root(root) = &mut self.way {
-            root.prepare(&plan, &mut self.state);
+            root.prepare(&here, &mut self.state);
         }
         self.state.plan = Some(plan);
         self.here = Some(here);
+        self.fallback_mode = fallback;
         self.state.on = true;
         self.save();
     }
@@ -330,6 +334,7 @@ impl Engine {
     pub fn stop(&mut self) {
         info!("the proxy is switched off");
         self.state.on = false;
+        self.fallback_mode = None;
         self.clear();
         self.save();
     }
@@ -695,7 +700,7 @@ impl Engine {
         if old.kind != self.network.kind {
             self.push.on_network_change();
         }
-        self.here = self.state.plan.as_ref().map(|plan| plan.at(&self.network));
+        self.here = self.state.plan.as_ref().map(|plan| apply_fallback(plan.at(&self.network), self.fallback_mode));
         if old != self.network {
             info!("{:?}", self.network);
         }
@@ -844,9 +849,50 @@ fn situation<'a>(
     }
 }
 
+/// Applies a temporary runtime fallback mode without mutating the user's saved plan.
+fn apply_fallback(mut plan: Plan, fallback: Option<Mode>) -> Plan {
+    if let Some(mode) = fallback {
+        core::adapt_mode(&mut plan, mode);
+    }
+    plan
+}
+
 /// Milliseconds since the phone was switched on, like Android's `SystemClock.elapsedRealtime()`.
 fn uptime() -> u64 {
     let mut time: libc::timespec = unsafe { std::mem::zeroed() };
     unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time) };
     time.tv_sec as u64 * 1000 + time.tv_nsec as u64 / 1_000_000
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn fallback_mode_applies_to_runtime_plan_without_mutating_saved_plan() {
+        let config = json!({
+            "inbounds": [
+                { "tag": "tproxy4", "listen": "127.0.0.1", "protocol": "tunnel", "sniffing": { "enabled": true } },
+                { "tag": "metrics", "protocol": "tunnel" },
+            ]
+        });
+        let saved: Plan = serde_json::from_value(json!({
+            "id": "p1",
+            "name": "orig",
+            "config": config,
+            "mode": "tproxy",
+            "ipv6": true,
+            "quic": true,
+        }))
+        .unwrap();
+        let original_config = saved.config.clone();
+
+        let runtime = apply_fallback(saved.at(&Network::default()), Some(Mode::Redirect));
+        assert_eq!(runtime.mode, Mode::Redirect);
+        assert_eq!(runtime.config["inbounds"][0]["tag"], "redirect4");
+        assert_eq!(saved.mode, Mode::Tproxy);
+        assert_eq!(saved.config, original_config);
+        assert_eq!(apply_fallback(saved.at(&Network::default()), None).mode, Mode::Tproxy);
+    }
 }
