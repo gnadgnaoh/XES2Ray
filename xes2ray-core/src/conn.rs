@@ -213,6 +213,33 @@ impl NatLearner {
     }
 }
 
+/// Records an unheard QUIC/H3 connection failure; activates 5m H2 fallback on the 2nd consecutive failure.
+fn note_h3_unheard(server: &Server, now: u64) -> bool {
+    if !server.transport.http().and_then(|h| h.carrier.as_ref()).is_some_and(|c| c.login.is_none()) {
+        return false;
+    }
+    let fails = server.h3_fails.get().saturating_add(1);
+    server.h3_fails.set(fails);
+    if fails >= 2 {
+        server.h3_fallback_until.set(now + 300_000);
+        return true;
+    }
+    false
+}
+
+/// Clears an active H3-to-H2 fallback when the fallback H2 connection itself fails before starting.
+fn clear_h3_fallback_on_h2_failure(server: &Server, now: u64) -> bool {
+    if !server.transport.http().and_then(|h| h.carrier.as_ref()).is_some_and(|c| c.login.is_none()) {
+        return false;
+    }
+    if server.h3_fallback_until.get() > now {
+        server.h3_fallback_until.set(0);
+        server.h3_fails.set(0);
+        return true;
+    }
+    false
+}
+
 /// Effective pre-warm pool size, throttling unused spares during quiet trickle and recovering on traffic bursts.
 fn prewarm_target(ready: usize, used: u32, expired: u32, is_recent: bool) -> usize {
     let burst_ok = !(expired >= 4 && used < expired);
@@ -1922,24 +1949,14 @@ impl Core {
                     if let Way::Quic(quic) = failed_try.way {
                         if quic.has_heard() {
                             quic.line.fake_too_far();
-                        } else if conn
-                            .server
-                            .transport
-                            .http()
-                            .and_then(|h| h.carrier.as_ref())
-                            .is_some_and(|c| c.login.is_none())
-                        {
-                            let fails = conn.server.h3_fails.get().saturating_add(1);
-                            conn.server.h3_fails.set(fails);
-                            if fails >= 2 {
-                                conn.server.h3_fallback_until.set(self.now + 300_000);
-                                self.cache_dirty = true;
-                                note!(
-                                    Info,
-                                    "{} QUIC/H3 unreachable ({fails}x), falling back to H2 for 5m",
-                                    conn.server.tag
-                                );
-                            }
+                        } else if note_h3_unheard(&conn.server, self.now) {
+                            self.cache_dirty = true;
+                            note!(
+                                Info,
+                                "{} QUIC/H3 unreachable ({}x), falling back to H2 for 5m",
+                                conn.server.tag,
+                                conn.server.h3_fails.get()
+                            );
                         }
                     }
                     let boot = sys::time();
@@ -2470,6 +2487,15 @@ impl Core {
             }
         }
         if !conn.has_begun() {
+            if matches!(conn.kind, Kind::H2(_)) && clear_h3_fallback_on_h2_failure(&conn.server, self.now) {
+                self.cache_dirty = true;
+            }
+            if let Phase::Connecting(tries) = &conn.phase
+                && tries.iter().any(|one| matches!(&one.way, Way::Quic(q) if !q.has_heard()))
+                && note_h3_unheard(&conn.server, self.now)
+            {
+                self.cache_dirty = true;
+            }
             self.doubt(&conn.server, conn.since, true);
         } else if conn.checking {
             self.doubt(&conn.server, conn.heard.saturating_sub(self.asleep), false);
@@ -2746,5 +2772,23 @@ mod tests {
         assert_eq!(prewarm_target(2, 2, 6, false), 0);
         assert_eq!(prewarm_target(2, 2, 6, true), 0);
         assert_eq!(prewarm_target(2, 3, 6, false), 1);
+    }
+
+    #[test]
+    fn h3_fallback_activates_after_two_failures_and_clears_on_h2_failure() {
+        let h3_only = crate::config::test_server(json!({
+            "network": "xhttp",
+            "security": "tls",
+            "tlsSettings": { "alpn": ["h3"] },
+            "xhttpSettings": { "mode": "stream-up" }
+        }));
+        assert!(!note_h3_unheard(&h3_only, 1_000));
+        assert_eq!(h3_only.h3_fallback_until.get(), 0);
+        assert!(note_h3_unheard(&h3_only, 2_000));
+        assert_eq!(h3_only.h3_fallback_until.get(), 302_000);
+        assert!(clear_h3_fallback_on_h2_failure(&h3_only, 3_000));
+        assert_eq!(h3_only.h3_fallback_until.get(), 0);
+        assert_eq!(h3_only.h3_fails.get(), 0);
+        assert!(!clear_h3_fallback_on_h2_failure(&h3_only, 4_000));
     }
 }
