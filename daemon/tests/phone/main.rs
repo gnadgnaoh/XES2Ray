@@ -1601,6 +1601,10 @@ fn netd_restarts(daemon: &mut Daemon) -> Vec<Check> {
     checks.push(expect("the rules come back with the next address", eventually(|| rules() > 0)));
     checks.push(all_go(BROWSER, A));
     run("ip address del 10.0.0.77/32 dev rmnet0");
+    // Android's own rules went as well.
+    netd_starts();
+    default_network("rmnet0");
+    checks.push(expect("and once more", eventually(|| rules() > 0)));
     checks
 }
 
