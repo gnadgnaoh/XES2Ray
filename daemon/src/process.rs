@@ -353,7 +353,12 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         assert_eq!(listeners("tcp", port), 1);
         drop(listener);
-        assert_eq!(listeners("tcp", port), 0);
+        // A child that another test starts right now has it until its exec.
+        let is_gone = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            listeners("tcp", port) == 0
+        });
+        assert!(is_gone);
     }
 
     #[test]
