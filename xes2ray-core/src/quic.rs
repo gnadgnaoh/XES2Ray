@@ -514,6 +514,8 @@ pub struct Quic {
     news: Rc<News>,
     emsgsize_count: u8,
     mtu_fallback: Cell<bool>,
+    /// The server took what we said for a mix of two connections.
+    mixed_up: Cell<bool>,
 }
 
 impl Quic {
@@ -552,14 +554,15 @@ impl Quic {
             news,
             emsgsize_count: 0,
             mtu_fallback: Cell::new(false),
+            mixed_up: Cell::new(false),
         };
         made.flush(now, &mut Vec::new())?;
         Ok(made)
     }
 
-    /// Whether any authentic QUIC packet has been received from the peer.
-    pub fn has_heard(&self) -> bool {
-        self.news.read.get() > 0
+    /// Whether the server has ended the handshake as if it came from somebody else: it has got the fake name.
+    pub fn has_mixed_up(&self) -> bool {
+        self.mixed_up.get()
     }
 
     /// Returns `((own_ip, peer_ip), rtt_ms, mtu)` for caching across connections.
@@ -748,6 +751,10 @@ impl Quic {
         if let Some(why) = self.news.why.take() {
             return why;
         }
+        // PROTOCOL_VIOLATION, or an alert about an unknown name.
+        if is_mixed_up(&reason) {
+            self.mixed_up.set(true);
+        }
         match reason {
             ConnectionError::TimedOut => anyhow!("the server does not answer any more"),
             ConnectionError::Reset => anyhow!("the server does not know this connection any more"),
@@ -896,6 +903,11 @@ fn code(number: u64) -> VarInt {
 }
 
 /// The examples of RFC 9001, A.
+/// Whether the server closed the connection with PROTOCOL_VIOLATION or an unknown-name TLS alert.
+fn is_mixed_up(reason: &ConnectionError) -> bool {
+    matches!(reason, ConnectionError::ConnectionClosed(close) if matches!(u64::from(close.error_code), 0x0a | 0x170))
+}
+
 /// Whether an `EMSGSIZE` came from a PLPMTUD probe packet (or async ICMP error without a known normal send size).
 fn is_mtu_probe_emsgsize(sent_each: Option<usize>, current_mtu: u16) -> bool {
     sent_each.is_none_or(|size| size > usize::from(current_mtu))
@@ -1015,5 +1027,22 @@ mod tests {
         assert!(is_mtu_probe_emsgsize(None, 1400));
         assert!(!is_mtu_probe_emsgsize(Some(1400), 1400));
         assert!(!is_mtu_probe_emsgsize(Some(1200), 1400));
+    }
+
+    #[test]
+    fn mixed_up_only_matches_protocol_violation_or_unknown_name() {
+        let closed = |code: u32| {
+            ConnectionError::ConnectionClosed(quinn_proto::ConnectionClose {
+                error_code: VarInt::from_u32(code).into(),
+                frame_type: None,
+                reason: Bytes::new(),
+            })
+        };
+        assert!(is_mixed_up(&closed(0x0a)));
+        assert!(is_mixed_up(&closed(0x170)));
+        assert!(!is_mixed_up(&closed(0x12a)));
+        assert!(!is_mixed_up(&closed(0x00)));
+        assert!(!is_mixed_up(&ConnectionError::TimedOut));
+        assert!(!is_mixed_up(&ConnectionError::Reset));
     }
 }

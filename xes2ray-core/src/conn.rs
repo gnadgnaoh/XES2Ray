@@ -1904,7 +1904,7 @@ impl Core {
                     problem = Some(if is_ours { error.context(connecting(&conn.server, address)) } else { error });
                     let failed_try = tries.remove(at);
                     if let Way::Quic(quic) = failed_try.way
-                        && quic.has_heard()
+                        && quic.has_mixed_up()
                     {
                         quic.line.fake_too_far();
                     }
