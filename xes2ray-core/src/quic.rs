@@ -1031,17 +1031,17 @@ mod tests {
 
     #[test]
     fn mixed_up_only_matches_protocol_violation_or_unknown_name() {
-        let closed = |code: u32| {
+        let closed = |code: TransportErrorCode| {
             ConnectionError::ConnectionClosed(quinn_proto::ConnectionClose {
-                error_code: VarInt::from_u32(code).into(),
+                error_code: code,
                 frame_type: None,
                 reason: Bytes::new(),
             })
         };
-        assert!(is_mixed_up(&closed(0x0a)));
-        assert!(is_mixed_up(&closed(0x170)));
-        assert!(!is_mixed_up(&closed(0x12a)));
-        assert!(!is_mixed_up(&closed(0x00)));
+        assert!(is_mixed_up(&closed(TransportErrorCode::PROTOCOL_VIOLATION)));
+        assert!(is_mixed_up(&closed(TransportErrorCode::crypto(0x70))));
+        assert!(!is_mixed_up(&closed(TransportErrorCode::crypto(0x2a))));
+        assert!(!is_mixed_up(&closed(TransportErrorCode::NO_ERROR)));
         assert!(!is_mixed_up(&ConnectionError::TimedOut));
         assert!(!is_mixed_up(&ConnectionError::Reset));
     }
