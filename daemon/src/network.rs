@@ -59,7 +59,7 @@ const PRIVATE: [Range; 9] = [
 
 impl Range {
     /// The directly connected neighbours of `address`.
-    fn around(address: IpAddr, prefix: u8) -> Self {
+    pub(crate) fn around(address: IpAddr, prefix: u8) -> Self {
         let address = match address {
             IpAddr::V4(v4) => {
                 IpAddr::V4((v4.to_bits() & u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0)).into())
@@ -95,6 +95,9 @@ pub struct Network {
     /// Interfaces whose clients share the connection: hotspot, USB, Bluetooth.
     #[serde(skip)]
     pub tethered: Vec<String>,
+    /// Directly connected subnets assigned to each tethered interface.
+    #[serde(skip)]
+    pub tethered_ranges: Vec<(String, Range)>,
     /// The numbers of the networks that they share, if the phone itself uses another one. Some carriers want that.
     #[serde(skip)]
     pub shared: Vec<u32>,
@@ -145,12 +148,14 @@ impl Network {
         shared.dedup();
         let kind = interface.as_deref().map(kind_of);
 
+        let tethered_ranges = tethered_ranges(&tethered, &addresses, route::interface_name);
         Ok(Self {
             kind,
             wifi: interface.as_deref().filter(|_| kind == Some(Kind::Wifi)).and_then(wifi::name),
             interface,
             id,
             tethered,
+            tethered_ranges,
             shared,
             connected: connected(&addresses),
             vpns: other_vpn::find(rules),
@@ -191,8 +196,25 @@ impl Network {
 
     /// Whether the firewall rules would be identical for both networks.
     pub fn same_for_firewall(&self, other: &Self) -> bool {
-        (self.id, self.kind, &self.tethered, &self.shared, &self.connected, &self.vpns, &self.addresses)
-            == (other.id, other.kind, &other.tethered, &other.shared, &other.connected, &other.vpns, &other.addresses)
+        (
+            self.id,
+            self.kind,
+            &self.tethered,
+            &self.tethered_ranges,
+            &self.shared,
+            &self.connected,
+            &self.vpns,
+            &self.addresses,
+        ) == (
+            other.id,
+            other.kind,
+            &other.tethered,
+            &other.tethered_ranges,
+            &other.shared,
+            &other.connected,
+            &other.vpns,
+            &other.addresses,
+        )
     }
 
     /// Destinations that stay outside the proxy because they are nearby.
@@ -210,6 +232,28 @@ fn resolvers<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<SocketAddr>, D::E
 /// Destinations that are nearby on every network.
 pub fn private(family: Family) -> impl Iterator<Item = &'static Range> {
     PRIVATE.iter().filter(move |range| Family::of(&range.address) == family)
+}
+
+fn tethered_ranges(
+    tethered: &[String],
+    addresses: &[Address],
+    name_of: impl Fn(u32) -> Option<String>,
+) -> Vec<(String, Range)> {
+    let mut out = Vec::new();
+    for Address { interface, address, prefix } in addresses {
+        if address.is_loopback() {
+            continue;
+        }
+        let Some(name) = name_of(*interface) else { continue };
+        if tethered.iter().any(|it| it == &name) {
+            let entry = (name, Range::around(*address, *prefix));
+            if !out.contains(&entry) {
+                out.push(entry);
+            }
+        }
+    }
+    out.sort_by(|a, b| (a.0.as_str(), a.1.address, a.1.prefix).cmp(&(b.0.as_str(), b.1.address, b.1.prefix)));
+    out
 }
 
 fn connected(addresses: &[Address]) -> Vec<Range> {

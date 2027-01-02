@@ -580,8 +580,20 @@ fn mangle(family: Family, policy: &Policy, network: &Network, generation: u8) ->
         }
         for interface in &network.tethered {
             if network.interface.as_deref() == Some(interface.as_str()) {
-                let subnet = if family == Family::V4 { "192.168.43.0/24" } else { "fe80::/10" };
-                table.enter("PREROUTING", format_args!("-i {interface} -s {subnet} -j XES_TETHER"));
+                let subnets: Vec<_> = network
+                    .tethered_ranges
+                    .iter()
+                    .filter(|(iface, range)| iface == interface && Family::of(&range.address) == family)
+                    .map(|(_, range)| range.to_string())
+                    .collect();
+                if subnets.is_empty() {
+                    let subnet = if family == Family::V4 { "192.168.43.0/24" } else { "fe80::/10" };
+                    table.enter("PREROUTING", format_args!("-i {interface} -s {subnet} -j XES_TETHER"));
+                } else {
+                    for subnet in subnets {
+                        table.enter("PREROUTING", format_args!("-i {interface} -s {subnet} -j XES_TETHER"));
+                    }
+                }
             } else {
                 table.enter("PREROUTING", format_args!("-i {interface} -j XES_TETHER"));
             }
@@ -718,5 +730,30 @@ COMMIT
 COMMIT
 "
         );
+    }
+
+    #[test]
+    fn shared_hotspot_interface_uses_actual_interface_subnet() {
+        let policy = Policy {
+            entrance: Entrance::Tproxy { port: 12345, ipv6: true },
+            users: Vec::new(),
+            only_users: false,
+            hotspot: true,
+            ipv6: true,
+            quic: true,
+            together: Together::Through,
+            holds_vpns: false,
+        };
+        let subnet = crate::network::Range::around("192.168.187.1".parse().unwrap(), 24);
+        let network = Network {
+            interface: Some("wlan0".into()),
+            kind: Some(Kind::Wifi),
+            tethered: vec!["wlan0".into()],
+            tethered_ranges: vec![("wlan0".into(), subnet)],
+            ..Network::default()
+        };
+        let table = mangle(Family::V4, &policy, &network, 1);
+        assert!(table.text.contains("-I PREROUTING -i wlan0 -s 192.168.187.0/24 -j XES_TETHER"));
+        assert!(!table.text.contains("192.168.43.0/24"));
     }
 }
