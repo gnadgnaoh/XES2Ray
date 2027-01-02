@@ -604,7 +604,7 @@ impl Quic {
             Ok(heard) => heard,
             Err(error) => {
                 // The kernel says it only once. Something may be behind it.
-                self.judge(error, now)?;
+                self.judge(error, now, None)?;
                 return Ok(Heard { size: 0, is_real: false, is_more: true });
             }
         };
@@ -667,7 +667,7 @@ impl Quic {
 
     fn send_ready(&mut self, now: Instant, room: &mut Vec<u8>) -> Result<bool> {
         self.changed = false;
-        if !self.line.flush(now).or_else(|error| self.judge(error, now).map(|()| true))? {
+        if !self.line.flush(now).or_else(|error| self.judge(error, now, None).map(|()| true))? {
             return Ok(false);
         }
         // What was sent stays here until the server has confirmed it.
@@ -688,7 +688,7 @@ impl Quic {
             }
             let each = made.segment_size.unwrap_or(made.size);
             let sent = self.line.send(&room[..made.size], each, now);
-            if !sent.or_else(|error| self.judge(error, now).map(|()| true))? {
+            if !sent.or_else(|error| self.judge(error, now, Some(each)).map(|()| true))? {
                 return Ok(false);
             }
         }
@@ -715,8 +715,11 @@ impl Quic {
     }
 
     /// Whether the connection can go on after this error of its line. Then something is lost, but nothing more.
-    fn judge(&mut self, error: io::Error, now: Instant) -> Result<()> {
+    fn judge(&mut self, error: io::Error, now: Instant, sent_each: Option<usize>) -> Result<()> {
         if error.raw_os_error() == Some(libc::EMSGSIZE) {
+            if is_mtu_probe_emsgsize(sent_each, self.connection.current_mtu()) {
+                return Ok(());
+            }
             self.line.disable_cuts();
             self.emsgsize_count = self.emsgsize_count.saturating_add(1);
             if self.emsgsize_count >= 2 {
@@ -737,7 +740,7 @@ impl Quic {
 
     /// The error that the kernel has kept for this socket, unless the connection can go on after it.
     pub fn check(&mut self) -> Result<()> {
-        self.line.check().or_else(|error| self.judge(error, Instant::now()))
+        self.line.check().or_else(|error| self.judge(error, Instant::now(), None))
     }
 
     /// Why the connection has ended.
@@ -893,6 +896,11 @@ fn code(number: u64) -> VarInt {
 }
 
 /// The examples of RFC 9001, A.
+/// Whether an `EMSGSIZE` came from a PLPMTUD probe packet larger than the current validated MTU.
+fn is_mtu_probe_emsgsize(sent_each: Option<usize>, current_mtu: u16) -> bool {
+    sent_each.is_some_and(|size| size > usize::from(current_mtu))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -999,5 +1007,13 @@ mod tests {
         let theirs = b"\x04\x04\x80\x0f\x00\x00\x01\x04\x80\x00\x75\x30\x08\x02\x40\x64\x03\x02\x45\xac";
         assert_eq!((parameter(theirs, IDLE), parameter(theirs, STREAMS), parameter(theirs, 9)), (30_000, 100, 0));
         assert_eq!((parameter(b"\x01\x04\x80\x00", IDLE), parameter(b"", IDLE)), (0, 0));
+    }
+
+    #[test]
+    fn emsgsize_on_mtu_probe_does_not_trigger_fragmentation_fallback() {
+        assert!(is_mtu_probe_emsgsize(Some(1452), 1400));
+        assert!(!is_mtu_probe_emsgsize(Some(1400), 1400));
+        assert!(!is_mtu_probe_emsgsize(Some(1200), 1400));
+        assert!(!is_mtu_probe_emsgsize(None, 1400));
     }
 }
