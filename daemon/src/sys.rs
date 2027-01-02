@@ -28,16 +28,26 @@ impl Poll {
     }
 
     pub fn add(&self, fd: &impl AsRawFd, number: u64) -> io::Result<()> {
-        self.set(libc::EPOLL_CTL_ADD, fd, number)
+        self.set(libc::EPOLL_CTL_ADD, fd, number, libc::EPOLLIN as u32)
+    }
+
+    /// Registers `fd` with `EPOLLWAKEUP` so the kernel stays awake until the caller reads it, falling back
+    /// to normal `EPOLLIN` on kernels or privileges that reject `EPOLLWAKEUP`.
+    pub fn add_wake(&self, fd: &impl AsRawFd, number: u64) -> io::Result<()> {
+        let events = (libc::EPOLLIN | libc::EPOLLWAKEUP) as u32;
+        match self.set(libc::EPOLL_CTL_ADD, fd, number, events) {
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EPERM)) => self.add(fd, number),
+            other => other,
+        }
     }
 
     /// Gives something that has been added another number.
     pub fn renumber(&self, fd: &impl AsRawFd, number: u64) -> io::Result<()> {
-        self.set(libc::EPOLL_CTL_MOD, fd, number)
+        self.set(libc::EPOLL_CTL_MOD, fd, number, libc::EPOLLIN as u32)
     }
 
-    fn set(&self, operation: libc::c_int, fd: &impl AsRawFd, number: u64) -> io::Result<()> {
-        let mut event = libc::epoll_event { events: libc::EPOLLIN as u32, u64: number };
+    fn set(&self, operation: libc::c_int, fd: &impl AsRawFd, number: u64, events: u32) -> io::Result<()> {
+        let mut event = libc::epoll_event { events, u64: number };
         check(unsafe { libc::epoll_ctl(self.0.as_raw_fd(), operation, fd.as_raw_fd(), &mut event) }).map(drop)
     }
 

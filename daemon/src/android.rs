@@ -187,11 +187,16 @@ pub fn has_push_receiver() -> bool {
         .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("com.google.android.gms"))
 }
 
+/// Acquires a short kernel wake lock with an automatic timeout so Deep Sleep does not suspend mid-exchange.
+pub fn hold_push_wake(timeout_ms: u64) {
+    let timeout_ns = timeout_ms.clamp(3_000, 8_000).saturating_mul(1_000_000);
+    let _ = fs::write("/sys/power/wake_lock", format!("{PUSH_WAKE_LOCK} {timeout_ns}"));
+}
+
 /// Asks Google Play Services to send an MCS heartbeat now, briefly holding a kernel wake lock with an
 /// automatic timeout so Deep Sleep does not suspend the CPU mid-exchange.
 pub fn push_heartbeat(timeout_ms: u64) {
-    let timeout_ns = timeout_ms.clamp(3_000, 8_000).saturating_mul(1_000_000);
-    let _ = fs::write("/sys/power/wake_lock", format!("{PUSH_WAKE_LOCK} {timeout_ns}"));
+    hold_push_wake(timeout_ms);
     thread::spawn(|| {
         let _ = Command::new("cmd")
             .args([

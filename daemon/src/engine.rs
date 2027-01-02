@@ -173,7 +173,7 @@ impl Engine {
             journal::limit(plan.log_level());
             core::renew(plan);
         }
-        let mut push = Push::new(&poll, matches!(way, Way::Root(_)) && Path::new("/system/bin/cmd").exists());
+        let mut push = Push::new(poll.clone(), matches!(way, Way::Root(_)) && Path::new("/system/bin/cmd").exists());
         push.load(&state.push);
         let habits: Vec<Habit> = state
             .habits

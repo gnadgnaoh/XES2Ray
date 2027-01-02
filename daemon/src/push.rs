@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::mem;
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use log::{debug, info};
@@ -394,15 +395,32 @@ struct PushIo {
 }
 
 pub struct Push {
+    poll: Rc<Poll>,
+    enabled: bool,
     io: Option<PushIo>,
     learner: Learner,
 }
 
 impl Push {
-    pub fn new(poll: &Poll, enabled: bool) -> Self {
-        let supported = enabled && android::is_installed("com.google.android.gms") && android::has_push_receiver();
-        let io = supported.then(|| open_io(poll)).flatten();
-        Self { io, learner: Learner::default() }
+    pub fn new(poll: Rc<Poll>, enabled: bool) -> Self {
+        let mut push = Self { poll, enabled, io: None, learner: Learner::default() };
+        push.ensure_io();
+        if enabled && push.io.is_none() {
+            debug!("push heartbeat receiver unavailable; will retry on core start");
+        }
+        push
+    }
+
+    fn ensure_io(&mut self) {
+        if !self.enabled || self.io.is_some() {
+            return;
+        }
+        if android::is_installed("com.google.android.gms") && android::has_push_receiver() {
+            self.io = open_io(&self.poll);
+            if self.io.is_some() {
+                info!("push heartbeat enabled");
+            }
+        }
     }
 
     pub fn load(&mut self, stored: &[StoredPush]) {
@@ -418,6 +436,7 @@ impl Push {
     }
 
     pub fn next_channel(&mut self) -> Option<(OwnedFd, u64)> {
+        self.ensure_io();
         let (generation, release) = self.learner.next_generation();
         if release {
             android::release_push_wake();
@@ -502,25 +521,24 @@ impl Push {
 
     pub fn hear_alarm(&mut self, active: bool, online: bool) {
         let Some(io) = &self.io else { return };
+        let timeout = self.learner.wake_timeout_ms();
+        android::hold_push_wake(timeout);
         let mut ticks = 0u64;
         unsafe { libc::read(io.alarm.as_raw_fd(), (&raw mut ticks).cast(), size_of::<u64>()) };
         if !active || push_disabled() {
             disarm(&io.alarm);
             self.reset_active();
+            android::release_push_wake();
             return;
         }
         let now = boot_ms();
         let defer = self.learner.is_due(now) && (!online || android::is_battery_saver());
-        let (action, release) = self.learner.on_alarm_checked(now, defer);
-        if release {
-            android::release_push_wake();
-        }
+        let (action, _release) = self.learner.on_alarm_checked(now, defer);
         if defer {
             debug!("push heartbeat deferred (online={online})");
         }
         match action {
             AlarmAction::FireAndArm(at) => {
-                let timeout = self.learner.wake_timeout_ms();
                 debug!(
                     "push heartbeat alarm fired (wake {timeout}ms); next alarm in {}s",
                     at.saturating_sub(boot_ms()) / 1000
@@ -528,8 +546,16 @@ impl Push {
                 android::push_heartbeat(timeout);
                 arm(&io.alarm, at);
             }
-            AlarmAction::ReArm(at) => arm(&io.alarm, at),
-            AlarmAction::Disarm => disarm(&io.alarm),
+            AlarmAction::ReArm(at) => {
+                arm(&io.alarm, at);
+                if !self.learner.nudged {
+                    android::release_push_wake();
+                }
+            }
+            AlarmAction::Disarm => {
+                disarm(&io.alarm);
+                android::release_push_wake();
+            }
         }
     }
 }
@@ -551,7 +577,7 @@ fn open_io(poll: &Poll) -> Option<PushIo> {
             return None;
         }
     };
-    if let Err(e) = poll.add(&rx, PUSH_EVENTS).and_then(|()| poll.add(&alarm, PUSH_ALARM)) {
+    if let Err(e) = poll.add(&rx, PUSH_EVENTS).and_then(|()| poll.add_wake(&alarm, PUSH_ALARM)) {
         debug!("push heartbeat poll setup failed: {e}");
         return None;
     }
@@ -759,5 +785,20 @@ mod tests {
             assert_eq!(learner.cooldown_until, 0);
         }
         assert_eq!(learner.on_alarm_checked(800_000, false), (AlarmAction::FireAndArm(890_000), false));
+    }
+
+    #[test]
+    fn wake_lock_is_released_when_alarm_is_deferred_or_early() {
+        let mut learner = Learner::default();
+        let (generation, _) = learner.next_generation();
+        let mobile = Some(Kind::Mobile);
+        learner.on_end(generation, "px-cf", mobile, 120_000, true, 0, 120_000);
+        learner.on_end(generation, "px-cf", mobile, 120_000, true, 0, 240_000);
+        assert_eq!(learner.on_heard(generation, "px-cf", mobile, 100_000), (Action::Arm(202_000), false));
+        assert_eq!(learner.on_alarm_checked(150_000, false), (AlarmAction::ReArm(202_000), false));
+        assert!(!learner.nudged);
+        let (action, _) = learner.on_alarm_checked(202_000, true);
+        assert_eq!(action, AlarmAction::ReArm(304_000));
+        assert!(!learner.nudged);
     }
 }
