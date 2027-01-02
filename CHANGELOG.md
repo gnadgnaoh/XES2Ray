@@ -1,5 +1,9 @@
 # Thay đổi
 
+## 1.2.4
+
+- **Tối ưu lõi, chống DPI và độ ổn định (audit):** bổ sung TUN RX GSO/GRO, HTTP/2 preface theo trình duyệt, kiểu fake SNI `datanoack`, sửa dải bit `CONNMARK` và quyền `AID_DNS` cho DoH3 trên Android mới, tránh deadlock pipe/race condition trong daemon và ứng dụng.
+
 ## 1.2.3
 
 - **Bật máy lên mà proxy chưa chạy được ngay:** app giờ vẫn coi là đang bật và tự thử lại. Trước đây app coi như đã tắt. Nếu bạn chọn chặn mạng khi không có proxy thì mạng vẫn bị chặn cho tới lúc chạy lại, không đi thẳng nữa. App bạn cho đi thẳng thì vẫn đi thẳng.
@@ -11,7 +15,6 @@
 - **Fake SNI bằng số xác nhận sai (root):** dùng được trên kernel cũ như 4.14. Trước đây kiểu này luôn lỗi trên các máy đó.
 - **Fake SNI trên kernel bỏ qua tùy chọn TCP:** một số kernel tự biên dịch không cho app đặt tùy chọn TCP, nên chỉ kiểu hết hạn giữa đường và các kiểu của QUIC chạy được. Nhật ký giờ nói rõ lý do.
 - **Tốn ít pin hơn khi có VPN khác:** app không còn dò lại mọi tiến trình mỗi lần mạng thay đổi.
-- **Tối ưu lõi, chống DPI và độ ổn định (audit):** bổ sung TUN RX GSO/GRO, HTTP/2 preface theo trình duyệt, kiểu fake SNI `datanoack`, sửa dải bit `CONNMARK` và quyền `AID_DNS` cho DoH3 trên Android mới, tránh deadlock pipe/race condition trong daemon và ứng dụng.
 
 ## 1.2.2
 

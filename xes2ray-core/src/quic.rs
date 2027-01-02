@@ -902,7 +902,6 @@ fn code(number: u64) -> VarInt {
     VarInt::from_u64(number).unwrap_or(VarInt::MAX)
 }
 
-/// The examples of RFC 9001, A.
 /// Whether the server closed the connection with PROTOCOL_VIOLATION or an unknown-name TLS alert.
 fn is_mixed_up(reason: &ConnectionError) -> bool {
     matches!(reason, ConnectionError::ConnectionClosed(close) if matches!(u64::from(close.error_code), 0x0a | 0x170))
@@ -913,6 +912,7 @@ fn is_mtu_probe_emsgsize(sent_each: Option<usize>, current_mtu: u16) -> bool {
     sent_each.is_none_or(|size| size > usize::from(current_mtu))
 }
 
+/// The examples of RFC 9001, A.
 #[cfg(test)]
 mod tests {
     use super::*;

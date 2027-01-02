@@ -1,4 +1,4 @@
-//! Persists learned core state (NAT lifetimes, H3 fallback deadlines, fake-TTL hop distances,
+//! Persists learned core state (NAT lifetimes, fake-TTL hop distances,
 //! and server-speaks-first ports) across restarts via an inherited `XES_CACHE_FD` directory fd.
 
 use std::ffi::CString;
