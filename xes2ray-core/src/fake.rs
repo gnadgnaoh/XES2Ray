@@ -819,7 +819,7 @@ mod tests {
     /// With the rights of root there is a packet in front of them, without those the real name does not go out.
     #[test]
     fn the_server_only_gets_our_own_words() {
-        let ways = ["sequence", "timestamp", "md5", "ack", "checksum"];
+        let ways = ["sequence", "timestamp", "md5", "ack", "checksum", "datanoack"];
         for (place, way) in ["127.0.0.1:0", "[::1]:0"].into_iter().flat_map(|place| ways.map(|way| (place, way))) {
             let Ok(listener) = TcpListener::bind(place) else { continue };
             let socket = Socket::from(std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap());

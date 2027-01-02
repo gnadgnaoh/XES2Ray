@@ -982,6 +982,7 @@ fn fake_name(daemon: &mut Daemon) -> Vec<Check> {
         (false, "md5", none()),
         (false, "ack", none()),
         (false, "checksum", none()),
+        (false, "datanoack", none()),
         (false, "ttl", none()),
         (false, "ttl", json!({ "ttl": 5 })),
         // This one gets there, and the core has to notice that.

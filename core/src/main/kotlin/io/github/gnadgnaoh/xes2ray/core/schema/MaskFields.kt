@@ -63,6 +63,7 @@ private val tcpLayers = Kind.Layers(
                             named("md5", "MD5 signature, with root", "Chữ ký MD5, cần root"),
                             named("ack", "Wrong acknowledgment, with root", "Số xác nhận sai, cần root"),
                             named("checksum", "Wrong checksum, with root", "Sai checksum, cần root"),
+                            named("datanoack", "Data without ACK flag, with root", "Gói dữ liệu không cờ ACK, cần root"),
                         ),
                     ),
                 )
