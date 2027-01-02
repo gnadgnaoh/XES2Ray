@@ -72,6 +72,8 @@ const NAT_TCP_MIN: u64 = 30_000;
 const NAT_TCP_MAX: u64 = 300_000;
 const NAT_TCP_STEP: u64 = 30_000;
 const NAT_CAP: usize = 32;
+/// So many good rounds of 3 pings, and a ceiling is tried again.
+const NAT_HELD: u8 = 100;
 const QUIC_CACHE_TTL: u64 = 1_800_000;
 const QUIC_CACHE_CAP: usize = 32;
 const BEST_IP_TTL: u64 = 600_000;
@@ -88,6 +90,8 @@ struct NatState {
     interval_ms: u64,
     good_pings: u8,
     ceiling_ms: Option<u64>,
+    /// Good rounds in a row that the ceiling has held back.
+    held: u8,
     short_drop: Option<u64>,
     updated_s: u64,
 }
@@ -130,6 +134,7 @@ impl NatLearner {
                 let initial = NatState {
                     interval_ms: default,
                     good_pings: 0,
+                    held: 0,
                     ceiling_ms: None,
                     short_drop: None,
                     updated_s: now_s,
@@ -160,7 +165,16 @@ impl NatLearner {
             };
             if chosen != state.interval_ms {
                 state.interval_ms = chosen;
+                state.held = 0;
                 self.dirty = true;
+            } else if state.ceiling_ms.is_some() {
+                // One bad moment must not hold it back for ever.
+                state.held += 1;
+                if state.held >= NAT_HELD {
+                    state.held = 0;
+                    state.ceiling_ms = None;
+                    self.dirty = true;
+                }
             }
         }
     }
@@ -191,6 +205,7 @@ impl NatLearner {
                             let state = NatState {
                                 interval_ms: default,
                                 good_pings: 0,
+                                held: 0,
                                 ceiling_ms: None,
                                 short_drop: Some(silence_ms),
                                 updated_s: now_s,
@@ -217,6 +232,7 @@ impl NatLearner {
                 };
                 state.interval_ms = proposed;
                 state.good_pings = 0;
+                state.held = 0;
                 state.updated_s = now_s;
             }
             None => {
@@ -226,6 +242,7 @@ impl NatLearner {
                 let state = NatState {
                     interval_ms: proposed,
                     good_pings: 0,
+                    held: 0,
                     ceiling_ms: new_ceiling,
                     short_drop: None,
                     updated_s: now_s,
@@ -263,7 +280,7 @@ impl NatLearner {
             if self.entries.len() >= NAT_CAP {
                 self.entries.remove(0);
             }
-            let state = NatState { interval_ms, good_pings: 0, ceiling_ms, short_drop: None, updated_s };
+            let state = NatState { interval_ms, good_pings: 0, held: 0, ceiling_ms, short_drop: None, updated_s };
             self.entries.push((ip, is_udp, state));
         }
         self.dirty = false;
@@ -2657,6 +2674,45 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_bad_moment_does_not_hold_the_beat_back_for_ever() {
+        let own = Some(IpAddr::from([10, 0, 0, 2]));
+        for (is_udp, drops) in
+            [(true, vec![12_000]), (true, vec![20_000]), (false, vec![35_000, 35_000]), (false, vec![130_000])]
+        {
+            let (mut learner, mut steady) = (NatLearner::default(), NatLearner::default());
+            drops.iter().for_each(|&silence| learner.record_drop(own, is_udp, silence));
+            assert!(learner.interval(own, is_udp) < learner_default(is_udp) || drops == [20_000]);
+            for _ in 0..1000 {
+                learner.record_ok(own, is_udp);
+                steady.record_ok(own, is_udp);
+            }
+            assert_eq!(learner.interval(own, is_udp), steady.interval(own, is_udp), "{drops:?}");
+        }
+    }
+
+    fn learner_default(is_udp: bool) -> u64 {
+        NatLearner::bounds(is_udp).0
+    }
+
+    #[test]
+    fn a_short_nat_is_still_respected() {
+        // The NAT forgets after 50 s: count how often a connection is lost in 2000 beats.
+        let own = Some(IpAddr::from([10, 0, 0, 3]));
+        let (mut learner, mut lost) = (NatLearner::default(), 0);
+        for _ in 0..2000 {
+            let beat = learner.interval(own, true);
+            if beat > 50_000 {
+                lost += 1;
+                learner.record_drop(own, true, beat);
+            } else {
+                learner.record_ok(own, true);
+            }
+        }
+        println!("lost {lost} of 2000, beat {}", learner.interval(own, true));
+        assert!(lost < 20, "{lost}");
+    }
 
     #[test]
     fn bytes_have_letters() {
