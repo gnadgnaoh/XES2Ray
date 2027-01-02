@@ -213,6 +213,11 @@ impl NatLearner {
     }
 }
 
+/// Whether a connection is busy enough (or distant enough) to open another one in parallel.
+fn is_saturated(distance: u8, load: u64) -> bool {
+    load > u64::from(distance == 0)
+}
+
 /// Effective pre-warm pool size, throttling unused spares during quiet trickle and recovering on traffic bursts.
 fn prewarm_target(ready: usize, used: u32, expired: u32, is_recent: bool) -> usize {
     let burst_ok = !(expired >= 4 && used < expired);
@@ -1302,8 +1307,7 @@ impl Core {
                 let load = if is_web { time.saturating_sub(conn.heard) } else { conn.load(now) };
                 let distance = conn.distance(time);
                 let rank = (distance, load);
-                let saturated =
-                    distance > 0 || conn.users() >= (conn.limit(http) / 4).max(4) || load >= 8 || !conn.out.is_empty();
+                let saturated = is_saturated(distance, load);
                 if conn.users() < conn.limit(http) && best.is_none_or(|(least, ..)| rank < least) {
                     best = Some((rank, token, is_web, saturated));
                 }
@@ -2702,5 +2706,14 @@ mod tests {
         assert_eq!(prewarm_target(2, 2, 6, false), 0);
         assert_eq!(prewarm_target(2, 2, 6, true), 0);
         assert_eq!(prewarm_target(2, 3, 6, false), 1);
+    }
+
+    #[test]
+    fn pick_marks_busy_or_distant_connection_saturated() {
+        assert!(!is_saturated(0, 0));
+        assert!(!is_saturated(0, 1));
+        assert!(is_saturated(0, 2));
+        assert!(!is_saturated(1, 0));
+        assert!(is_saturated(1, 1));
     }
 }
