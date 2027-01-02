@@ -17,7 +17,6 @@ const VERSION: u64 = 1;
 const MAX_BYTES: u64 = 128 << 10;
 const NAT_STALE_SECS: u64 = 7 * 86_400;
 const DIST_STALE_SECS: u64 = 86_400;
-const MAX_H3_REMAINING_SECS: u64 = 300;
 const MAX_NAT: usize = 32;
 const MAX_SERVERS: usize = 32;
 const MAX_DIST_ENTRIES: usize = 64;
@@ -49,7 +48,6 @@ pub struct ServerDistances {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Learned {
     pub nat: Vec<NatSnapshot>,
-    pub h3_blocked: Vec<(String, u64)>,
     pub distances: Vec<ServerDistances>,
     pub quiet_ports: Vec<(u16, u8)>,
 }
@@ -68,12 +66,6 @@ pub fn encode(learned: &Learned, now_s: u64) -> Vec<u8> {
                 "updated_s": updated_s,
             })
         })
-        .collect();
-    let h3_blocked: Vec<Value> = learned
-        .h3_blocked
-        .iter()
-        .take(MAX_SERVERS)
-        .map(|(server, until_s)| json!({ "server": server, "until_s": until_s }))
         .collect();
     let distances: Vec<Value> = learned
         .distances
@@ -105,7 +97,6 @@ pub fn encode(learned: &Learned, now_s: u64) -> Vec<u8> {
         "version": VERSION,
         "updated_s": now_s,
         "nat": nat,
-        "h3_blocked": h3_blocked,
         "distances": distances,
         "quiet_ports": quiet_ports,
     });
@@ -132,18 +123,6 @@ pub fn decode(bytes: &[u8], now_s: u64) -> Option<Learned> {
             }
             let ceiling_ms = item["ceiling_ms"].as_u64();
             out.nat.push((ip, is_udp, interval_ms, ceiling_ms, updated_s));
-        }
-    }
-    if let Some(items) = doc["h3_blocked"].as_array() {
-        for item in items.iter().take(MAX_SERVERS) {
-            let (Some(server), Some(until_s)) = (item["server"].as_str(), item["until_s"].as_u64()) else {
-                continue;
-            };
-            let remaining = until_s.saturating_sub(now_s);
-            if remaining == 0 || remaining > MAX_H3_REMAINING_SECS || server.is_empty() {
-                continue;
-            }
-            out.h3_blocked.push((base_tag(server).to_owned(), until_s));
         }
     }
     if let Some(items) = doc["distances"].as_array() {
@@ -232,7 +211,6 @@ mod tests {
     fn sample(now_s: u64) -> Learned {
         Learned {
             nat: vec![(IpAddr::from([10, 0, 0, 2]), true, 30_000, Some(40_000), now_s)],
-            h3_blocked: vec![("px-cf".to_owned(), now_s + 120)],
             distances: vec![ServerDistances {
                 server: "px-a".to_owned(),
                 guess: 9,
@@ -249,17 +227,11 @@ mod tests {
         let encoded = encode(&sample(now_s), now_s);
         let decoded = decode(&encoded, now_s + 60).unwrap();
         assert_eq!(decoded.nat.len(), 1);
-        assert_eq!(decoded.h3_blocked, vec![("px-cf".to_owned(), now_s + 120)]);
         assert_eq!(decoded.distances.len(), 1);
         assert_eq!(decoded.distances[0].guess, 9);
         assert_eq!(decoded.quiet_ports, vec![(853, 3)]);
 
-        // Expired H3 fallback drops after deadline, distances after 24h, NAT after 7d.
-        let after_h3 = decode(&encoded, now_s + 121).unwrap();
-        assert!(after_h3.h3_blocked.is_empty());
-        assert_eq!(after_h3.distances.len(), 1);
-        assert_eq!(after_h3.nat.len(), 1);
-
+        // Distances expire after 24h, NAT after 7d.
         let after_dist = decode(&encoded, now_s + DIST_STALE_SECS + 1).unwrap();
         assert!(after_dist.distances.is_empty());
         assert_eq!(after_dist.nat.len(), 1);
@@ -285,11 +257,19 @@ mod tests {
         save_to(&dir, &sample(now_s), now_s).unwrap();
         let loaded = load_from(&dir, now_s + 10).unwrap();
         assert_eq!(loaded.nat.len(), 1);
-        assert_eq!(loaded.h3_blocked.len(), 1);
         assert_eq!(loaded.distances.len(), 1);
         assert_eq!(loaded.quiet_ports, vec![(853, 3)]);
 
         drop(dir);
         let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn ignores_unknown_h3_blocked_field_from_older_cache() {
+        let now_s = 1_700_000_000;
+        let legacy = br#"{"version":1,"updated_s":1700000000,"nat":[],
+            "h3_blocked":[{"server":"px-cf","until_s":1700000120}],"distances":[],"quiet_ports":[[853,3]]}"#;
+        let decoded = decode(legacy, now_s + 10).unwrap();
+        assert_eq!(decoded.quiet_ports, vec![(853, 3)]);
     }
 }

@@ -213,33 +213,6 @@ impl NatLearner {
     }
 }
 
-/// Records an unheard QUIC/H3 connection failure; activates 5m H2 fallback on the 2nd consecutive failure.
-fn note_h3_unheard(server: &Server, now: u64) -> bool {
-    if !server.transport.http().and_then(|h| h.carrier.as_ref()).is_some_and(|c| c.login.is_none()) {
-        return false;
-    }
-    let fails = server.h3_fails.get().saturating_add(1);
-    server.h3_fails.set(fails);
-    if fails >= 2 {
-        server.h3_fallback_until.set(now + 300_000);
-        return true;
-    }
-    false
-}
-
-/// Clears an active H3-to-H2 fallback when the fallback H2 connection itself fails before starting.
-fn clear_h3_fallback_on_h2_failure(server: &Server, now: u64) -> bool {
-    if !server.transport.http().and_then(|h| h.carrier.as_ref()).is_some_and(|c| c.login.is_none()) {
-        return false;
-    }
-    if server.h3_fallback_until.get() > now {
-        server.h3_fallback_until.set(0);
-        server.h3_fails.set(0);
-        return true;
-    }
-    false
-}
-
 /// Effective pre-warm pool size, throttling unused spares during quiet trickle and recovering on traffic bursts.
 fn prewarm_target(ready: usize, used: u32, expired: u32, is_recent: bool) -> usize {
     let burst_ok = !(expired >= 4 && used < expired);
@@ -1601,17 +1574,6 @@ impl Core {
                     |(from, to): (u64, u64)| if to == u64::MAX { to } else { from + self.dice() % (to - from + 1) };
                 let limits = (between(http.requests), between(http.flows), between(http.age));
                 match &http.carrier {
-                    Some(carrier)
-                        if carrier.login.is_none()
-                            && self.now < server.h3_fallback_until.get()
-                            && server.tls.is_some() =>
-                    {
-                        let mut streams = Streams::of(server, 2, limits);
-                        if http.browser == "firefox" {
-                            streams.next = 3;
-                        }
-                        (Kind::H2(Box::new(H2::new())), streams)
-                    }
                     Some(carrier) => (Kind::H3(Box::new(H3::new(carrier))), Streams::of(server, 1, limits)),
                     None if server.old_web.get() => (Kind::H1(Box::default()), Streams::new(1, limits)),
                     None => {
@@ -1757,12 +1719,7 @@ impl Core {
 
     fn try_address(&mut self, server: &Server, address: SocketAddr, token: Token, is_only: bool) -> Result<Way> {
         let data = token.pack(CONN);
-        let h3_blocked = server.transport.http().and_then(|h| h.carrier.as_ref()).is_some_and(|c| c.login.is_none())
-            && self.now < server.h3_fallback_until.get()
-            && server.tls.is_some();
-        if let Some(carrier) = server.transport.http().and_then(|http| http.carrier.as_ref())
-            && !h3_blocked
-        {
+        if let Some(carrier) = server.transport.http().and_then(|http| http.carrier.as_ref()) {
             let config = server.tls.as_ref().context("there is no HTTP/3 without TLS")?;
             let line = self.open_line(server, address, true)?;
             let cached = line.own_ip().and_then(|own| {
@@ -1946,18 +1903,10 @@ impl Core {
                     let is_ours = error.is::<std::io::Error>();
                     problem = Some(if is_ours { error.context(connecting(&conn.server, address)) } else { error });
                     let failed_try = tries.remove(at);
-                    if let Way::Quic(quic) = failed_try.way {
-                        if quic.has_heard() {
-                            quic.line.fake_too_far();
-                        } else if note_h3_unheard(&conn.server, self.now) {
-                            self.cache_dirty = true;
-                            note!(
-                                Info,
-                                "{} QUIC/H3 unreachable ({}x), falling back to H2 for 5m",
-                                conn.server.tag,
-                                conn.server.h3_fails.get()
-                            );
-                        }
+                    if let Way::Quic(quic) = failed_try.way
+                        && quic.has_heard()
+                    {
+                        quic.line.fake_too_far();
                     }
                     let boot = sys::time();
                     {
@@ -2029,13 +1978,7 @@ impl Core {
         }
         conn.small |= self.now < server.small.get();
         let mut hello = Vec::new();
-        let force_h2 =
-            matches!(conn.kind, Kind::H2(_)) && server.transport.http().is_some_and(|http| http.carrier.is_some());
-        let exchange = if force_h2 {
-            Exchange::new_h2(config, conn.small, &mut hello)?
-        } else {
-            Exchange::new(config, conn.small, &mut hello)?
-        };
+        let exchange = Exchange::new(config, conn.small, &mut hello)?;
         conn.phase = Phase::Handshake(Box::new(exchange));
         conn.fooled = 0;
         // Whoever carries our connection to the server gets to see all of it anyway.
@@ -2183,10 +2126,6 @@ impl Core {
         if let Kind::H3(h3) = &conn.kind
             && let Some(quic) = &h3.quic
         {
-            conn.server.h3_fails.set(0);
-            if conn.server.h3_fallback_until.replace(0) != 0 {
-                self.cache_dirty = true;
-            }
             save_quic_cache(&conn.server, quic);
         }
         if conn.is_shared() {
@@ -2487,15 +2426,6 @@ impl Core {
             }
         }
         if !conn.has_begun() {
-            if matches!(conn.kind, Kind::H2(_)) && clear_h3_fallback_on_h2_failure(&conn.server, self.now) {
-                self.cache_dirty = true;
-            }
-            if let Phase::Connecting(tries) = &conn.phase
-                && tries.iter().any(|one| matches!(&one.way, Way::Quic(q) if !q.has_heard()))
-                && note_h3_unheard(&conn.server, self.now)
-            {
-                self.cache_dirty = true;
-            }
             self.doubt(&conn.server, conn.since, true);
         } else if conn.checking {
             self.doubt(&conn.server, conn.heard.saturating_sub(self.asleep), false);
@@ -2772,23 +2702,5 @@ mod tests {
         assert_eq!(prewarm_target(2, 2, 6, false), 0);
         assert_eq!(prewarm_target(2, 2, 6, true), 0);
         assert_eq!(prewarm_target(2, 3, 6, false), 1);
-    }
-
-    #[test]
-    fn h3_fallback_activates_after_two_failures_and_clears_on_h2_failure() {
-        let h3_only = crate::config::test_server(json!({
-            "network": "xhttp",
-            "security": "tls",
-            "tlsSettings": { "alpn": ["h3"] },
-            "xhttpSettings": { "mode": "stream-up" }
-        }));
-        assert!(!note_h3_unheard(&h3_only, 1_000));
-        assert_eq!(h3_only.h3_fallback_until.get(), 0);
-        assert!(note_h3_unheard(&h3_only, 2_000));
-        assert_eq!(h3_only.h3_fallback_until.get(), 302_000);
-        assert!(clear_h3_fallback_on_h2_failure(&h3_only, 3_000));
-        assert_eq!(h3_only.h3_fallback_until.get(), 0);
-        assert_eq!(h3_only.h3_fails.get(), 0);
-        assert!(!clear_h3_fallback_on_h2_failure(&h3_only, 4_000));
     }
 }

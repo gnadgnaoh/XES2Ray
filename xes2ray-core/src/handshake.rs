@@ -445,22 +445,13 @@ fn extensions<'a>(mut all: Reader<'a>) -> impl Iterator<Item = (u16, &'a [u8])> 
 impl Handshake {
     /// Begins, and returns the first message.
     pub fn new(config: &Rc<Config>, small: bool, parameters: Option<Vec<u8>>) -> Result<(Self, Vec<u8>)> {
-        Self::new_with_alpn(config, small, parameters, None)
-    }
-
-    pub fn new_with_alpn(
-        config: &Rc<Config>,
-        small: bool,
-        parameters: Option<Vec<u8>>,
-        alpn: Option<&[String]>,
-    ) -> Result<(Self, Vec<u8>)> {
         let is_quic = parameters.is_some();
         // Whoever hides the name shows another one.
         let key = config.cover.as_ref().map(|cover| cover.0.borrow().clone().context("the key for ECH is not known"));
         let key = key.transpose()?;
         let wish = Wish {
             name: key.as_ref().map(|key| &key.name[..]).or(config.name()),
-            protocols: alpn.unwrap_or(&config.protocols),
+            protocols: &config.protocols,
             // A server with REALITY takes nobody without the hybrid.
             is_small: small && !config.is_reality(),
             is_modest: config.modest.get(),
@@ -887,15 +878,6 @@ impl Exchange {
     /// Begins, and writes the first record to `out`.
     pub fn new(config: &Rc<Config>, small: bool, out: &mut Vec<u8>) -> Result<Self> {
         let (handshake, hello) = Handshake::new(config, small, None)?;
-        record(out, 1, &hello);
-        let (incoming, messages) = (Vec::new(), Vec::new());
-        Ok(Self { handshake, incoming, messages, keys: None, old: None, changed: false, made: None })
-    }
-
-    /// Begins forcing HTTP/2 ALPN (`h2`, `http/1.1`) for XHTTP `h3` -> `h2` fallback.
-    pub fn new_h2(config: &Rc<Config>, small: bool, out: &mut Vec<u8>) -> Result<Self> {
-        let alpn = ["h2".to_owned(), "http/1.1".to_owned()];
-        let (handshake, hello) = Handshake::new_with_alpn(config, small, None, Some(&alpn))?;
         record(out, 1, &hello);
         let (incoming, messages) = (Vec::new(), Vec::new());
         Ok(Self { handshake, incoming, messages, keys: None, old: None, changed: false, made: None })

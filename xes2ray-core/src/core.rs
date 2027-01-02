@@ -454,15 +454,6 @@ impl Core {
         let now_s = unix_secs();
         let Some(learned) = cache::load_from(dir, now_s) else { return };
         self.nat.restore(learned.nat, now_s);
-        for (tag, until_s) in learned.h3_blocked {
-            let until_ms = self.now.saturating_add(until_s.saturating_sub(now_s) * 1000);
-            for server in &self.servers {
-                if cache::base_tag(&server.tag) == tag {
-                    server.h3_fallback_until.set(until_ms);
-                    server.h3_fails.set(2);
-                }
-            }
-        }
         let boot = sys::time();
         for dist in learned.distances {
             for server in &self.servers {
@@ -497,15 +488,9 @@ impl Core {
         let Some(dir) = &self.cache_dir else { return };
         let now_s = unix_secs();
         let boot = sys::time();
-        let mut h3_blocked: Vec<(String, u64)> = Vec::new();
         let mut distances: Vec<cache::ServerDistances> = Vec::new();
         for server in &self.servers {
             let base = cache::base_tag(&server.tag);
-            let until = server.h3_fallback_until.get();
-            if until > self.now && !h3_blocked.iter().any(|(tag, _)| tag == base) {
-                let rem_s = until.saturating_sub(self.now).div_ceil(1000).min(300);
-                h3_blocked.push((base.to_owned(), now_s.saturating_add(rem_s)));
-            }
             if !distances.iter().any(|d| d.server == base) {
                 let (mut guess, mut entries) = server.distances.borrow().snapshot(boot);
                 if let Some(veils) = &server.veils
@@ -533,7 +518,6 @@ impl Core {
         }
         let learned = cache::Learned {
             nat: self.nat.snapshot(),
-            h3_blocked,
             distances,
             quiet_ports: self.quiet_ports.iter().copied().filter(|&(_, score)| score >= 2).collect(),
         };
@@ -901,10 +885,6 @@ impl Core {
         self.nat.clear();
         self.names.reset_all_health();
         for server in &self.servers {
-            server.h3_fails.set(0);
-            if server.h3_fallback_until.replace(0) > self.now {
-                self.cache_dirty = true;
-            }
             server.pre_used.set(0);
             server.pre_expired.set(0);
         }

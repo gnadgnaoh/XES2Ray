@@ -89,8 +89,6 @@ pub fn server(place: &Site, path: &str, is_secret: bool, via: Via, options: &Opt
         pre_used: Cell::default(),
         pre_expired: Cell::default(),
         quic_cache: RefCell::default(),
-        h3_fails: Cell::default(),
-        h3_fallback_until: Cell::default(),
     })
 }
 
