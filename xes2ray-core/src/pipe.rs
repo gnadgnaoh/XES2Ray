@@ -29,6 +29,7 @@ const PATIENCE: u64 = 3000;
 const DETOUR: u64 = 600_000;
 const HOST_DETOUR_BASE: u64 = 30_000;
 const HOST_DETOUR_MAX: u64 = 1_800_000;
+const HOST_STRIKE_MEMORY: u64 = 300_000;
 const HOST_CACHE_CAP: usize = 256;
 const GLOBAL_WINDOW: u64 = 15_000;
 const GLOBAL_HOSTS: usize = 3;
@@ -134,7 +135,7 @@ impl DirectMemory {
             }
             return true;
         }
-        self.hosts.retain(|&(_, until, _)| now < until);
+        self.hosts.retain(|&(_, until, _)| now < until.saturating_add(HOST_STRIKE_MEMORY));
         let key = HostKey::of(target);
         self.hosts.iter().any(|(known, until, _)| *known == key && now < *until)
     }
@@ -760,5 +761,20 @@ mod tests {
         mem.record_failure(&Target::named("app1.workers.dev", 443), 40_000);
         assert!(mem.should_detour(&Target::named("api.app1.workers.dev", 443), 41_000));
         assert!(!mem.should_detour(&Target::named("app2.workers.dev", 443), 41_000));
+    }
+
+    #[test]
+    fn direct_memory_escalates_backoff_after_detour_expires() {
+        let mut mem = DirectMemory::default();
+        let host = Target::named("flaky.example", 443);
+        mem.record_failure(&host, 1_000);
+        assert!(mem.should_detour(&host, 30_000));
+        // Expires at 31_000, but strike history stays for escalation.
+        assert!(!mem.should_detour(&host, 32_000));
+        // Second failure escalates to 4x base (120s -> until 152_000).
+        mem.record_failure(&host, 32_000);
+        assert!(mem.should_detour(&host, 100_000));
+        mem.record_success(&host, 20, 101_000);
+        assert!(!mem.should_detour(&host, 101_000));
     }
 }
