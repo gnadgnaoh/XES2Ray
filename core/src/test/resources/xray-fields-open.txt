@@ -1,0 +1,7 @@
+New in Xray: streamSettings.finalmask.tcp.tsudoku.lowEntropy
+New in Xray: streamSettings.finalmask.tcp.tsudoku.paddingRate
+New in Xray: streamSettings.finalmask.tcp.tsudoku.password
+New in Xray: streamSettings.finalmask.udp.tsudoku.lowEntropy
+New in Xray: streamSettings.finalmask.udp.tsudoku.paddingRate
+New in Xray: streamSettings.finalmask.udp.tsudoku.password
+No longer in Xray: streamSettings\.finalmask\.(tcp|udp)\.sudoku\.(custom_table|custom_tables|padding_min|padding_max)

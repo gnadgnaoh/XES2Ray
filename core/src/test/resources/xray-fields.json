@@ -77,16 +77,9 @@
     "proxy-protocol": {
      "version": "uint32"
     },
-    "sudoku": {
-     "ascii": "string",
-     "customTable": "string",
-     "customTables": "[]string",
-     "custom_table": "string",
-     "custom_tables": "[]string",
-     "paddingMax": "uint32",
-     "paddingMin": "uint32",
-     "padding_max": "uint32",
-     "padding_min": "uint32",
+    "tsudoku": {
+     "lowEntropy": "bool",
+     "paddingRate": "float64",
      "password": "string"
     },
     "xmc": {
@@ -199,16 +192,9 @@
      "packetSize": "conf.Int32Range",
      "password": "string"
     },
-    "sudoku": {
-     "ascii": "string",
-     "customTable": "string",
-     "customTables": "[]string",
-     "custom_table": "string",
-     "custom_tables": "[]string",
-     "paddingMax": "uint32",
-     "paddingMin": "uint32",
-     "padding_max": "uint32",
-     "padding_min": "uint32",
+    "tsudoku": {
+     "lowEntropy": "bool",
+     "paddingRate": "float64",
      "password": "string"
     },
     "turn": {
@@ -483,16 +469,25 @@
   },
   "xdriveSettings": {
    "concurrency": "uint32",
+   "db": {
+    "autoCreateTable": "bool",
+    "deleteBatchSize": "uint32",
+    "disablePrefetch": "bool",
+    "maxIdleConns": "uint32",
+    "maxOpenConns": "uint32",
+    "prefetchBytes": "uint32",
+    "prefetchCount": "uint32",
+    "prefix": "string"
+   },
    "eagerWindowMs": "uint32",
+   "endpoint": "string",
    "flushIntervalMs": "uint32",
    "holeTimeoutMs": "uint32",
    "maxPollIntervalMs": "uint32",
    "pollIntervalMs": "uint32",
    "remoteFolder": "string",
    "s3": {
-    "bucket": "string",
-    "endpoint": "string",
-    "pathStyle": "bool",
+    "prefix": "string",
     "region": "string"
    },
    "secrets": "[]string",
