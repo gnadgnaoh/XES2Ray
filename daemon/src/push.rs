@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::mem;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::rc::Rc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use log::{debug, info};
 
@@ -38,6 +38,12 @@ const MIN_WAKE_MS: u64 = 3_000;
 const MAX_WAKE_MS: u64 = 8_000;
 /// Timeout to check whether a nudge actually produced server/client traffic (matches microG).
 const ACK_TIMEOUT_MS: u64 = 90_000;
+/// Non-waking retry delays (seconds) when Google Play Services is not ready at boot: 1m, 5m, 15m, then hourly.
+const INIT_RETRY_SECS: [u64; 4] = [60, 300, 900, 3_600];
+
+fn next_init_delay(attempts: u8) -> Duration {
+    Duration::from_secs(INIT_RETRY_SECS[usize::from(attempts).min(INIT_RETRY_SECS.len() - 1)])
+}
 
 type Key = (String, Option<Kind>);
 
@@ -398,29 +404,64 @@ pub struct Push {
     poll: Rc<Poll>,
     enabled: bool,
     io: Option<PushIo>,
+    init_attempts: u8,
+    init_retry: Option<Instant>,
     learner: Learner,
 }
 
 impl Push {
     pub fn new(poll: Rc<Poll>, enabled: bool) -> Self {
-        let mut push = Self { poll, enabled, io: None, learner: Learner::default() };
-        push.ensure_io();
-        if enabled && push.io.is_none() {
-            debug!("push heartbeat receiver unavailable; will retry on core start");
-        }
+        let learner = Learner::default();
+        let mut push = Self { poll, enabled, io: None, init_attempts: 0, init_retry: None, learner };
+        push.try_init(Instant::now());
         push
     }
 
-    fn ensure_io(&mut self) {
+    fn try_init(&mut self, now: Instant) -> bool {
         if !self.enabled || self.io.is_some() {
-            return;
+            return false;
         }
-        if android::is_installed("com.google.android.gms") && android::has_push_receiver() {
+        if !android::is_installed("com.google.android.gms") {
+            info!("push heartbeat disabled: Google Play Services is not installed");
+            self.enabled = false;
+            self.init_retry = None;
+            return false;
+        }
+        if android::has_push_receiver() {
             self.io = open_io(&self.poll);
             if self.io.is_some() {
+                self.init_retry = None;
                 info!("push heartbeat enabled");
+                return true;
             }
+            info!("push heartbeat disabled: kernel alarm or socket unavailable");
+            self.enabled = false;
+            self.init_retry = None;
+            return false;
         }
+        let delay = next_init_delay(self.init_attempts);
+        let attempt = self.init_attempts;
+        self.init_attempts = self.init_attempts.saturating_add(1);
+        self.init_retry = Some(now + delay);
+        if attempt == 0 {
+            info!("push heartbeat receiver not ready; retrying in {}m", delay.as_secs() / 60);
+        } else if usize::from(attempt) + 1 == INIT_RETRY_SECS.len() {
+            info!("push heartbeat receiver still unavailable; retrying every hour");
+        } else {
+            debug!("push heartbeat receiver unavailable; retrying in {}m", delay.as_secs() / 60);
+        }
+        false
+    }
+
+    /// Next monotonic (non-waking) time to re-probe Google Play Services, if setup has not finished.
+    pub fn init_due(&self) -> Option<Instant> {
+        self.init_retry
+    }
+
+    /// Re-probes Google Play Services on schedule. Returns `true` when push support has just become active.
+    pub fn retry_init(&mut self) -> bool {
+        self.init_retry = None;
+        self.try_init(Instant::now())
     }
 
     pub fn load(&mut self, stored: &[StoredPush]) {
@@ -436,7 +477,10 @@ impl Push {
     }
 
     pub fn next_channel(&mut self) -> Option<(OwnedFd, u64)> {
-        self.ensure_io();
+        let now = Instant::now();
+        if self.init_retry.is_some_and(|at| at <= now) {
+            self.try_init(now);
+        }
         let (generation, release) = self.learner.next_generation();
         if release {
             android::release_push_wake();
@@ -800,5 +844,24 @@ mod tests {
         let (action, _) = learner.on_alarm_checked(202_000, true);
         assert_eq!(action, AlarmAction::ReArm(304_000));
         assert!(!learner.nudged);
+    }
+
+    #[test]
+    fn init_retry_backs_off_then_stays_hourly() {
+        assert_eq!(next_init_delay(0), Duration::from_secs(60));
+        assert_eq!(next_init_delay(1), Duration::from_secs(300));
+        assert_eq!(next_init_delay(2), Duration::from_secs(900));
+        assert_eq!(next_init_delay(3), Duration::from_secs(3_600));
+        assert_eq!(next_init_delay(4), Duration::from_secs(3_600));
+        assert_eq!(next_init_delay(u8::MAX), Duration::from_secs(3_600));
+    }
+
+    #[test]
+    fn disabled_push_schedules_no_init_retry() {
+        let poll = Rc::new(Poll::new().unwrap());
+        let mut push = Push::new(poll, false);
+        assert!(push.init_due().is_none());
+        assert!(!push.retry_init());
+        assert!(push.init_due().is_none());
     }
 }
